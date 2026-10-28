@@ -73,3 +73,23 @@ export async function getCandidates(){
 
     return response.json();
 }
+
+
+export async function retrieveContext(query, conversation=[]){
+    const response = await fetch(`${API_BASE_URL}/retrieve`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            query,
+            conversation,
+        }),
+    });
+
+    if (!response.ok) {
+        throw new Error(`Failed to retrieve context: ${response.status}`);
+    }
+
+    return response.json();
+}

@@ -10,8 +10,13 @@ class Extractor:
     def __init__(self,groq_model='qwen/qwen3.8-27b',ollama_model="qwen3:8b"):
         self.groq_model=groq_model
         self.ollama_model=ollama_model
-    def extract(self,message: str):
-        prompt=build_prompt(message)
+
+    def extract(self, message: str, conversation=None, retrieved_info=None):
+        prompt = build_prompt(
+            message=message,
+            conversation=conversation,
+            retrieved_info=retrieved_info
+        )
         try:
             if USE_GROQ==1:
                 response=groq_client.chat.completions.create(
@@ -28,13 +33,13 @@ class Extractor:
             else:
      #           response=ollama_client.chat(
      #               model=self.ollama_model,
-   #                 messages=[
-  #                      {
-  #                          "role": "user",
-  #                          "content": prompt
-  #                      }
-  #                  ]
-   #             )
+     #               messages=[
+     #                   {
+     #                       "role": "user",
+     #                       "content": prompt
+     #                   }
+     #               ]
+     #           )
 #                content=response["message"]["content"]
                 print("")
             content = content.replace("```json", "")
@@ -64,6 +69,16 @@ class Extractor:
         except APIError as e:
             print(e)
             return{
+                "topics": [],
+                "entities": [],
+                "intent": "",
+                "summary": "",
+                "response": "",
+                "takeaway": ""
+            }
+        except Exception as e:
+            print(f"Extraction error: {e}")
+            return {
                 "topics": [],
                 "entities": [],
                 "intent": "",

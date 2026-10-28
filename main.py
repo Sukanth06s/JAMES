@@ -28,7 +28,9 @@ def main():
     #create ./memory/folder if it doesn't exists
     #must happen  b4 any db.py function tries to write
 
-     # ── Chat loop ─────────────────────────────────────────────────────────
+    conversation_history = []
+
+    # ── Chat loop ─────────────────────────────────────────────────────────
     while True:
         try:
             user_input=input("\nYou: ").strip()
@@ -41,12 +43,22 @@ def main():
         if user_input.lower()=="exit":
             print("JAMES: Goodbye")
             break
-     # ── Run the memory pipeline ───────────────────────────────────────
-        result=process_input(user_input)
-        obs=result["observation"]
+        # ── Run the memory pipeline ───────────────────────────────────────
+        result = process_input(user_input, conversation=conversation_history)
+        obs = result.get("observation")
+
+        # Display retrieved context
+        retrieved = result.get("retrieved", [])
+        if retrieved:
+            print(f"  🔍 Retrieved Memory Context ({len(retrieved)} episodes/items):")
+            for item in retrieved:
+                score = item.get("score", 0.0)
+                print(f"     • [{item.get('episode_id')}] \"{item.get('title')}\" (Score: {score:.2f})")
+
         if obs is None:
             print("\nJames: Message received. No meaningful memory extracted.")
             continue
+
         # Display extracted observation signals
         intent    = obs.get("intent", "")
         topics    = obs.get("topics", [])
@@ -80,6 +92,11 @@ def main():
             print("  → Episode matching error (failed during run).")
         else:
             print("  → Episode matching status: Pending / Not active.")
+
+        # Update local conversation
+        conversation_history.append({"role": "user", "content": user_input})
+        assistant_resp = result.get("extracted", {}).get("response") or "JAMES processed the message."
+        conversation_history.append({"role": "assistant", "content": assistant_resp})
 
 if __name__ == "__main__":
     main()

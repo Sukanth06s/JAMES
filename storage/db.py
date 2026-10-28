@@ -11,12 +11,16 @@ functions exported:
     append_json(path,item)     -> add one item to json array file
     generate_id(prefix)        -> "obj_001", "epi_002" , etc
     ensure_memory_dir()        -> create ./memory/ if missing
+    load_all_vectors()         -> load sidecar vectors from vectors.npz
+    save_all_vectors()         -> persist sidecar vectors to vectors.npz
+    append_vector()            -> append one vector to vectors.npz
 """
 
 import json       #reading and writing json
 import os         #checking whether files / directories exists
+import numpy as np
 from config import(
-    MEMORY_PATH, OBSERVATIONS_FILE, CANDIDATES_FILE,EPISODES_FILE, USER_PROFILE_FILE, ID_COUNTERS_FILE,
+    MEMORY_PATH, OBSERVATIONS_FILE, CANDIDATES_FILE, EPISODES_FILE, USER_PROFILE_FILE, ID_COUNTERS_FILE, VECTORS_FILE
 )
 
 # ── ensure_memory_dir ────────────────────────────────────────────────────────
@@ -78,15 +82,17 @@ def save_json(path:str,data):
     """
 
     tmp_path = path+".tmp"
-    #step 1 write everything down to a temp file
-    with open(tmp_path,"w",encoding="utf-8") as f:
-        json.dump(data,f,indent=4,ensure_ascii=False)
-        # indent=4    → human-readable formatting (easier to debug)
-        # ensure_ascii=False → keeps non-ASCII characters (e.g. names)
-
-    #step 2- atomically rename to real
-    os.replace(tmp_path,path)
-    # os.replace is atomic on both Linux and Windows.
+    try:
+        with open(tmp_path,"w",encoding="utf-8") as f:
+            # indent 4 makes file readable 
+            json.dump(data,f,indent=4)
+        
+        # safely replaces the original file
+        os.replace(tmp_path,path)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise e
  
  
 # ── append_json ──────────────────────────────────────────────────────────────
@@ -103,6 +109,8 @@ def append_json(path:str,item:dict):
         item : the dict to append
     """
      existing=load_json(path,default=[])
+     if isinstance(existing, dict):
+         existing = [existing]
      #load what's already there
      existing.append(item)
      #add the new item in the end of the list
@@ -162,7 +170,10 @@ def load_all_observations()->list:
     """
     return every observation stored
     """
-    return load_json(OBSERVATIONS_FILE,default=[])
+    result = load_json(OBSERVATIONS_FILE,default=[])
+    if isinstance(result, dict):
+        return [result]
+    return result if isinstance(result, list) else []
 
 # ── Episode helpers ───────────────────────────────────────────────────────────
  
@@ -176,7 +187,10 @@ def load_all_episodes()->list:
     """
     return every episode
     """
-    return load_json(EPISODES_FILE,default=[])
+    result = load_json(EPISODES_FILE,default=[])
+    if isinstance(result, dict):
+        return [result]
+    return result if isinstance(result, list) else []
 
 def update_episode(updated_episode:dict):
     """
@@ -198,7 +212,10 @@ def update_episode(updated_episode:dict):
     save_json(EPISODES_FILE,episodes)
 
 def load_all_candidates():
-    return load_json(CANDIDATES_FILE,default=[])
+    result = load_json(CANDIDATES_FILE,default=[])
+    if isinstance(result, dict):
+        return [result]
+    return result if isinstance(result, list) else []
 
 def append_candidate(candidate):
     append_json(CANDIDATES_FILE,candidate)
@@ -209,7 +226,7 @@ def update_candidate(updated_candidate):
     for i,candidate in enumerate(candidates):
         if candidate.get("candidate_id")==updated_candidate.get("candidate_id"):
             candidates[i]=updated_candidate
-            save_json(CANDIDATES_FILE,candidate)
+            save_json(CANDIDATES_FILE,candidates)
             return
     print(
          f"[db] WARNING: candidate "
@@ -217,14 +234,53 @@ def update_candidate(updated_candidate):
     )
 
     candidates.append(updated_candidate)
-    save_json(CANDIDATES_FILE,candidate)
+    save_json(CANDIDATES_FILE,candidates)
     
 
 def delete_candidate(candidate_id):
-        candidates=load_all_candidates()
-        candidates=[
-            candidate
-            for candidate in candidates
-            if candidate.get("candidate_id")!=candidate_id
-        ]
-        save_json(CANDIDATES_FILE,candidates)
+    candidates=load_all_candidates()
+    candidates=[
+        candidate
+        for candidate in candidates
+        if candidate.get("candidate_id")!=candidate_id
+    ]
+    save_json(CANDIDATES_FILE,candidates)
+
+# ── Dense Vector Sidecar storage (Option B) ──────────────────────────────────
+
+def load_all_vectors() -> dict:
+    """
+    Load all observation vectors from the binary sidecar file (memory/vectors.npz).
+    Returns a dictionary mapping {obs_id: np.ndarray}.
+    """
+    if not os.path.exists(VECTORS_FILE):
+        return {}
+    try:
+        data = np.load(VECTORS_FILE)
+        return {key: data[key] for key in data.files}
+    except Exception as e:
+        print(f"[db] WARNING: could not load vectors from {VECTORS_FILE}: {e}")
+        return {}
+
+def save_all_vectors(vectors_dict: dict):
+    """
+    Safely saves all vectors to memory/vectors.npz using atomic write.
+    """
+    if not vectors_dict:
+        return
+    tmp_path = VECTORS_FILE + ".tmp.npz"
+    try:
+        np.savez_compressed(tmp_path, **vectors_dict)
+        os.replace(tmp_path, VECTORS_FILE)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        print(f"[db] ERROR: failed to save vectors: {e}")
+
+def append_vector(obs_id: str, vector: np.ndarray):
+    """
+    Appends or updates a single vector in the sidecar storage file.
+    """
+    vectors = load_all_vectors()
+    vectors[obs_id] = vector
+    save_all_vectors(vectors)

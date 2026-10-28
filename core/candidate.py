@@ -5,7 +5,7 @@ from core.episode import(
     create_episode,update_episode_with_observation
 )
 from core.utils import get_current_time
-from storage.db import generate_id
+from core.retrieval import semantic_set_similarity
 
 # ── Candidate settings ───────────────────────────────────
 TOPIC_WEIGHT=0.4
@@ -49,16 +49,18 @@ def calculate_topic_jaccard(observation,candidate):
     observation_topics=observation.get("topics",[])
     candidate_topics=candidate.get("topics",[])
 
-    return calculate_jaccard(observation_topics,candidate_topics)
+    exact_j = calculate_jaccard(observation_topics, candidate_topics)
+    semantic_s = semantic_set_similarity(observation_topics, candidate_topics)
+    return max(exact_j, semantic_s)
 
 def calculate_entity_jaccard(observation, candidate):
     # compares observation entities with candidate participants
     observation_entities = observation.get("entities", [])
     candidate_entities = candidate.get("participants", [])
 
-    return calculate_jaccard(
-        observation_entities,
-        candidate_entities)
+    exact_j = calculate_jaccard(observation_entities, candidate_entities)
+    semantic_s = semantic_set_similarity(observation_entities, candidate_entities)
+    return max(exact_j, semantic_s)
 
 def calculate_score(observation,candidate):
     #candidate the final candidate similarity score

@@ -10,6 +10,7 @@ function EpisodePanel({ result }) {
 
   const episode = result.episode;
   const observation = result.observation;
+  const retrieved = result.retrieved || [];
 
   return (
     <section className="episode-view">
@@ -20,11 +21,11 @@ function EpisodePanel({ result }) {
                     CURRENT MEMORY STATE
                 </span>
 
-                <h2>Current Episode</h2>
+                <h2>Current Episode & Retrieval</h2>
 
                 <p>
                     Inspect how JAMES handled the most recently
-                    processed message.
+                    processed message and what memories were retrieved.
                 </p>
             </div>
 
@@ -78,6 +79,13 @@ function EpisodePanel({ result }) {
                             <span>INTENT</span>
                             <strong>
                                 {observation.intent || "None"}
+                            </strong>
+                        </div>
+
+                        <div className="detail-row">
+                            <span>TOPICS</span>
+                            <strong>
+                                {observation.topics?.join(", ") || "None"}
                             </strong>
                         </div>
 
@@ -188,13 +196,12 @@ function EpisodePanel({ result }) {
                     {result.status === "matched" ? (
                         <>
                             <strong>
-                                Existing episode selected
+                                Existing episode semantically matched
                             </strong>
 
                             <p>
-                                This observation was associated
-                                with an existing episode by the
-                                current episode matching logic.
+                                This observation was associated with an existing episode
+                                by semantic matching on topic meanings, entities, and context.
                             </p>
                         </>
                     ) : result.status === "created" ? (
@@ -204,9 +211,8 @@ function EpisodePanel({ result }) {
                             </strong>
 
                             <p>
-                                No existing episode was selected,
-                                so JAMES created a new episode for
-                                this observation.
+                                No existing episode matched with sufficient semantic similarity,
+                                so JAMES created a new episode for this observation.
                             </p>
                         </>
                     ) : (
@@ -226,10 +232,68 @@ function EpisodePanel({ result }) {
 
             </div>
 
+            {/* RETRIEVED SEMANTIC CONTEXT */}
+            <div className="episode-card full-width">
+
+                <div className="card-heading">
+                    <span className="card-number">
+                        04
+                    </span>
+
+                    <div>
+                        <span className="card-label">
+                            SEMANTIC RETRIEVAL
+                        </span>
+
+                        <h3>
+                            Retrieved Memory Context
+                        </h3>
+                    </div>
+                </div>
+
+                {retrieved.length > 0 ? (
+                    <div className="episode-details">
+                        {retrieved.map((item, idx) => (
+                            <div key={idx} style={{ marginBottom: "1rem", paddingBottom: "1rem", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
+                                <div className="detail-row">
+                                    <span>RELEVANT EPISODE</span>
+                                    <strong>
+                                        [{item.episode_id}] {item.title} (Score: {item.score ? (item.score * 100).toFixed(0) : "N/A"}%)
+                                    </strong>
+                                </div>
+                                {item.topics?.length > 0 && (
+                                    <div className="detail-row">
+                                        <span>TOPICS</span>
+                                        <strong>{item.topics.join(", ")}</strong>
+                                    </div>
+                                )}
+                                {item.observations?.length > 0 && (
+                                    <div style={{ marginTop: "0.5rem" }}>
+                                        <span style={{ fontSize: "0.8rem", color: "#888", display: "block", marginBottom: "0.25rem" }}>
+                                            RELEVANT OBSERVATIONS:
+                                        </span>
+                                        {item.observations.map((obs, oIdx) => (
+                                            <div key={oIdx} style={{ fontSize: "0.85rem", padding: "0.25rem 0", color: "#ddd" }}>
+                                                • <em>[{obs.id}]</em> &ldquo;{obs.text}&rdquo;
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        ))}
+                    </div>
+                ) : (
+                    <p className="empty-value">
+                        No prior memories were retrieved for this message.
+                    </p>
+                )}
+
+            </div>
+
         </div>
 
     </section>
-);
+  );
 }
 
 export default EpisodePanel;

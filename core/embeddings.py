@@ -1,0 +1,183 @@
+"""
+core/embeddings.py
+------------------
+Dense Vector Embeddings Module for JAMES (Option B: Binary Sidecar Storage).
+
+Uses BAAI/bge-small-en-v1.5 dense 384-dimensional vector embeddings via fastembed (ONNX runtime).
+Features:
+1. Thread-safe singleton model loading.
+2. In-memory text vector cache for fast repeated queries.
+3. Persistent binary sidecar storage (memory/vectors.npz) mapping obs_id -> vector array.
+4. O(1) instant vector retrieval for stored observations.
+"""
+
+from typing import List, Union, Optional, Dict
+import numpy as np
+from storage.db import load_all_vectors, save_all_vectors, append_vector, load_all_observations
+
+_EMBED_MODEL = None
+_TEXT_VECTOR_CACHE: Dict[str, np.ndarray] = {}
+_OBS_VECTOR_STORE: Dict[str, np.ndarray] = {}
+_INITIALIZED_STORE = False
+
+
+def get_embedding_model():
+    """
+    Returns the singleton TextEmbedding instance.
+    Loads once on startup.
+    """
+    global _EMBED_MODEL
+    if _EMBED_MODEL is None:
+        try:
+            from fastembed import TextEmbedding
+            _EMBED_MODEL = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+        except Exception as e:
+            print(f"[embeddings] Warning: Could not initialize fastembed: {e}")
+            _EMBED_MODEL = None
+    return _EMBED_MODEL
+
+
+def _ensure_vector_store_loaded():
+    """
+    Loads persisted observation vectors from memory/vectors.npz into memory.
+    """
+    global _OBS_VECTOR_STORE, _INITIALIZED_STORE
+    if not _INITIALIZED_STORE:
+        _OBS_VECTOR_STORE = load_all_vectors()
+        _INITIALIZED_STORE = True
+
+
+def embed_text(text: str) -> Optional[np.ndarray]:
+    """
+    Generates a normalized 384-dimensional dense vector for a single string.
+    Uses in-memory cache to guarantee sub-millisecond repeated queries.
+    """
+    if not text or not str(text).strip():
+        return None
+
+    clean_text = str(text).strip()
+    if clean_text in _TEXT_VECTOR_CACHE:
+        return _TEXT_VECTOR_CACHE[clean_text]
+
+    model = get_embedding_model()
+    if model is None:
+        return None
+
+    try:
+        vectors = list(model.embed([clean_text]))
+        if vectors:
+            vec = np.array(vectors[0], dtype=np.float32)
+            norm = np.linalg.norm(vec)
+            if norm > 0:
+                vec = vec / norm
+            _TEXT_VECTOR_CACHE[clean_text] = vec
+            return vec
+    except Exception as e:
+        print(f"[embeddings] Error embedding text '{clean_text[:30]}': {e}")
+
+    return None
+
+
+def get_observation_vector(obs_id: str) -> Optional[np.ndarray]:
+    """
+    Retrieves the precomputed dense vector for an observation by ID.
+    O(1) time complexity.
+    """
+    _ensure_vector_store_loaded()
+    return _OBS_VECTOR_STORE.get(obs_id)
+
+
+def store_observation_vector(
+    obs_id: str,
+    text: str,
+    topics: Optional[List[str]] = None,
+    entities: Optional[List[str]] = None
+) -> Optional[np.ndarray]:
+    """
+    Embeds an observation's full representation and persists it to the
+    binary sidecar storage file (memory/vectors.npz).
+    """
+    _ensure_vector_store_loaded()
+    topics_str = " ".join(topics or [])
+    entities_str = " ".join(entities or [])
+    rep_text = f"{text} {topics_str} {entities_str}".strip()
+
+    vec = embed_text(rep_text)
+    if vec is not None:
+        _OBS_VECTOR_STORE[obs_id] = vec
+        append_vector(obs_id, vec)
+    return vec
+
+
+def sync_all_observation_vectors() -> int:
+    """
+    Indexes and saves dense vectors for all existing observations in
+    memory/observations.json that do not yet have a vector in vectors.npz.
+    Returns the count of newly embedded observations.
+    """
+    _ensure_vector_store_loaded()
+    observations = load_all_observations()
+    missing = [obs for obs in observations if obs.get("id") and obs["id"] not in _OBS_VECTOR_STORE]
+
+    if not missing:
+        return 0
+
+    print(f"[embeddings] Indexing {len(missing)} observations into vectors.npz...")
+    new_vectors = {}
+    for obs in missing:
+        obs_id = obs["id"]
+        topics_str = " ".join(obs.get("topics", []))
+        entities_str = " ".join(obs.get("entities", []))
+        rep_text = f"{obs.get('text', '')} {topics_str} {entities_str}".strip()
+        vec = embed_text(rep_text)
+        if vec is not None:
+            new_vectors[obs_id] = vec
+            _OBS_VECTOR_STORE[obs_id] = vec
+
+    if new_vectors:
+        save_all_vectors(_OBS_VECTOR_STORE)
+        print(f"[embeddings] Successfully saved {len(new_vectors)} vectors to memory/vectors.npz")
+
+    return len(new_vectors)
+
+
+def dense_cosine_similarity(text1: str, text2: str, calibrated: bool = True) -> float:
+    """
+    Computes cosine similarity (0.0 to 1.0) between the dense vector embeddings
+    of two strings.
+    If calibrated=True, shifts the baseline from ambient embedding space (~0.50)
+    to a calibrated [0.0, 1.0] scale so unrelated sentences score ~0.0.
+    """
+    if not text1 or not text2:
+        return 0.0
+    if text1.strip().lower() == text2.strip().lower():
+        return 1.0
+
+    v1 = embed_text(text1)
+    v2 = embed_text(text2)
+
+    if v1 is None or v2 is None:
+        return 0.0
+
+    raw_sim = float(np.dot(v1, v2))
+    if not calibrated:
+        return max(0.0, min(1.0, raw_sim))
+
+    # Baseline ambient shift: BGE embeddings have ~0.50 average similarity for unrelated text
+    baseline = 0.50
+    calibrated_sim = (raw_sim - baseline) / (1.0 - baseline)
+    return max(0.0, min(1.0, calibrated_sim))
+
+
+def dense_vector_similarity(vec1: np.ndarray, vec2: np.ndarray, calibrated: bool = True) -> float:
+    """
+    Computes cosine similarity directly between two pre-computed unit vectors.
+    """
+    if vec1 is None or vec2 is None:
+        return 0.0
+    raw_sim = float(np.dot(vec1, vec2))
+    if not calibrated:
+        return max(0.0, min(1.0, raw_sim))
+    baseline = 0.50
+    calibrated_sim = (raw_sim - baseline) / (1.0 - baseline)
+    return max(0.0, min(1.0, calibrated_sim))

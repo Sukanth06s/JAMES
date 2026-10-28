@@ -7,7 +7,7 @@
     "test": "tests"
   },
   "scripts": {
-    "start": "concurrently \"python -m uvicorn backend.api:app --reload\" \"cd frontend && npm run dev\""
+    "start": "concurrently \"python -m uvicorn api:app --reload --port 8000\" \"cd frontend && npm run dev\""
   },
   "repository": {
     "type": "git",

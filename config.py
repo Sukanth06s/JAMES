@@ -30,6 +30,11 @@ USER_PROFILE_FILE="./memory/user_profile.json"
 # long term stable user facts
 #format: json object {...}
 
+# ── Dense Vector Sidecar File ────────────────────────────
+VECTORS_FILE="./memory/vectors.npz"
+# stores dense 384-dimensional vector embeddings for observations
+# format: compressed numpy archive mapping obs_id -> vector array
+
 # ── ID counters file ─────────────────────────────────────
 ID_COUNTERS_FILE="./memory/id_counters.json"
 # tracks the last numeric suffix of obj_xx and epi_xx ids
