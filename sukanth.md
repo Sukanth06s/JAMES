@@ -179,3 +179,149 @@ Confirms that binary dense vectors are stored decoupled from the JSON files.
 With the backend running, open:
 `http://127.0.0.1:8000/docs`
 Try the `GET /retrieve` or `POST /retrieve` endpoint with any query string.
+
+
+---
+
+## 05-12-2026: JAMES V2/V3 — Clean Orthogonal Retrieval, Guarded Memory Evolution, Tuning, 3-Tier Speed Engine & Emerald UI Overhaul
+
+This release upgrades JAMES from the early thesaurus prototype (`55e6b9e` / `d170a92`) into an empirically tuned, hallucination-resistant, full-stack adaptive memory system with startup ONNX pre-warming, a 3-tier Groq reasoning switcher, full telemetry, and a redesigned Emerald UI.
+
+---
+
+### 1. Required Packages & CLI Setup Commands (Fresh Machine Setup)
+
+#### Step 1: Python Environment & Backend Packages (Python 3.10+)
+Create and activate a virtual environment (recommended), then install all required Python dependencies:
+
+```powershell
+# Create & activate virtual environment (Windows PowerShell)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# Core backend, embeddings & LLM dependencies
+pip install fastapi uvicorn pydantic fastembed numpy groq python-dotenv
+
+# Optional (only needed if running test chart/report generators)
+pip install matplotlib
+```
+
+Verified package versions used in this release:
+- `fastapi==0.139.0` (REST API + `lifespan` startup pre-warming)
+- `uvicorn==0.46.0` (ASGI web server)
+- `pydantic==2.13.3` (request/response schema validation)
+- `fastembed==0.9.1` (local ONNX CPU runtime for `BAAI/bge-small-en-v1.5`)
+- `numpy==2.2.6` (L2 vector math + `memory/vectors.npz` binary sidecar)
+- `groq==1.4.0` (free-tier Groq inference client for `Fast / Balanced / Deep` tiers)
+- `python-dotenv==1.2.2` (`.env` loader for `GROQ_API_KEY`)
+- `matplotlib==3.10.9` (optional, parameter sweep chart generation)
+
+#### Step 2: Environment Variable Configuration
+Create a `.env` file in the repository root (`c:\...\james_v2\.env`):
+```env
+GROQ_API_KEY=your_groq_api_key_here
+```
+
+#### Step 3: Node / Frontend Dependencies (Node.js 18+)
+```powershell
+# Root dev dependency (concurrently to launch backend + frontend together)
+npm install
+
+# Frontend React 19 + Vite 8 dependencies
+npm install --prefix frontend
+```
+
+#### Step 4: Run JAMES (Development & Production Build Commands)
+```powershell
+# Option A: Start BOTH FastAPI backend (port 8000) and Vite React frontend (port 5173) together
+npm start
+
+# Option B: Run backend only (with startup ONNX & vector store pre-warming)
+python -m uvicorn api:app --reload --port 8000
+
+# Option C: Run frontend dev server only
+npm run --prefix frontend dev
+
+# Option D: Verify production frontend bundle builds cleanly
+npm run --prefix frontend build
+
+# Option E: Run CLI terminal loop
+python main.py
+```
+
+#### Step 5: Run Verification & Tuning Test Suites (In-Memory / Non-Destructive)
+```powershell
+# 1. Core retrieval V2 unit & separation regression tests (6/6)
+python -m tests.test_retrieval
+
+# 2. Retrieval precision, 3-zone routing & temporal ordering benchmark
+python -m tests.benchmark_retrieval
+
+# 3. Heavy 110-observation suite (pollution, hallucination, rush queries, Drone vs SCARA)
+python -m tests.test_100_obs_suite
+
+# 4. 9 White-Box invariant assertions + 202-observation Black-Box stress sweep (K=3..8)
+python -m tests.test_blackbox_whitebox
+
+# 5. 12 Red-Team adversarial edge-case tests (homonyms, shared-owner conflicts, dedup, None resilience)
+python -m tests.test_adversarial_edge_cases
+
+# 6. Sequential one-by-one empirical constant sweep (run tune_and_report.py)
+python -m tests.tune_and_report
+```
+
+---
+
+### 2. Detailed Incremental Changelog (Since Commit `55e6b9e`)
+
+#### A. Clean 2-Signal Retrieval Engine (`core/retrieval.py` & `core/embeddings.py`)
+- **Removed Bloat & False-Inflation Heuristics**: Replaced the 724-line `SEMANTIC_CLUSTERS` thesaurus, custom stemmer, recursive word similarity, and soft-Jaccard inflation with two clean orthogonal signals:
+  - `score = 0.75 * calibrated_dense_sim + 0.25 * exact_query_keyword_recall`
+- **Zero Self-Comparison Guarantee (`prepare_query`)**: Computes the query vector and tokens **once** before scanning storage—never using candidate observation fields as query hints.
+- **Scoped Anaphora Stitching**: Prepends the previous user turn only for short turns (`<= 4` words), short demonstratives (`<= 7` words with `_AMBIGUOUS_REFS`), or pure third-person pronouns (`<= 10` words with `_PURE_PRONOUNS`), stopping long self-contained questions (e.g., `"How does this SCARA robotic arm work?"`) from bleeding earlier topics (`EDGE-01`).
+- **Dual Independent Search + Founding Observation Lock**: Searches `observations.json` (`threshold=0.28, top_k=4`) and `episodes.json` (`threshold=0.28, top_k=2`) independently so observations are never hidden behind episode boundaries, and guarantees each matched episode retains its founding observation (`related_observations[0]`) so early teammate/goal facts are never crowded out.
+- **Anti-Pollution Guards**:
+  - `superseded_penalty = 0.45`: Automatically down-weights outdated/replaced facts (`metadata["status"] == "superseded"`).
+  - `question_penalty = 0.55` + unified `is_inquiry_intent()`: Down-weights short past questions (`"inquiring"`, `"inquiry"`, `"inquiry/recalling"`, `"recalling"`, `"asking"`).
+- **Separate Summary vs Metadata Embedding**: Embeds `episode.metadata["summary"]` separately from `title + topics + participants` (`max(meta_dense_sim, summary_dense_sim)`), eliminating vector dilution.
+- **Generic Entity Filtering & Conflicting-Team Detector**: Added `_GENERIC_ENTITY_TOKENS` (including boilerplate words `"smart"`, `"agent"`, `"project"`, and role labels `"teammate"`, `"partner"`, `"friend"`, `"user"`) inside `token_jaccard_similarity(..., ignore_generic_entities=True)`, plus `has_conflicting_entities()` and `None`-safe string helpers (`clean_str_list`, `append_unique_ci`).
+- **Dense Calibration (`core/embeddings.py`)**: Added `dense_vector_similarity()` shifting BGE's ~0.50 ambient floor via `(raw_sim - 0.50) / 0.50`, plus `reset_in_memory_vectors()` for memory clears.
+
+#### B. 3-Zone Episode Matching, Candidate Layer & Living Evolution (`core/episode.py` & `core/candidate.py`)
+- **Empirically Tuned Constants (Locked from 202-Obs Sweeps)**:
+  - Episode weights: `w_dense=0.70, w_entity=0.20, w_topic=0.10` (with empty-entity rush re-normalization `0.875 * dense_sim + 0.125 * topic_jaccard` when `obs_entities=[]`).
+  - Episode routing thresholds: `high_threshold=0.50`, `low_threshold=0.35`, `uncontested_threshold=0.46`, `min_margin=0.08` (`close_competition` tie guard).
+  - Bounded additive bonuses: `max_total_bonus=0.08` (across retrieval prior `+0.04`, recency `+0.05`, cohesion `<= 0.05`).
+  - Anti-merge guards: `disjoint_cap=0.45` (episodes) / `CANDIDATE_DISJOINT_CAP=0.38` (candidates) with `narrative_override=0.58`—prevents conflicting teams (even sharing 1 owner name like `"Sukanth"`) or shared topics with different entities (`ROV` vs `FPV`) from silently merging.
+  - Candidate settings: `SIMILARITY_THRESHOLD=0.44`, `CANDIDATE_LOW_THRESHOLD=0.35`, `MIN_OBSERVATIONS_FOR_EPISODE=3` (`K=3` swept best across `K=3..8` with `97.7%` purity, `8/8` real episodes, `0/55` stray promotions).
+- **Non-Destructive Memory Evolution (`_evolve_episode_metadata`, `_build_episode_title`)**:
+  - Anchors episode titles to the first 2 core topics + primary entity so later subtopics never overwrite project identity (fixes the Drone + SCARA mega-cluster rename bug).
+  - Moves removed entities into `metadata["past_participants"]` + chronological `metadata["evolution"]` rather than erasing history.
+  - Word-safe rolling summary (`_truncate_word_safe(..., 240)` origin + active participants + latest) prevents mid-word name chopping (e.g., `"teammate nam."` bug).
+  - Case/whitespace-insensitive deduplication (`append_unique_ci`) across `topics`, `participants`, and `past_participants`.
+  - Candidate duplicate `obs_id` guard, rolling candidate `summary`, `prune_stale_candidates(max_age_days=14)`, and `merge_episodes()`.
+
+#### C. Pipeline Orchestration, Storage, Superseding & Telemetry (`core/processor.py`, `storage/db.py`, `config.py`, `api.py`)
+- **Read-Only Query Skip Gate**: Skips persisting pure questions/fillers (`is_inquiry_intent` or empty extraction) to stop database pollution in `observations.json`.
+- **Automatic Superseding (`_mark_superseded_observations` + `db.update_observation`)**: When `remove_entities` replaces someone (e.g., *"remove Vijay and add Sid"*), older episode observations mentioning the removed entity are automatically tagged `metadata["status"] = "superseded"` so current facts always outrank stale ones.
+- **Auditability & Stage Telemetry**: Added `memory/decision_logbook.json` and `memory/query_timings.json` recording stage-by-stage latencies (`retrieval_ms`, `llm_extraction_ms`, `observation_storage_ms`, `episode_matching_ms`), full episode scores, and `model_info`.
+- **Human-in-the-Loop Ambiguity Endpoints (`api.py`)**: Added `POST /episodes/confirm`, `POST /episodes/merge`, `POST /candidates/prune`, `GET /logbook`, `GET /timings`, `POST /timings/clear`, `POST /memory/clear`, and `GET /models`.
+- **Startup Latency Removal & Windows Encoding Guard**: FastAPI `lifespan` pre-warms `BAAI/bge-small-en-v1.5` ONNX + `vectors.npz` on server boot; `sys.stdout`/`sys.stderr` UTF-8 reconfiguration + `_log()` prevents Windows `cp1252` `UnicodeEncodeError` crashes on Greek/math symbols (`σ`, `→`).
+
+#### D. 3-Tier Speed & Reasoning Switcher + Stronger Grounding Prompts (`llm/extractor.py`, `llm/prompts.py`)
+- **3 Reasoning Presets (`MODEL_PRESETS`)**:
+  - `fast`: `openai/gpt-oss-20b` (`reasoning_effort="low"`)
+  - `balanced`: `openai/gpt-oss-20b` (`reasoning_effort="medium"`)
+  - `deep`: `qwen/qwen3.8-27b` (`reasoning_effort="high"`)
+- **JSON Mode + Receipt Capture**: Uses `response_format={"type": "json_object"}` (with safe fallback), strips `<think>...</think>` blocks if present, and returns live Groq API execution proof (`response.model`, `response.usage` token counts, `verified`).
+- **Prompt Improvements (`llm/prompts.py`)**: Resolves role terms (`"my teammate"`) to real names from `RETRIEVED INFORMATION` instead of `[Teammate's Name]`, ignores generic role entities, requests single lowercase intents, and forbids fabricating unprovided test metrics.
+
+#### E. Emerald UI Overhaul, Telemetry Side Panel & Dot-Matrix Reveal (`frontend/`)
+- **Full-Width Emerald Design System (`index.css`, `App.css`)**: Replaced Vite's centered `1126px` wrapper and dark-mode contrast conflicts with responsive full-width (`1580px`) emerald/mint-accented layouts.
+- **Model Switcher & Clean Side Telemetry (`Chat.jsx`, `QueryTimingsPanel.jsx`)**: 3-tier `Fast / Balanced / Deep` selector in Chat header; clean stage-breakdown cards + **Active Model** verification card (showing `Model`, `Reasoning`, `Tokens Used`, `Verified`) in the right telemetry panel without cluttering chat bubbles.
+- **2x2 Bento Grids & 3-Column Workbench (`SignalPanel.jsx`, `EpisodePanel.jsx`, `MemoryBrowser.jsx`)**: Arranged `Signals` and `Current Episode` into clean 2x2 grids, fixed light-on-light retrieved observation text, and rebuilt `Memory & History` into a 3-column workbench (`Episode History` | `Candidate Memory` | `Selected Episode Inspector`).
+- **Rich Chat Markdown & Dot-Matrix Transition (`FormattedMessage.jsx`, `DotMatrixTransition.jsx`, `App.jsx`)**: Supports collapsed/multi-line Markdown tables, continuous `<ol start={...}>` numbering, inline code pills, and a 60fps canvas hanging-chain dot-matrix title reveal on page transitions with a **`Transitions: On / Off`** toggle in the header.
+
+#### F. Engineering Architecture Report & Test Suites (`tests/` & `JAMES_Architecture_and_Optimization_Report.pdf`)
+- Added [JAMES_Architecture_and_Optimization_Report.pdf](JAMES_Architecture_and_Optimization_Report.pdf) (17-page visual low-level guide covering data flow, retrieval math, memory evolution, constant tuning charts, 3-generation history, and 9 major bug breakdowns).
+- Added [tests/test_adversarial_edge_cases.py](tests/test_adversarial_edge_cases.py), [tests/test_blackbox_whitebox.py](tests/test_blackbox_whitebox.py), [tests/test_100_obs_suite.py](tests/test_100_obs_suite.py), [tests/benchmark_retrieval.py](tests/benchmark_retrieval.py), [tests/benchmark_candidate_sweep.py](tests/benchmark_candidate_sweep.py), and [tests/tune_and_report.py](tests/tune_and_report.py).

@@ -1,699 +1,477 @@
 """
 core/retrieval.py
 -----------------
-Dense Vector & Semantic Retrieval Engine for JAMES.
+Clean, logic-based Retrieval Engine (V2) for JAMES.
 
-This module provides context retrieval across episodes and observations using
-dense vector embeddings (BAAI/bge-small-en-v1.5) with binary sidecar storage (Option B)
-combined with symbolic semantic matching (domain concept clusters, stems, and soft set alignment).
-
-Key Capabilities:
-1. Dense Vector Embeddings (384-dimensional unit-normalized dense vectors).
-2. Binary Sidecar Vector Storage (memory/vectors.npz for fast O(1) lookups).
-3. Word Meaning & Concept Matching (thesaurus of domain concepts, synonyms, stems).
-4. Soft Semantic Set Alignment (for comparing topic lists and entity lists).
-5. Hybrid Observation & Episode Scoring (dense cosine similarity + symbolic concepts).
-6. Context Reconstruction (builds structured working context for LLM prompt injection).
+Design principles:
+1. Two orthogonal signals only:
+   - Dense vector cosine similarity (BAAI/bge-small-en-v1.5 via core/embeddings.py)
+   - Exact normalized keyword/set Jaccard overlap
+2. Query features (embedding + tokens) are computed ONCE per request — never inside
+   the candidate loop, and never derived from candidate observation metadata.
+3. Observation discovery is independent of episode membership: all observations are
+   searched directly so an episode can never hide a relevant memory.
+4. No manual thesaurus clusters, no custom stemmer, no recursive word similarity,
+   and no many-to-one soft-Jaccard inflation.
 """
 
 import re
-import difflib
-from typing import List, Dict, Any, Optional, Tuple, Set
+from typing import List, Dict, Any, Optional, Set, Iterable
 from storage.db import load_all_episodes, load_all_observations
-from core.embeddings import (
-    dense_cosine_similarity, embed_text, get_observation_vector,
-    dense_vector_similarity, sync_all_observation_vectors
-)
+from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
 
 
-# ── Domain Semantic Concept Clusters ──────────────────────────────────────────
-# Words in the same cluster represent closely related or synonymous meanings.
-SEMANTIC_CLUSTERS = [
-    # Robotics & Actuation
-    {
-        "robotics", "robot", "robots", "robotic", "manipulator", "arm", "kinematics",
-        "forward kinematics", "inverse kinematics", "end effector", "gripper",
-        "articulated", "dof", "degrees of freedom", "joint", "joints", "link", "links",
-        "humanoid", "bipedal", "mobile robot", "slam", "ros", "ros2"
-    },
-    # Motors & Actuators
-    {
-        "motor", "motors", "servo", "servos", "actuator", "actuators", "stepper",
-        "steppers", "dc motor", "bldc", "brushless", "solenoid", "drive", "drives",
-        "driver", "mg995", "dynamixel", "motor control"
-    },
-    # Mechanics, Torque & Forces
-    {
-        "torque", "force", "forces", "load", "payload", "moment", "stress", "strain",
-        "mechanical", "gear", "gears", "gearbox", "transmission", "pulley", "bearing",
-        "linkage", "mechanism", "mechanisms", "rigidity", "payload capacity"
-    },
-    # Troubleshooting, Debugging & Errors
-    {
-        "debug", "debugging", "debugger", "troubleshoot", "troubleshooting", "fix",
-        "fixing", "fixes", "fixed", "repair", "repairing", "resolve", "resolving",
-        "resolution", "error", "errors", "bug", "bugs", "issue", "issues", "fault",
-        "exception", "crash", "failing", "failed", "failure", "broken", "malfunction",
-        "overfitting", "underfitting"
-    },
-    # Wiring & Electronics
-    {
-        "wire", "wiring", "wired", "circuit", "circuitry", "electrical", "electronic",
-        "pin", "pins", "connection", "connections", "voltage", "current", "ground",
-        "gnd", "vcc", "pwm", "gpio", "schematic", "pcb", "breadboard", "soldering",
-        "power supply", "battery"
-    },
-    # Calculation & Computation
-    {
-        "calculate", "calculating", "calculation", "calculations", "compute",
-        "computing", "computation", "computations", "evaluate", "evaluating",
-        "evaluation", "estimating", "estimation", "formula", "equation", "math",
-        "algorithm", "mathematical", "matrix", "matrices", "derivative"
-    },
-    # Rocket Science & Propulsion
-    {
-        "rocket", "rockets", "rocketry", "rocket science", "propulsion", "propellant",
-        "propellants", "propulsion system", "engine", "engines", "thruster", "thrusters",
-        "cryogenic", "cryogenic engine", "liquid propulsion", "solid propulsion",
-        "combustion", "nozzle", "chamber", "thrust", "specific impulse", "isp",
-        "launch", "spacecraft", "aerospace", "spacex", "orbit", "orbital"
-    },
-    # Learning, Study & Research
-    {
-        "learn", "learning", "study", "studying", "student", "explore", "exploring",
-        "exploration", "understand", "understanding", "grasp", "tutorial", "tutorials",
-        "course", "courses", "lecture", "textbook", "reading", "read", "practice",
-        "practicing", "research", "researching"
-    },
-    # Building, Development & Engineering
-    {
-        "build", "building", "develop", "developing", "development", "developer",
-        "create", "creating", "creation", "implement", "implementing", "implementation",
-        "construct", "constructing", "construction", "code", "coding", "program",
-        "programming", "craft", "design", "designing", "project", "projects", "architecture"
-    },
-    # APIs & Web Services
-    {
-        "api", "apis", "rest", "restful", "endpoint", "endpoints", "route", "routes",
-        "routing", "request", "requests", "response", "responses", "http", "https",
-        "fastapi", "flask", "express", "django", "postman", "fetch", "axios"
-    },
-    # Backend & Servers
-    {
-        "backend", "back-end", "server", "servers", "microservice", "microservices",
-        "architecture", "service", "services", "worker", "handler", "controller",
-        "middleware", "node", "nodejs", "bun"
-    },
-    # Databases & Storage
-    {
-        "database", "databases", "db", "sql", "sqlite", "postgres", "postgresql",
-        "mysql", "mongodb", "redis", "query", "queries", "orm", "sqlalchemy",
-        "schema", "migration", "table", "tables", "storage", "persist", "persistence"
-    },
-    # Frontend & UI
-    {
-        "frontend", "front-end", "ui", "user interface", "gui", "client", "web",
-        "react", "nextjs", "vue", "svelte", "css", "html", "component", "components",
-        "screen", "page", "dashboard", "layout", "view", "render", "rendering", "styling"
-    },
-    # AI, ML & Data Science
-    {
-        "ai", "artificial intelligence", "machine learning", "ml", "deep learning", "dl",
-        "neural network", "neural networks", "cnn", "rnn", "transformer", "transformers",
-        "llm", "large language model", "embeddings", "embedding", "model", "models",
-        "weights", "training", "inference", "gradient descent", "backpropagation", "rag"
-    },
-    # Testing & Verification
-    {
-        "test", "testing", "tests", "unit test", "benchmark", "benchmarking", "evaluate",
-        "evaluation", "validation", "validate", "verifying", "verify", "assert", "assertion"
-    },
-    # Hardware & Embedded
-    {
-        "hardware", "microcontroller", "microcontrollers", "embedded", "arduino", "esp32",
-        "raspberry pi", "rpi", "stm32", "sensor", "sensors", "imu", "gyro",
-        "accelerometer", "lidar", "ultrasonic", "encoder", "encoders"
-    },
-    # Automation & Commercial Applications
-    {
-        "cashier", "supermarket", "supermarket automation", "store", "checkout", "retail",
-        "automation", "autonomous", "autonomous robotics", "warehouse", "kiosk"
-    },
-    # Personal Development & Hobbies
-    {
-        "karate", "martial arts", "exercise", "exercising", "gym", "workout", "fitness",
-        "running", "marathon", "sports", "football", "soccer", "guitar", "music",
-        "drawing", "art", "photography", "language", "spanish"
-    }
-]
+_STOP_WORDS = {
+    "the", "a", "an", "is", "are", "am", "was", "were", "be", "been", "being",
+    "in", "on", "at", "to", "for", "with", "by", "about", "from", "into", "of",
+    "and", "or", "but", "so", "if", "as", "what", "which", "who", "when",
+    "where", "why", "how", "all", "any", "both", "each", "few", "more", "most",
+    "other", "some", "no", "nor", "not", "only", "own", "same", "than", "too",
+    "very", "can", "will", "just", "should", "now", "i", "me", "my", "myself",
+    "we", "our", "you", "your", "it", "its", "this", "that", "these", "those",
+}
 
-# Inverted index: word -> set of cluster indices
-_WORD_TO_CLUSTER: Dict[str, Set[int]] = {}
-for _c_idx, _c_words in enumerate(SEMANTIC_CLUSTERS):
-    for _w in _c_words:
-        _w_norm = _w.lower().strip()
-        if _w_norm not in _WORD_TO_CLUSTER:
-            _WORD_TO_CLUSTER[_w_norm] = set()
-        _WORD_TO_CLUSTER[_w_norm].add(_c_idx)
+_AMBIGUOUS_REFS = {"it", "that", "this", "they", "them", "those", "continue", "yes", "ok", "okay"}
+_PURE_PRONOUNS = {"it", "they", "them", "those", "continue"}
 
 
-# ── Morphological Normalizer (Stemmer) ────────────────────────────────────────
-_COMMON_SUFFIXES = [
-    "abilities", "ability", "ational", "ization", "isation",
-    "atively", "iveness", "fulness", "ousness", "bilities",
-    "tional", "lessly", "ations", "ation", "ities", "istic",
-    "ening", "ement", "ments", "fully", "eness", "ative",
-    "izing", "ising", "ized", "ised", "ings", "ible", "able",
-    "ment", "ence", "ance", "ness", "ions", "tion", "sion",
-    "ting", "ring", "king", "ling", "ping", "ding", "sing",
-    "zing", "xing", "ying", "ies", "ing", "ied", "ier", "est",
-    "ely", "ers", "ors", "ity", "ive", "ous", "ful", "ant",
-    "ent", "ism", "ist", "ize", "ise", "ary", "ory", "ed",
-    "es", "er", "or", "ly", "al", "ic", "s"
-]
-
-def stem_word(word: str) -> str:
-    """
-    Lightweight, deterministic stemmer for English word roots.
-    """
-    w = word.lower().strip()
-    if len(w) <= 3:
-        return w
-    for suff in _COMMON_SUFFIXES:
-        if len(w) > len(suff) + 2 and w.endswith(suff):
-            return w[:-len(suff)]
-    return w
+# Safely converts any iterable into a list of stripped non-empty strings (ignoring None).
+def clean_str_list(items: Optional[Iterable[Any]]) -> List[str]:
+    cleaned: List[str] = []
+    for item in (items or []):
+        if item is None:
+            continue
+        s = str(item).strip()
+        if s:
+            cleaned.append(s)
+    return cleaned
 
 
-def tokenize(text: str) -> List[str]:
-    """
-    Extract alphanumeric tokens from text, preserving compound acronyms.
-    """
+# Appends items into target in-place without case-insensitive duplicates or blank entries.
+def append_unique_ci(target: List[str], items: Optional[Iterable[Any]]) -> None:
+    seen = {str(x).strip().lower() for x in target if x is not None and str(x).strip()}
+    for item in clean_str_list(items):
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            target.append(item)
+
+
+# Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens.
+def tokenize(text: str) -> Set[str]:
     if not text:
-        return []
-    raw_tokens = re.findall(r"[a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*", text.lower())
-    clean = []
-    for token in raw_tokens:
-        token = token.replace("_", " ").replace("-", " ")
-        for sub in token.split():
-            sub = sub.strip()
-            if len(sub) > 1 and not sub.isdigit():
-                clean.append(sub)
-    return clean
+        return set()
+    raw = re.findall(r"[a-zA-Z0-9]+", text.lower())
+    return {t for t in raw if len(t) > 1 and not t.isdigit() and t not in _STOP_WORDS}
 
 
-# ── Semantic Word Similarity ──────────────────────────────────────────────────
-
-def word_semantic_similarity(w1: str, w2: str) -> float:
-    """
-    Calculates semantic similarity between two single words (0.0 to 1.0)
-    using exact matching, morphological stems, conceptual clusters,
-    dense vector cosine similarity, and string edit distance.
-    """
-    w1, w2 = w1.lower().strip(), w2.lower().strip()
-    if not w1 or not w2:
+# Computes exact Jaccard similarity |A ∩ B| / |A ∪ B| on two collections of strings (case-insensitive).
+def jaccard_similarity(items_a: Iterable[str], items_b: Iterable[str]) -> float:
+    set_a = {str(x).lower().strip() for x in (items_a or []) if str(x).strip()}
+    set_b = {str(x).lower().strip() for x in (items_b or []) if str(x).strip()}
+    if not set_a or not set_b:
         return 0.0
-
-    # 1. Exact match
-    if w1 == w2:
-        return 1.0
-
-    # 2. Check semantic concept cluster overlap (meaning of words)
-    c1 = _WORD_TO_CLUSTER.get(w1)
-    c2 = _WORD_TO_CLUSTER.get(w2)
-    if c1 and c2 and (c1 & c2):
-        return 0.88
-
-    # 3. Stem equivalence
-    s1, s2 = stem_word(w1), stem_word(w2)
-    if s1 == s2:
-        return 0.92
-
-    # Stem-level cluster overlap
-    sc1 = _WORD_TO_CLUSTER.get(s1)
-    sc2 = _WORD_TO_CLUSTER.get(s2)
-    if sc1 and sc2 and (sc1 & sc2):
-        return 0.85
-
-    # 4. Dense vector embedding similarity
-    dense_sim = dense_cosine_similarity(w1, w2)
-    if dense_sim >= 0.70:
-        return dense_sim
-
-    # 5. Substring containment for compound terms (e.g., 'robot' in 'robotic')
-    if len(w1) >= 4 and len(w2) >= 4:
-        if w1 in w2 or w2 in w1:
-            ratio = min(len(w1), len(w2)) / max(len(w1), len(w2))
-            return 0.75 + (ratio * 0.15)
-
-    # 6. Fuzzy edit similarity
-    seq_ratio = difflib.SequenceMatcher(None, w1, w2).ratio()
-    if seq_ratio >= 0.82:
-        return seq_ratio * 0.85
-
-    return 0.0
+    union = set_a | set_b
+    return len(set_a & set_b) / len(union)
 
 
-# ── Semantic Phrase & Set Similarity ──────────────────────────────────────────
+_GENERIC_ENTITY_TOKENS = {
+    "smart", "system", "systems", "agent", "project", "app", "application",
+    "tool", "bot", "device", "module", "platform", "service", "unit", "new",
+    "teammate", "partner", "friend", "user", "client", "team",
+}
 
-def phrase_semantic_similarity(p1: str, p2: str) -> float:
-    """
-    Calculates semantic similarity between two short phrases or terms
-    using dense vector embeddings and soft token alignment.
-    """
-    p1_clean = p1.lower().strip()
-    p2_clean = p2.lower().strip()
 
-    if not p1_clean or not p2_clean:
+# Returns True when an LLM-extracted intent represents a read-only question/lookup
+# (handles phrasing variations like "inquiry", "inquiring", "inquiry/recalling", "asking").
+def is_inquiry_intent(intent: str | None) -> bool:
+    norm = (intent or "").strip().lower()
+    if not norm:
+        return False
+    if norm in {"inquiring", "recalling", "reviewing", "querying", "asking", "inquiry"}:
+        return True
+    return any(tok in norm for tok in ("inquir", "recall", "query", "asking"))
+
+
+# Computes token-level Jaccard similarity across two collections of phrases/entities
+# so phrasing variations (e.g., "smart parking agent" vs "smart parking system") still match.
+# When ignore_generic_entities=True, strips generic descriptor words ("smart", "agent", "system")
+# so two unrelated projects ("smart fridge" vs "smart house") cannot match on adjectives alone.
+def token_jaccard_similarity(
+    items_a: Iterable[str],
+    items_b: Iterable[str],
+    ignore_generic_entities: bool = False
+) -> float:
+    tokens_a: Set[str] = set()
+    for item in (items_a or []):
+        tokens_a.update(tokenize(str(item)))
+    tokens_b: Set[str] = set()
+    for item in (items_b or []):
+        tokens_b.update(tokenize(str(item)))
+
+    if ignore_generic_entities:
+        filtered_a = tokens_a - _GENERIC_ENTITY_TOKENS
+        filtered_b = tokens_b - _GENERIC_ENTITY_TOKENS
+        # Only use filtered sets if both still have at least one specific token
+        if filtered_a and filtered_b:
+            tokens_a, tokens_b = filtered_a, filtered_b
+
+    if not tokens_a or not tokens_b:
         return 0.0
-    if p1_clean == p2_clean:
-        return 1.0
-
-    # 1. Dense vector cosine similarity
-    dense_sim = dense_cosine_similarity(p1_clean, p2_clean)
-
-    # 2. Check direct phrase in semantic clusters
-    c1 = _WORD_TO_CLUSTER.get(p1_clean)
-    c2 = _WORD_TO_CLUSTER.get(p2_clean)
-    cluster_score = 0.90 if (c1 and c2 and (c1 & c2)) else 0.0
-
-    tokens1 = tokenize(p1_clean)
-    tokens2 = tokenize(p2_clean)
-
-    if not tokens1 or not tokens2:
-        return max(dense_sim, cluster_score)
-
-    # Bidirectional soft word alignment
-    align_1_to_2 = sum(
-        max((word_semantic_similarity(t1, t2) for t2 in tokens2), default=0.0)
-        for t1 in tokens1
-    ) / len(tokens1)
-
-    align_2_to_1 = sum(
-        max((word_semantic_similarity(t2, t1) for t1 in tokens1), default=0.0)
-        for t2 in tokens2
-    ) / len(tokens2)
-
-    soft_score = (align_1_to_2 + align_2_to_1) / 2.0
-    return max(dense_sim, cluster_score, soft_score)
+    return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
 
 
-def semantic_set_similarity(list_a: List[str], list_b: List[str]) -> float:
-    """
-    Dense vector soft alignment between two lists of topics or entities.
-    Combines dense phrase representations with optimal component alignment.
-    """
-    if not list_a or not list_b:
+# Detects conflicting named entities between an observation and an episode/candidate:
+# True if zero specific tokens overlap OR if <=1 token overlaps (e.g. shared owner name)
+# while >=2 brand-new entities clash against >=2 missing target entities.
+def has_conflicting_entities(
+    items_a: Optional[Iterable[Any]],
+    items_b: Optional[Iterable[Any]],
+    ignore_generic_entities: bool = True,
+) -> bool:
+    tokens_a: Set[str] = set()
+    for item in clean_str_list(items_a):
+        tokens_a.update(tokenize(item))
+    tokens_b: Set[str] = set()
+    for item in clean_str_list(items_b):
+        tokens_b.update(tokenize(item))
+
+    if ignore_generic_entities:
+        fa = tokens_a - _GENERIC_ENTITY_TOKENS
+        fb = tokens_b - _GENERIC_ENTITY_TOKENS
+        if fa and fb:
+            tokens_a, tokens_b = fa, fb
+
+    if not tokens_a or not tokens_b:
+        return False
+
+    shared = tokens_a & tokens_b
+    if not shared:
+        return True
+
+    novel_a = tokens_a - tokens_b
+    unseen_b = tokens_b - tokens_a
+    if len(shared) <= 1 and len(novel_a) >= 2 and len(unseen_b) >= 2:
+        return True
+    return False
+
+
+# Computes the fraction of query tokens that appear in the target text.
+def keyword_overlap_score(query_tokens: Set[str], target_text: str) -> float:
+    if not query_tokens or not target_text:
         return 0.0
-
-    items_a = [str(x).strip() for x in list_a if str(x).strip()]
-    items_b = [str(x).strip() for x in list_b if str(x).strip()]
-
-    if not items_a or not items_b:
+    target_tokens = tokenize(target_text)
+    if not target_tokens:
         return 0.0
-
-    # Whole-set dense similarity
-    dense_set_sim = dense_cosine_similarity(" ".join(items_a), " ".join(items_b))
-
-    # Alignment A -> B
-    score_a = sum(
-        max((phrase_semantic_similarity(a, b) for b in items_b), default=0.0)
-        for a in items_a
-    ) / len(items_a)
-
-    # Alignment B -> A
-    score_b = sum(
-        max((phrase_semantic_similarity(b, a) for a in items_a), default=0.0)
-        for b in items_b
-    ) / len(items_b)
-
-    soft_jaccard = (score_a + score_b) / 2.0
-    return max(dense_set_sim, soft_jaccard)
+    return len(query_tokens & target_tokens) / len(query_tokens)
 
 
-def semantic_text_similarity(text1: str, text2: str) -> float:
-    """
-    Calculates semantic similarity between two longer text passages
-    combining dense vector embeddings (65%) with token-level alignment (35%).
-    """
-    if not text1 or not text2:
-        return 0.0
-    if text1.strip().lower() == text2.strip().lower():
-        return 1.0
+# Builds an immutable query representation (resolved text, dense vector, tokens) ONCE per request.
+def prepare_query(
+    query_or_message: str,
+    conversation: Optional[List[Dict[str, str]]] = None
+) -> Dict[str, Any]:
+    query = (query_or_message or "").strip()
+    raw_words = re.findall(r"[a-zA-Z0-9]+", query.lower())
 
-    # 1. Dense vector embedding cosine similarity
-    dense_sim = dense_cosine_similarity(text1, text2)
+    # Only stitch previous user turn for short queries or genuine unresolved anaphora
+    # (prevents long self-contained questions like "How does this SCARA arm work?" from bleeding).
+    needs_context = (
+        len(raw_words) <= 4
+        or (len(raw_words) <= 7 and any(w in _AMBIGUOUS_REFS for w in raw_words))
+        or (len(raw_words) <= 10 and any(w in _PURE_PRONOUNS for w in raw_words))
+    )
+    if conversation and needs_context:
+        prev_user_turns = [
+            turn.get("content", "").strip()
+            for turn in conversation[-2:]
+            if turn.get("role") == "user" and turn.get("content", "").strip()
+        ]
+        if prev_user_turns:
+            query = f"{prev_user_turns[-1]} {query}".strip()
 
-    toks1 = tokenize(text1)
-    toks2 = tokenize(text2)
-
-    if not toks1 or not toks2:
-        return dense_sim
-
-    stop_words = {
-        "the", "a", "an", "is", "are", "am", "was", "were", "in", "on", "at",
-        "to", "for", "with", "by", "about", "like", "through", "over", "before",
-        "between", "after", "since", "without", "under", "within", "along",
-        "and", "or", "but", "so", "if", "because", "as", "what", "which",
-        "who", "when", "where", "why", "how", "all", "any", "both", "each",
-        "few", "more", "most", "other", "some", "such", "no", "nor", "not",
-        "only", "own", "same", "than", "too", "very", "can", "will", "just",
-        "should", "now", "i", "me", "my", "myself", "we", "our", "you", "your"
+    return {
+        "text": query,
+        "vector": embed_text(query),
+        "tokens": tokenize(query),
     }
 
-    sig1 = [t for t in toks1 if t not in stop_words] or toks1
-    sig2 = [t for t in toks2 if t not in stop_words] or toks2
 
-    align_1 = sum(
-        max((word_semantic_similarity(t1, t2) for t2 in sig2), default=0.0)
-        for t1 in sig1
-    ) / len(sig1)
-
-    align_2 = sum(
-        max((word_semantic_similarity(t2, t1) for t1 in sig1), default=0.0)
-        for t2 in sig2
-    ) / len(sig2)
-
-    soft_score = (align_1 + align_2) / 2.0
-    char_sim = difflib.SequenceMatcher(None, " ".join(sig1), " ".join(sig2)).ratio()
-    lexical_score = (0.75 * soft_score) + (0.25 * char_sim)
-
-    if dense_sim > 0.0:
-        return (0.65 * dense_sim) + (0.35 * lexical_score)
-    return lexical_score
-
-
-# ── Observation Scoring & Retrieval ───────────────────────────────────────────
-
-def score_observation_relevance(
-    query_text: str,
-    query_topics: List[str],
-    query_entities: List[str],
-    observation: Dict[str, Any]
+# Scores a single observation against a pre-computed query using dense vector similarity (75%)
+# and exact keyword overlap (25%). Never derives query features from the candidate observation.
+def score_observation(
+    prepared_query: Dict[str, Any],
+    observation: Dict[str, Any],
+    w_dense: float = 0.75,
+    w_lexical: float = 0.25,
+    superseded_penalty: float = 0.45,
+    question_penalty: float = 0.55,
 ) -> float:
-    """
-    Computes a match score (0.0 to 1.0) between a user query / signals
-    and a stored observation using dense vector embeddings + topics/entities.
-    Uses pre-computed vectors from memory/vectors.npz (Option B) for O(1) performance.
-    """
     obs_id = observation.get("id")
-    obs_text = observation.get("text", "")
-    obs_topics = observation.get("topics", [])
-    obs_entities = observation.get("entities", [])
+    obs_text = str(observation.get("text") or "")
+    obs_topics = clean_str_list(observation.get("topics"))
+    obs_entities = clean_str_list(observation.get("entities"))
 
-    # 1. Text similarity (Dense embeddings + Lexical alignment)
-    text_sim = semantic_text_similarity(query_text, obs_text)
+    obs_full_text = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
 
-    # 2. Topic similarity
-    topic_sim = 0.0
-    if query_topics and obs_topics:
-        topic_sim = semantic_set_similarity(query_topics, obs_topics)
-    elif query_topics and not obs_topics:
-        topic_sim = semantic_set_similarity(query_topics, tokenize(obs_text))
-    elif not query_topics and obs_topics:
-        topic_sim = semantic_set_similarity(obs_topics, tokenize(query_text))
-
-    # 3. Entity similarity
-    entity_sim = 0.0
-    if query_entities and obs_entities:
-        entity_sim = semantic_set_similarity(query_entities, obs_entities)
-    elif query_entities:
-        entity_sim = semantic_set_similarity(query_entities, tokenize(obs_text))
-
-    # 4. Dense representation from sidecar store or computed on the fly
+    # 1. Dense cosine similarity (using pre-computed sidecar vector in vectors.npz when available)
+    query_vec = prepared_query.get("vector")
     obs_vec = get_observation_vector(obs_id) if obs_id else None
-    query_vec = embed_text(query_text)
-    if obs_vec is not None and query_vec is not None:
-        dense_overall = dense_vector_similarity(query_vec, obs_vec)
-    else:
-        obs_dense_repr = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}"
-        dense_overall = dense_cosine_similarity(query_text, obs_dense_repr)
+    if obs_vec is None and obs_full_text:
+        obs_vec = embed_text(obs_full_text)
 
-    # Weighted composite score
-    total_score = (
-        (0.40 * text_sim) +
-        (0.25 * topic_sim) +
-        (0.10 * entity_sim) +
-        (0.25 * dense_overall)
+    dense_sim = dense_vector_similarity(query_vec, obs_vec) if (query_vec is not None and obs_vec is not None) else 0.0
+
+    # 2. Exact keyword recall of query terms
+    lexical_sim = keyword_overlap_score(prepared_query.get("tokens", set()), obs_full_text)
+
+    score = (w_dense * dense_sim) + (w_lexical * lexical_sim)
+
+    # Anti-pollution guards:
+    # 1. Down-weight superseded/outdated observations so current facts rank higher
+    obs_meta = observation.get("metadata") or {}
+    if isinstance(obs_meta, dict) and obs_meta.get("status") == "superseded":
+        score *= superseded_penalty
+
+    # 2. Down-weight short user questions ("inquiring"/"recalling"/"inquiry") so past questions
+    #    do not crowd out actual fact-bearing observations
+    if is_inquiry_intent(observation.get("intent")) and len(obs_text.split()) <= 12:
+        score *= question_penalty
+
+    return round(score, 4)
+
+
+# Scores an episode against a pre-computed query using dense similarity (75%) and keyword overlap (25%).
+# Embeds metadata["summary"] separately from the topic/entity bag to avoid vector dilution.
+def score_episode(prepared_query: Dict[str, Any], episode: Dict[str, Any]) -> float:
+    ep_title = str(episode.get("title") or "")
+    ep_topics = clean_str_list(episode.get("topics"))
+    ep_participants = clean_str_list(episode.get("participants"))
+    ep_summary = str((episode.get("metadata") or {}).get("summary") or "")
+
+    joined_topics = " / ".join(ep_topics)
+    title_part = "" if ep_title == joined_topics else ep_title
+    ep_repr = f"{title_part} {' '.join(ep_topics)} {' '.join(ep_participants)}".strip()
+
+    if not ep_repr and not ep_summary:
+        return 0.0
+
+    query_vec = prepared_query.get("vector")
+    meta_dense_sim = 0.0
+    if ep_repr and query_vec is not None:
+        ep_vec = embed_text(ep_repr)
+        if ep_vec is not None:
+            meta_dense_sim = dense_vector_similarity(query_vec, ep_vec)
+
+    summary_dense_sim = 0.0
+    if ep_summary and query_vec is not None:
+        sum_vec = embed_text(ep_summary)
+        if sum_vec is not None:
+            summary_dense_sim = dense_vector_similarity(query_vec, sum_vec)
+
+    dense_sim = max(meta_dense_sim, summary_dense_sim)
+    lexical_sim = keyword_overlap_score(
+        prepared_query.get("tokens", set()),
+        f"{ep_repr} {ep_summary}".strip()
     )
-    return round(total_score, 4)
+
+    score = (0.75 * dense_sim) + (0.25 * lexical_sim)
+    return round(score, 4)
 
 
+# Searches all observations independently and returns the top-k matches above threshold.
 def retrieve_relevant_observations(
     query: str,
     observations: Optional[List[Dict[str, Any]]] = None,
-    episode_ids: Optional[List[str]] = None,
     top_k: int = 5,
-    threshold: float = 0.25
+    threshold: float = 0.25,
+    prepared_query: Optional[Dict[str, Any]] = None
 ) -> List[Dict[str, Any]]:
-    """
-    Retrieves the top-k most semantically relevant observations for a query.
-    """
     if observations is None:
         observations = load_all_observations()
 
-    query_tokens = tokenize(query)
+    pq = prepared_query or prepare_query(query)
     scored = []
     for obs in observations:
-        score = score_observation_relevance(
-            query_text=query,
-            query_topics=obs.get("topics", []),
-            query_entities=obs.get("entities", []),
-            observation=obs
-        )
-        direct_text_sim = semantic_text_similarity(query, obs.get("text", ""))
-        final_score = max(score, direct_text_sim)
-
-        if final_score >= threshold:
-            scored.append({
-                **obs,
-                "_relevance_score": final_score
-            })
+        score = score_observation(pq, obs)
+        if score >= threshold:
+            scored.append({**obs, "_relevance_score": score})
 
     scored.sort(key=lambda x: x["_relevance_score"], reverse=True)
     return scored[:top_k]
 
 
-# ── Episode Scoring & Retrieval ───────────────────────────────────────────────
-
-def score_episode_relevance(
-    query: str,
-    episode: Dict[str, Any],
-    observations_by_id: Dict[str, Dict[str, Any]],
-    query_topics: Optional[List[str]] = None,
-    query_entities: Optional[List[str]] = None
-) -> Tuple[float, List[Dict[str, Any]]]:
-    """
-    Scores how relevant an episode is to a query using dense vector embeddings
-    and episodic observation links.
-    """
-    ep_topics = episode.get("topics", [])
-    ep_participants = episode.get("participants", [])
-    ep_title = episode.get("title", "")
-    related_obs_ids = episode.get("related_observations", [])
-
-    if query_topics is None:
-        query_topics = tokenize(query)
-    if query_entities is None:
-        query_entities = []
-
-    # 1. Dense vector similarity against episode whole representation
-    ep_dense_repr = f"{ep_title} {' '.join(ep_topics)} {' '.join(ep_participants)}"
-    direct_dense_sim = dense_cosine_similarity(query, ep_dense_repr)
-
-    # 2. Semantic match against episode title and topics
-    title_topics = list(ep_topics) + [ep_title]
-    topic_sim = semantic_set_similarity(query_topics, title_topics)
-
-    # 3. Participant similarity
-    participant_sim = 0.0
-    if query_entities and ep_participants:
-        participant_sim = semantic_set_similarity(query_entities, ep_participants)
-    elif ep_participants:
-        participant_sim = semantic_set_similarity(ep_participants, tokenize(query))
-
-    # 4. Match against the episode's underlying observations
-    member_scores = []
-    for obs_id in related_obs_ids:
-        obs = observations_by_id.get(obs_id)
-        if obs:
-            obs_score = score_observation_relevance(
-                query_text=query,
-                query_topics=query_topics,
-                query_entities=query_entities,
-                observation=obs
-            )
-            member_scores.append((obs_score, obs))
-
-    member_scores.sort(key=lambda x: x[0], reverse=True)
-    best_obs_score = member_scores[0][0] if member_scores else 0.0
-    avg_top_obs_score = (
-        sum(s for s, _ in member_scores[:2]) / min(2, len(member_scores))
-        if member_scores else 0.0
-    )
-
-    # Composite episode score
-    composite = (
-        (0.35 * direct_dense_sim) +
-        (0.25 * topic_sim) +
-        (0.10 * participant_sim) +
-        (0.20 * best_obs_score) +
-        (0.10 * avg_top_obs_score)
-    )
-
-    relevant_members = [
-        {**obs, "_relevance_score": s}
-        for s, obs in member_scores
-        if s >= 0.20
-    ]
-
-    return round(composite, 4), relevant_members
-
-
+# Searches all episodes and returns the top-k episodes above threshold.
 def retrieve_relevant_episodes(
     query: str,
     episodes: Optional[List[Dict[str, Any]]] = None,
-    observations: Optional[List[Dict[str, Any]]] = None,
-    query_topics: Optional[List[str]] = None,
-    query_entities: Optional[List[str]] = None,
     top_k: int = 3,
-    threshold: float = 0.30
+    threshold: float = 0.25,
+    prepared_query: Optional[Dict[str, Any]] = None
 ) -> List[Dict[str, Any]]:
-    """
-    Retrieves the top-k most semantically relevant episodes for a query using dense embeddings.
-    """
     if episodes is None:
         episodes = load_all_episodes()
-    if observations is None:
-        observations = load_all_observations()
 
-    obs_map = {o["id"]: o for o in observations if "id" in o}
-
-    scored_episodes = []
+    pq = prepared_query or prepare_query(query)
+    scored = []
     for ep in episodes:
-        score, members = score_episode_relevance(
-            query=query,
-            episode=ep,
-            observations_by_id=obs_map,
-            query_topics=query_topics,
-            query_entities=query_entities
-        )
+        score = score_episode(pq, ep)
         if score >= threshold:
-            scored_episodes.append({
-                **ep,
-                "_relevance_score": score,
-                "_relevant_observations": members[:3]
-            })
+            scored.append({**ep, "_relevance_score": score})
 
-    scored_episodes.sort(key=lambda x: x["_relevance_score"], reverse=True)
-    return scored_episodes[:top_k]
+    scored.sort(key=lambda x: x["_relevance_score"], reverse=True)
+    return scored[:top_k]
 
 
-# ── High-Level Working Context Retrieval ──────────────────────────────────────
-
+# Main retrieval entry point for JAMES:
+# 1. Prepares the query once.
+# 2. Searches all observations AND all episodes independently (so neither gates the other).
+# 3. Merges matched observations with their parent episodes, plus any directly matched episodes
+#    (preserving episode-level knowledge even if member observations are missing).
 def retrieve_context(
     query_or_message: str,
     conversation: Optional[List[Dict[str, str]]] = None,
     top_k_episodes: int = 2,
     top_k_observations: int = 4
 ) -> List[Dict[str, Any]]:
-    """
-    Main retrieval entry point for JAMES.
-
-    Reconstructs working memory context for the incoming message:
-    1. Finds semantically matching episodes using dense vector embeddings.
-    2. Identifies specific relevant observations within those episodes.
-    3. Returns a clean, structured working context ready for LLM prompt injection.
-    """
     episodes = load_all_episodes()
     observations = load_all_observations()
 
-    query = query_or_message.strip()
-    if conversation:
-        recent_user_turns = [
-            turn.get("content", "")
-            for turn in conversation[-2:]
-            if turn.get("role") == "user"
-        ]
-        if recent_user_turns:
-            query = f"{query} {' '.join(recent_user_turns)}"
+    pq = prepare_query(query_or_message, conversation=conversation)
 
-    matched_episodes = retrieve_relevant_episodes(
-        query=query,
-        episodes=episodes,
+    # 1. Independent observation search
+    top_obs = retrieve_relevant_observations(
+        query=pq["text"],
         observations=observations,
-        top_k=top_k_episodes,
-        threshold=0.30
+        top_k=top_k_observations,
+        threshold=0.28,
+        prepared_query=pq
     )
 
-    retrieved_context = []
-    seen_obs_ids = set()
+    # 2. Independent episode search
+    top_eps = retrieve_relevant_episodes(
+        query=pq["text"],
+        episodes=episodes,
+        top_k=top_k_episodes,
+        threshold=0.28,
+        prepared_query=pq
+    )
 
-    for ep in matched_episodes:
-        ep_entry = {
-            "episode_id": ep.get("episode_id"),
-            "title": ep.get("title"),
-            "status": ep.get("status"),
-            "topics": ep.get("topics", []),
-            "participants": ep.get("participants", []),
-            "score": ep.get("_relevance_score"),
-            "observations": []
-        }
+    if not top_obs and not top_eps:
+        return []
 
-        for member_obs in ep.get("_relevant_observations", []):
-            obs_id = member_obs.get("id")
-            if obs_id and obs_id not in seen_obs_ids:
-                seen_obs_ids.add(obs_id)
-                ep_entry["observations"].append({
-                    "id": obs_id,
-                    "text": member_obs.get("text"),
-                    "timestamp": member_obs.get("timestamp"),
-                    "topics": member_obs.get("topics", []),
-                    "entities": member_obs.get("entities", []),
-                    "intent": member_obs.get("intent", ""),
-                    "score": member_obs.get("_relevance_score")
-                })
+    # Lookup maps
+    obs_by_id: Dict[str, Dict[str, Any]] = {
+        o["id"]: o for o in observations if o.get("id")
+    }
+    obs_to_episode: Dict[str, Dict[str, Any]] = {}
+    for ep in episodes:
+        for oid in ep.get("related_observations", []):
+            obs_to_episode[oid] = ep
 
-        retrieved_context.append(ep_entry)
+    grouped: Dict[str, Dict[str, Any]] = {}
 
-    if len(seen_obs_ids) < top_k_observations:
-        standalone_top = retrieve_relevant_observations(
-            query=query,
-            observations=observations,
-            top_k=top_k_observations - len(seen_obs_ids),
-            threshold=0.35
-        )
-        for s_obs in standalone_top:
-            if s_obs["id"] not in seen_obs_ids:
-                seen_obs_ids.add(s_obs["id"])
-                retrieved_context.append({
+    # Add matched observations, enriched with their parent episode
+    for obs in top_obs:
+        obs_id = obs.get("id")
+        parent_ep = obs_to_episode.get(obs_id)
+        group_key = parent_ep.get("episode_id") if parent_ep else "standalone"
+
+        if group_key not in grouped:
+            if parent_ep:
+                ep_score = score_episode(pq, parent_ep)
+                ep_meta = parent_ep.get("metadata") or {}
+                grouped[group_key] = {
+                    "episode_id": parent_ep.get("episode_id"),
+                    "title": parent_ep.get("title"),
+                    "status": parent_ep.get("status"),
+                    "summary": ep_meta.get("summary", ""),
+                    "past_participants": ep_meta.get("past_participants", []),
+                    "topics": parent_ep.get("topics", []),
+                    "participants": parent_ep.get("participants", []),
+                    "score": max(ep_score, obs["_relevance_score"]),
+                    "observations": [],
+                }
+            else:
+                grouped[group_key] = {
                     "episode_id": "standalone",
                     "title": "Related Observations",
                     "status": "active",
-                    "topics": s_obs.get("topics", []),
-                    "participants": s_obs.get("entities", []),
-                    "score": s_obs.get("_relevance_score"),
-                    "observations": [{
-                        "id": s_obs["id"],
-                        "text": s_obs.get("text"),
-                        "timestamp": s_obs.get("timestamp"),
-                        "topics": s_obs.get("topics", []),
-                        "entities": s_obs.get("entities", []),
-                        "intent": s_obs.get("intent", ""),
-                        "score": s_obs.get("_relevance_score")
-                    }]
-                })
+                    "topics": obs.get("topics", []),
+                    "participants": obs.get("entities", []),
+                    "score": obs["_relevance_score"],
+                    "observations": [],
+                }
 
-    return retrieved_context
+        grouped[group_key]["observations"].append({
+            "id": obs_id,
+            "text": obs.get("text"),
+            "timestamp": obs.get("timestamp"),
+            "topics": obs.get("topics", []),
+            "entities": obs.get("entities", []),
+            "intent": obs.get("intent", ""),
+            "score": obs["_relevance_score"],
+        })
+
+    # Add directly matched episodes that were not already represented via top_obs
+    for ep in top_eps:
+        ep_id = ep.get("episode_id")
+        if ep_id and ep_id not in grouped:
+            ep_obs_list = []
+            for oid in ep.get("related_observations", []):
+                member = obs_by_id.get(oid)
+                if member:
+                    ep_obs_list.append({
+                        "id": oid,
+                        "text": member.get("text"),
+                        "timestamp": member.get("timestamp"),
+                        "topics": member.get("topics", []),
+                        "entities": member.get("entities", []),
+                        "intent": member.get("intent", ""),
+                        "score": score_observation(pq, member),
+                    })
+            ep_meta = ep.get("metadata") or {}
+            grouped[ep_id] = {
+                "episode_id": ep_id,
+                "title": ep.get("title"),
+                "status": ep.get("status"),
+                "summary": ep_meta.get("summary", ""),
+                "past_participants": ep_meta.get("past_participants", []),
+                "topics": ep.get("topics", []),
+                "participants": ep.get("participants", []),
+                "score": ep.get("_relevance_score", 0.0),
+                "observations": ep_obs_list,
+            }
+
+    # Guarantee each matched episode retains its founding observation (where core
+    # goals & initial teammate names are typically defined) alongside top_obs.
+    for ep_id, entry in grouped.items():
+        if ep_id == "standalone":
+            continue
+        parent_ep = next((e for e in episodes if e.get("episode_id") == ep_id), None)
+        if not parent_ep or not parent_ep.get("related_observations"):
+            continue
+        seen_ids = {o.get("id") for o in entry["observations"]}
+        origin_id = parent_ep["related_observations"][0]
+        if origin_id not in seen_ids and origin_id in obs_by_id:
+            origin_obs = obs_by_id[origin_id]
+            entry["observations"].append({
+                "id": origin_id,
+                "text": origin_obs.get("text"),
+                "timestamp": origin_obs.get("timestamp"),
+                "topics": origin_obs.get("topics", []),
+                "entities": origin_obs.get("entities", []),
+                "intent": origin_obs.get("intent", ""),
+                "score": score_observation(pq, origin_obs),
+            })
+
+    results = list(grouped.values())
+    results.sort(key=lambda x: x["score"], reverse=True)
+    return results[:max(top_k_episodes + 1, len(results))]
 
 
+# Formats retrieved episodes and observations into a readable text block for injection into the LLM prompt.
 def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]]) -> str:
-    """
-    Formats the retrieved context list into a compact, readable string
-    specifically matching the expected schema for llm/prompts.py:
-    RETRIEVED INFORMATION:
-    {retrieved_info}
-    """
     if not retrieved_context:
         return "None"
 
@@ -706,19 +484,28 @@ def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]])
         score = ep.get("score", 0.0)
 
         lines.append(f"Episode: [{ep_id}] \"{title}\" (Relevance: {score:.2f})")
+        if ep.get("summary"):
+            lines.append(f"  Summary (so far): {ep['summary']}")
         lines.append(f"  Topics: {topics}")
         if participants:
-            lines.append(f"  Participants/Entities: {participants}")
+            lines.append(f"  Active Participants/Entities: {participants}")
+        if ep.get("past_participants"):
+            lines.append(f"  Past Participants/Entities (replaced): {', '.join(ep['past_participants'])}")
 
-        obs_list = ep.get("observations", [])
+        obs_list = sorted(
+            ep.get("observations", []),
+            key=lambda o: o.get("timestamp") or ""
+        )
         if obs_list:
-            lines.append("  Related Observations:")
+            lines.append("  Related Observations (chronological):")
             for obs in obs_list:
                 obs_id = obs.get("id", "")
+                ts = obs.get("timestamp", "")
+                ts_str = f" | {ts}" if ts else ""
                 text = obs.get("text", "").strip()
                 intent = obs.get("intent", "")
                 intent_str = f" [intent: {intent}]" if intent else ""
-                lines.append(f"    - [{obs_id}]{intent_str} \"{text}\"")
+                lines.append(f"    - [{obs_id}{ts_str}]{intent_str} \"{text}\"")
         lines.append("")
 
     return "\n".join(lines).strip()

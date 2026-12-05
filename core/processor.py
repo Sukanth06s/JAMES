@@ -6,7 +6,7 @@ The pipeline orchestrator - connects every module:
 
     User message
          ↓
-    Context Retrieval (Semantic matching across episodes & observations)
+    Context Retrieval (Independent dense + lexical search across observations)
          ↓
     Extractor.extract(user_message, retrieved_info)
          ↓
@@ -14,63 +14,218 @@ The pipeline orchestrator - connects every module:
          ↓
     db.append_observation() + store_observation_vector() (Option B: sidecar storage)
          ↓
-    Semantic Episode Matching & Lifecycle
+    3-Zone Episode Matching (Matched -> Link | Ambiguous -> Ask User | Unmatched -> Candidate Layer)
          ↓
-    returns summary dict with observation, episode, extracted, and retrieved context
+    returns summary dict with observation, episode, candidate, pending_episode, extracted, and retrieved context
 """
 
+import sys
+import time
+
+# Safe Windows console helper so non-cp1252 chars (e.g. σ, →, emojis) never crash POST /chat
+def _log(msg: str) -> None:
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(msg.encode(enc, errors="replace").decode(enc, errors="replace"))
 from core.observation import create_observation
-from core.episode import find_matching_episode, update_episode_with_observation, create_episode
-from core.retrieval import retrieve_context, format_retrieved_context_for_prompt
+from core.episode import evaluate_episode_match, update_episode_with_observation
+from core.retrieval import retrieve_context, format_retrieved_context_for_prompt, is_inquiry_intent
 from core.embeddings import store_observation_vector
-from core.candidate import process_observation
-from storage.db import append_observation, update_episode, load_all_episodes, append_episode
+from core.candidate import (
+    process_observation,
+    evaluate_candidate_match,
+    update_candidate_with_observation,
+    promote_candidate,
+    MIN_OBSERVATIONS_FOR_EPISODE,
+    SIMILARITY_THRESHOLD,
+    CANDIDATE_LOW_THRESHOLD,
+)
+from storage.db import (
+    append_observation,
+    update_observation,
+    update_episode,
+    load_all_episodes,
+    load_all_observations,
+    load_all_candidates,
+    append_decision_log,
+    append_query_timing,
+    generate_id,
+)
+from core.utils import get_current_time
 from llm.extractor import Extractor
 
 # ── Module-level extractor instance ──────────────────────────────────────────
 # Created once so we don't reload the model on every message.
 _extractor = Extractor()
 
-# ── process_input ─────────────────────────────────────────────────────────────
 
-def process_input(user_message: str, conversation: list = None) -> dict:
-    """
-    Main pipeline entry point - called once per user message.
-    Steps:
-        0. Retrieve semantic context (relevant episodes & observations)
-        1. Extract structured signals and response from message (with retrieved context)
-        2. Build observation object
-        3. Persist observation to disk (JSON) and dense vector to sidecar (NPZ)
-        4. Match and link observation to an existing episode or create a new one
-        5. Return a summary dict with retrieved context, observation, and episode
-    """
+# Marks earlier observations in an episode as superseded when their entities are explicitly removed.
+def _mark_superseded_observations(episode: dict, new_obs: dict, remove_entities: list | None) -> int:
+    if not episode or not remove_entities:
+        return 0
+    remove_lower = {str(r).strip().lower() for r in remove_entities if r is not None and str(r).strip()}
+    if not remove_lower:
+        return 0
+
+    ep_obs_ids = set(episode.get("related_observations", [])) - {new_obs.get("id")}
+    if not ep_obs_ids:
+        return 0
+
+    all_obs = load_all_observations()
+    updated_count = 0
+    for obs in all_obs:
+        if obs.get("id") not in ep_obs_ids:
+            continue
+        obs_ents = {str(e).strip().lower() for e in (obs.get("entities") or []) if e is not None and str(e).strip()}
+        if obs_ents & remove_lower:
+            meta = obs.setdefault("metadata", {})
+            if meta.get("status") != "superseded":
+                meta["status"] = "superseded"
+                meta["superseded_by"] = new_obs.get("id")
+                update_observation(obs)
+                updated_count += 1
+    return updated_count
+
+
+# Builds the verified model execution metadata returned to the frontend & stored in timings.
+def _build_model_info(preset: dict, receipt: dict) -> dict:
+    served_model = receipt.get("served_model") or preset["model"]
+    return {
+        "tier": preset["tier"],
+        "label": preset["label"],
+        "reasoning_level": preset["reasoning_level"],
+        "requested_model": preset["model"],
+        "served_model": served_model,
+        "completion_id": receipt.get("completion_id"),
+        "system_fingerprint": receipt.get("system_fingerprint"),
+        "reasoning_effort": receipt.get("reasoning_effort") or preset.get("reasoning_effort"),
+        "prompt_tokens": receipt.get("prompt_tokens"),
+        "completion_tokens": receipt.get("completion_tokens"),
+        "total_tokens": receipt.get("total_tokens"),
+        "verified": bool(receipt.get("verified")),
+        "fallback_used": bool(receipt.get("fallback_used")),
+        "error": receipt.get("error"),
+    }
+
+
+# Builds a query_timings.json record with stage breakdown and verified model receipt.
+def _build_timing_entry(
+    user_message: str,
+    obs_id: str | None,
+    status: str,
+    model_info: dict,
+    total_ms: float,
+    retrieval_ms: float,
+    llm_extraction_ms: float,
+    observation_storage_ms: float = 0.0,
+    episode_matching_ms: float = 0.0,
+) -> dict:
+    return {
+        "timing_id": generate_id("time"),
+        "timestamp": get_current_time(),
+        "query": user_message,
+        "obs_id": obs_id,
+        "status": status,
+        "model_tier": model_info["tier"],
+        "model_id": model_info["served_model"],
+        "model_info": model_info,
+        "total_ms": round(total_ms, 1),
+        "breakdown": {
+            "retrieval_ms": round(retrieval_ms, 1),
+            "llm_extraction_ms": round(llm_extraction_ms, 1),
+            "observation_storage_ms": round(observation_storage_ms, 1),
+            "episode_matching_ms": round(episode_matching_ms, 1),
+        },
+    }
+
+
+# ── process_input ─────────────────────────────────────────────────────────────
+# Orchestrates the end-to-end pipeline for a single user message:
+# retrieves past context, extracts structured signals & generates a reply via LLM,
+# saves the observation and its dense vector, and routes to episode / ambiguity / candidate layer.
+def process_input(user_message: str, conversation: list = None, model_tier: str = "balanced") -> dict:
+    t_total_start = time.perf_counter()
+    preset = _extractor.resolve_preset(model_tier)
+
     # ── Step 0: Context Retrieval ─────────────────────────────────────────
     print("[processor] Retrieving contextual memory for message...")
+    t0 = time.perf_counter()
     retrieved_context = retrieve_context(user_message, conversation=conversation)
     formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
+    retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
     # ── Step 1: Extract ───────────────────────────────────────────────────
-    print("[processor] Extracting signals from message with retrieved context...")
+    _log(f"[processor] Extracting signals with model tier '{preset['tier']}' ({preset['model']})...")
+    t1 = time.perf_counter()
     extracted = _extractor.extract(
         message=user_message,
         conversation=conversation,
-        retrieved_info=formatted_retrieval
+        retrieved_info=formatted_retrieval,
+        model_tier=preset["tier"],
     )
-    print(f"[processor] Extracted : {extracted}")
+    llm_extraction_ms = (time.perf_counter() - t1) * 1000.0
+    receipt = extracted.pop("model_receipt", None) or {}
+    model_info = _build_model_info(preset, receipt)
+    _log(
+        f"[processor] Groq receipt -> tier={model_info['tier']} | "
+        f"served={model_info['served_model']} | id={model_info['completion_id']} | "
+        f"tokens={model_info['total_tokens']} | verified={model_info['verified']}"
+    )
+    _log(f"[processor] Extracted : {extracted}")
 
     # ── Step 2: Check if observation worthy and build if needed ───────────
-    if (not extracted.get("topics") and not extracted.get("entities")) and (extracted.get("intent") == "none" or extracted.get("intent") == ""):
-        print("[processor] No meaningful memory extracted")
+    intent_norm = (extracted.get("intent") or "").strip().lower()
+    is_read_only_query = (
+        is_inquiry_intent(intent_norm)
+        and not extracted.get("remove_entities")
+    )
+    is_empty_extraction = (
+        (not extracted.get("topics") and not extracted.get("entities"))
+        and intent_norm in {"none", ""}
+    )
+
+    if is_empty_extraction or is_read_only_query:
+        skip_reason = "read_only" if is_read_only_query else "skipped"
+        print(f"[processor] Skipping observation storage ({skip_reason})")
+        total_ms = (time.perf_counter() - t_total_start) * 1000.0
+        timing_entry = _build_timing_entry(
+            user_message=user_message,
+            obs_id=None,
+            status=skip_reason,
+            model_info=model_info,
+            total_ms=total_ms,
+            retrieval_ms=retrieval_ms,
+            llm_extraction_ms=llm_extraction_ms,
+        )
+        append_query_timing(timing_entry)
+        print(
+            f"[processor] Timings -> total={timing_entry['total_ms']}ms "
+            f"(retrieval={timing_entry['breakdown']['retrieval_ms']}ms, "
+            f"llm={timing_entry['breakdown']['llm_extraction_ms']}ms)"
+        )
         return {
             "observation": None,
             "episode": None,
+            "candidate": None,
+            "pending_episode": None,
+            "match_score": 0.0,
+            "decision_log": None,
+            "timings": timing_entry,
+            "model_info": model_info,
             "extracted": extracted,
             "status": "skipped",
-            "retrieved": retrieved_context
+            "retrieved": retrieved_context,
         }
 
-    # Build observation object
+    # Build & Persist observation + dense vector
+    t2 = time.perf_counter()
     observation = create_observation(user_message, extracted)
+    if extracted.get("summary"):
+        observation["metadata"]["summary"] = extracted["summary"]
+    if extracted.get("remove_entities"):
+        observation["metadata"]["remove_entities"] = extracted["remove_entities"]
     print(f"[processor] Built observation: {observation['id']}")
 
     # ── Step 3: Persist observation ───────────────────────────────────────
@@ -84,42 +239,275 @@ def process_input(user_message: str, conversation: list = None) -> dict:
         topics=observation.get("topics", []),
         entities=observation.get("entities", [])
     )
+    observation_storage_ms = (time.perf_counter() - t2) * 1000.0
     print(f"[processor] Saved dense vector for {observation['id']} to vectors.npz")
 
-    # ── Step 4 & 5: Semantic Episode Matching and Lifecycle ───────────────
+    # ── Step 4 & 5: 3-Zone Episode Matching & Candidate Layer ─────────────
+    t3 = time.perf_counter()
     matched_or_new_episode = None
+    candidate_obj = None
+    pending_episode = None
+    pending_candidate = None
+    match_score = 0.0
+    decision_log = None
     status = "error"
 
     try:
         episodes = load_all_episodes()
-        matched = find_matching_episode(observation, episodes)
+        match_eval = evaluate_episode_match(
+            observation=observation,
+            episodes=episodes,
+            retrieved_context=retrieved_context,
+        )
+        decision = match_eval["decision"]
+        match_score = match_eval["score"]
 
-        if matched is not None:
-            # Link observation to the existing matched episode
-            matched = update_episode_with_observation(matched, observation)
+        if decision == "matched":
+            matched = update_episode_with_observation(
+                match_eval["episode"],
+                observation,
+                extracted=extracted,
+            )
             update_episode(matched)
+            _mark_superseded_observations(matched, observation, extracted.get("remove_entities"))
             matched_or_new_episode = matched
             status = "matched"
-            print(f"[processor] Observation semantically linked to existing episode : {matched['episode_id']}")
+            top_metrics = (match_eval["evaluations"][0]["metrics"] if match_eval.get("evaluations") else {})
+            reason = (
+                f"Matched {matched['episode_id']} (score={match_score:.4f} >= 0.50): "
+                f"dense_sim={top_metrics.get('dense_sim', 0):.4f}, "
+                f"entity_j={top_metrics.get('entity_jaccard', 0):.4f}, "
+                f"topic_j={top_metrics.get('topic_jaccard', 0):.4f}, "
+                f"cohesion={top_metrics.get('cohesion_bonus', 0):.4f}, "
+                f"prior={top_metrics.get('retrieval_prior', 0):.4f}, "
+                f"recency={top_metrics.get('recency_bonus', 0):.4f}."
+            )
+            print(f"[processor] Observation linked to existing episode: {matched['episode_id']} (score={match_score})")
+
+        elif decision == "ambiguous":
+            pending_episode = match_eval["episode"]
+            status = "ambiguous"
+            top_metrics = (match_eval["evaluations"][0]["metrics"] if match_eval.get("evaluations") else {})
+            ambig_why = match_eval.get("ambiguous_reason") or "gray_zone_confidence"
+            band_desc = (
+                f"close_competition within < 0.08 (score={match_score:.4f})"
+                if ambig_why == "close_competition"
+                else f"0.35 <= score={match_score:.4f} < 0.50"
+            )
+            reason = (
+                f"Held as ambiguous against {pending_episode['episode_id']} ({band_desc}): "
+                f"dense_sim={top_metrics.get('dense_sim', 0):.4f}, "
+                f"entity_j={top_metrics.get('entity_jaccard', 0):.4f}, "
+                f"topic_j={top_metrics.get('topic_jaccard', 0):.4f}. Awaiting user confirmation."
+            )
+            print(
+                f"[processor] Ambiguous match to {pending_episode['episode_id']} "
+                f"(score={match_score}, reason={ambig_why}) - awaiting user confirmation"
+            )
+
         else:
-            # Create a new episode if no semantic match is found
-            new_episode = create_episode(observation)                  
-            append_episode(new_episode)
-            matched_or_new_episode = new_episode
-            status = "created"
-            print(f"[processor] Created new episode: {new_episode['episode_id']}")
+            # Check Candidate Layer with 3-zone ambiguity & disjoint-entity guard
+            candidates = load_all_candidates()
+            cand_eval = evaluate_candidate_match(observation, candidates)
+            best_ep_id = match_eval.get("best_episode_id") or "none"
+
+            if cand_eval["decision"] == "ambiguous":
+                pending_candidate = cand_eval["candidate"]
+                match_score = cand_eval["score"]
+                status = "ambiguous"
+                reason = (
+                    f"Similar topic to candidate {pending_candidate['candidate_id']} "
+                    f"(score={match_score:.4f}) but entities/context differ; "
+                    f"awaiting user confirmation whether this is the same project."
+                )
+                print(
+                    f"[processor] Ambiguous candidate match to {pending_candidate['candidate_id']} "
+                    f"(score={match_score}) - awaiting user confirmation"
+                )
+            else:
+                cand_result = process_observation(observation)
+                status = cand_result["status"]  # "candidate" or "promoted"
+                candidate_obj = cand_result.get("candidate")
+                matched_or_new_episode = cand_result.get("episode")
+                if status == "promoted":
+                    reason = (
+                        f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
+                        f"routed to candidate layer and promoted to new episode {matched_or_new_episode['episode_id']}."
+                    )
+                    print(f"[processor] Candidate promoted to episode: {matched_or_new_episode['episode_id']}")
+                else:
+                    reason = (
+                        f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
+                        f"stored in candidate {candidate_obj['candidate_id']} "
+                        f"({len(candidate_obj.get('related_observations', []))}/3 obs)."
+                    )
+                    print(f"[processor] Stored in candidate memory: {candidate_obj['candidate_id']}")
+
+        target_obj = matched_or_new_episode or pending_episode or pending_candidate or candidate_obj
+        decision_log = {
+            "log_id": generate_id("log"),
+            "timestamp": get_current_time(),
+            "obs_id": observation["id"],
+            "obs_text": observation.get("text", ""),
+            "obs_topics": observation.get("topics", []),
+            "obs_entities": observation.get("entities", []),
+            "obs_intent": observation.get("intent", ""),
+            "decision": status,
+            "target_id": (
+                target_obj.get("episode_id") or target_obj.get("candidate_id")
+                if target_obj else None
+            ),
+            "target_title": target_obj.get("title") if target_obj else None,
+            "final_score": match_score,
+            "thresholds": {"high": 0.50, "low": 0.35},
+            "reason": reason,
+            "episodes_evaluated": match_eval.get("evaluations", []),
+        }
+        append_decision_log(decision_log)
+
     except ValueError as ve:
-        # Propagate schema validation failures immediately
         raise ve
     except Exception as e:
         status = "error"
-        print(f"\n[processor] !!! ERROR: failed during episode stage: {e}!!!\n")
+        print(f"\n[processor] !!! ERROR: failed during episode/candidate stage: {e}!!!\n")
 
-    # ── Step 6: Return summary ────────────────────────────────────
+    # ── Step 6: Record timings & return summary ───────────────────────────
+    episode_matching_ms = (time.perf_counter() - t3) * 1000.0
+    total_ms = (time.perf_counter() - t_total_start) * 1000.0
+
+    timing_entry = _build_timing_entry(
+        user_message=user_message,
+        obs_id=observation["id"],
+        status=status,
+        model_info=model_info,
+        total_ms=total_ms,
+        retrieval_ms=retrieval_ms,
+        llm_extraction_ms=llm_extraction_ms,
+        observation_storage_ms=observation_storage_ms,
+        episode_matching_ms=episode_matching_ms,
+    )
+    append_query_timing(timing_entry)
+    print(
+        f"[processor] Timings -> total={timing_entry['total_ms']}ms "
+        f"(retrieval={timing_entry['breakdown']['retrieval_ms']}ms, "
+        f"llm={timing_entry['breakdown']['llm_extraction_ms']}ms, "
+        f"obs_save={timing_entry['breakdown']['observation_storage_ms']}ms, "
+        f"ep_match={timing_entry['breakdown']['episode_matching_ms']}ms)"
+    )
+
     return {
         "observation": observation,
         "episode": matched_or_new_episode,
+        "candidate": candidate_obj,
+        "pending_episode": pending_episode,
+        "pending_candidate": pending_candidate,
+        "match_score": match_score,
+        "decision_log": decision_log,
+        "timings": timing_entry,
+        "model_info": model_info,
         "extracted": extracted,
         "status": status,
-        "retrieved": retrieved_context
+        "retrieved": retrieved_context,
+    }
+
+
+# Resolves an ambiguous observation match based on user confirmation:
+# - If target_episode_id is provided, links the observation to that episode.
+# - If target_candidate_id is provided, attaches the observation to that candidate (and promotes if ready).
+# - Otherwise, creates a brand new separate candidate (force_new=True).
+def confirm_ambiguous_match(
+    obs_id: str,
+    target_episode_id: str | None = None,
+    target_candidate_id: str | None = None,
+) -> dict:
+    observations = load_all_observations()
+    obs = next((o for o in observations if o.get("id") == obs_id), None)
+    if obs is None:
+        raise ValueError(f"Observation '{obs_id}' not found")
+
+    if target_episode_id:
+        episodes = load_all_episodes()
+        ep = next((e for e in episodes if e.get("episode_id") == target_episode_id), None)
+        if ep is None:
+            raise ValueError(f"Episode '{target_episode_id}' not found")
+        updated = update_episode_with_observation(ep, obs)
+        update_episode(updated)
+        _mark_superseded_observations(updated, obs, (obs.get("metadata") or {}).get("remove_entities"))
+        log_entry = {
+            "log_id": generate_id("log"),
+            "timestamp": get_current_time(),
+            "obs_id": obs["id"],
+            "obs_text": obs.get("text", ""),
+            "obs_topics": obs.get("topics", []),
+            "obs_entities": obs.get("entities", []),
+            "obs_intent": obs.get("intent", ""),
+            "decision": "user_confirmed_link",
+            "target_id": updated["episode_id"],
+            "target_title": updated.get("title"),
+            "final_score": None,
+            "thresholds": {"high": 0.50, "low": 0.35},
+            "reason": f"User manually confirmed linking {obs['id']} to {updated['episode_id']}.",
+            "episodes_evaluated": [],
+        }
+        append_decision_log(log_entry)
+        return {"status": "matched", "episode": updated, "candidate": None, "decision_log": log_entry}
+
+    if target_candidate_id:
+        candidates = load_all_candidates()
+        cand = next((c for c in candidates if c.get("candidate_id") == target_candidate_id), None)
+        if cand is None:
+            raise ValueError(f"Candidate '{target_candidate_id}' not found")
+        updated_cand = update_candidate_with_observation(cand, obs)
+        if len(updated_cand["related_observations"]) >= MIN_OBSERVATIONS_FOR_EPISODE:
+            promoted_ep = promote_candidate(updated_cand)
+            res_status = "promoted"
+            final_cand = None
+        else:
+            promoted_ep = None
+            res_status = "candidate"
+            final_cand = updated_cand
+        target_obj = promoted_ep or final_cand
+        log_entry = {
+            "log_id": generate_id("log"),
+            "timestamp": get_current_time(),
+            "obs_id": obs["id"],
+            "obs_text": obs.get("text", ""),
+            "obs_topics": obs.get("topics", []),
+            "obs_entities": obs.get("entities", []),
+            "obs_intent": obs.get("intent", ""),
+            "decision": "user_confirmed_candidate_link",
+            "target_id": (target_obj.get("episode_id") or target_obj.get("candidate_id")) if target_obj else None,
+            "target_title": target_obj.get("title") if target_obj else None,
+            "final_score": None,
+            "thresholds": {"high": SIMILARITY_THRESHOLD, "low": CANDIDATE_LOW_THRESHOLD},
+            "reason": f"User confirmed linking {obs['id']} to candidate {target_candidate_id} ({res_status}).",
+            "episodes_evaluated": [],
+        }
+        append_decision_log(log_entry)
+        return {"status": res_status, "episode": promoted_ep, "candidate": final_cand, "decision_log": log_entry}
+
+    cand_result = process_observation(obs, force_new=True)
+    target_obj = cand_result.get("episode") or cand_result.get("candidate")
+    log_entry = {
+        "log_id": generate_id("log"),
+        "timestamp": get_current_time(),
+        "obs_id": obs["id"],
+        "obs_text": obs.get("text", ""),
+        "obs_topics": obs.get("topics", []),
+        "obs_entities": obs.get("entities", []),
+        "obs_intent": obs.get("intent", ""),
+        "decision": f"user_rejected_to_{cand_result['status']}",
+        "target_id": (target_obj.get("episode_id") or target_obj.get("candidate_id")) if target_obj else None,
+        "target_title": target_obj.get("title") if target_obj else None,
+        "final_score": None,
+        "thresholds": {"high": 0.50, "low": 0.35},
+        "reason": f"User rejected ambiguous episode link; routed {obs['id']} to candidate layer ({cand_result['status']}).",
+        "episodes_evaluated": [],
+    }
+    append_decision_log(log_entry)
+    return {
+        "status": cand_result["status"],
+        "episode": cand_result.get("episode"),
+        "candidate": cand_result.get("candidate"),
+        "decision_log": log_entry,
     }

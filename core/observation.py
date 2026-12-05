@@ -1,6 +1,8 @@
 from datetime import datetime
 from storage.db import generate_id
 
+# Builds a structured observation dictionary from the raw user text and LLM-extracted
+# fields (topics, entities, intent), assigns a unique ID and timestamp, and validates it.
 def create_observation(t, d):
     o = {
         "id": generate_id("obj"),
@@ -17,6 +19,8 @@ def create_observation(t, d):
 
     return o
 
+# Checks that an observation dictionary contains all required fields and that
+# topics, entities (lists) and metadata (dict) have the expected types.
 def validate_observation(o):
     r = [
         "id",

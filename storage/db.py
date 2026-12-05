@@ -20,7 +20,7 @@ import json       #reading and writing json
 import os         #checking whether files / directories exists
 import numpy as np
 from config import(
-    MEMORY_PATH, OBSERVATIONS_FILE, CANDIDATES_FILE, EPISODES_FILE, USER_PROFILE_FILE, ID_COUNTERS_FILE, VECTORS_FILE
+    MEMORY_PATH, OBSERVATIONS_FILE, CANDIDATES_FILE, EPISODES_FILE, USER_PROFILE_FILE, ID_COUNTERS_FILE, VECTORS_FILE, DECISION_LOGBOOK_FILE, QUERY_TIMINGS_FILE
 )
 
 # ── ensure_memory_dir ────────────────────────────────────────────────────────
@@ -175,6 +175,19 @@ def load_all_observations()->list:
         return [result]
     return result if isinstance(result, list) else []
 
+def update_observation(updated_observation:dict):
+    """
+    Replace an existing observation in observations.json by id.
+    """
+    observations = load_all_observations()
+    for i, obs in enumerate(observations):
+        if obs.get("id") == updated_observation.get("id"):
+            observations[i] = updated_observation
+            save_json(OBSERVATIONS_FILE, observations)
+            return
+    observations.append(updated_observation)
+    save_json(OBSERVATIONS_FILE, observations)
+
 # ── Episode helpers ───────────────────────────────────────────────────────────
  
 def append_episode(episode:dict):
@@ -210,6 +223,14 @@ def update_episode(updated_episode:dict):
     print(f"[db]WARNING: episode {updated_episode.get('episode_id')} not found - appending instead")
     episodes.append(updated_episode)
     save_json(EPISODES_FILE,episodes)
+
+def delete_episode(episode_id: str):
+    """
+    Remove an episode from episodes.json by episode_id.
+    """
+    episodes = load_all_episodes()
+    episodes = [ep for ep in episodes if ep.get("episode_id") != episode_id]
+    save_json(EPISODES_FILE, episodes)
 
 def load_all_candidates():
     result = load_json(CANDIDATES_FILE,default=[])
@@ -284,3 +305,91 @@ def append_vector(obs_id: str, vector: np.ndarray):
     vectors = load_all_vectors()
     vectors[obs_id] = vector
     save_all_vectors(vectors)
+
+
+# ── Permanent Decision Logbook ───────────────────────────────────────────────
+
+def append_decision_log(entry: dict):
+    """
+    Appends a permanent reasoning & metric breakdown entry to memory/decision_logbook.json.
+    """
+    append_json(DECISION_LOGBOOK_FILE, entry)
+
+def load_decision_logbook(limit: int = None) -> list:
+    """
+    Loads entries from memory/decision_logbook.json (optionally returning the most recent `limit`).
+    """
+    result = load_json(DECISION_LOGBOOK_FILE, default=[])
+    if isinstance(result, dict):
+        result = [result]
+    if not isinstance(result, list):
+        return []
+    if limit is not None and limit > 0:
+        return result[-limit:]
+    return result
+
+
+# ── Query Timings ────────────────────────────────────────────────────────────
+
+def append_query_timing(entry: dict):
+    """
+    Appends a per-query timing breakdown entry to memory/query_timings.json.
+    """
+    append_json(QUERY_TIMINGS_FILE, entry)
+
+def load_query_timings(limit: int = None) -> list:
+    """
+    Loads per-query timing entries from memory/query_timings.json.
+    """
+    result = load_json(QUERY_TIMINGS_FILE, default=[])
+    if isinstance(result, dict):
+        result = [result]
+    if not isinstance(result, list):
+        return []
+    if limit is not None and limit > 0:
+        return result[-limit:]
+    return result
+
+
+# ── Reset / Clear Helpers ────────────────────────────────────────────────────
+
+def clear_query_timings():
+    """
+    Clears all recorded query timings and resets the 'time' ID counter to 0.
+    """
+    save_json(QUERY_TIMINGS_FILE, [])
+    counters = load_json(ID_COUNTERS_FILE, default={})
+    if isinstance(counters, dict):
+        counters["time"] = 0
+        save_json(ID_COUNTERS_FILE, counters)
+
+def clear_all_memory():
+    """
+    Resets all memory layers (observations, candidates, episodes, decision logbook,
+    user profile, dense vectors) and resets memory ID counters to 0.
+    """
+    ensure_memory_dir()
+    save_json(OBSERVATIONS_FILE, [])
+    save_json(CANDIDATES_FILE, [])
+    save_json(EPISODES_FILE, [])
+    save_json(DECISION_LOGBOOK_FILE, [])
+    save_json(USER_PROFILE_FILE, {
+        "name": "",
+        "interests": [],
+        "goals": [],
+        "preferences": [],
+        "important_people": [],
+    })
+
+    counters = load_json(ID_COUNTERS_FILE, default={})
+    time_count = counters.get("time", 0) if isinstance(counters, dict) else 0
+    save_json(ID_COUNTERS_FILE, {
+        "obj": 0,
+        "ep": 0,
+        "cand": 0,
+        "log": 0,
+        "time": time_count,
+    })
+
+    if os.path.exists(VECTORS_FILE):
+        os.remove(VECTORS_FILE)

@@ -1,27 +1,25 @@
 """
 tests/test_retrieval.py
 -----------------------
-Unit and integration tests for JAMES dense vector semantic retrieval engine.
+Unit and integration tests for JAMES Retrieval V2 (logic-based dense + exact lexical retrieval).
 """
 
 from core.retrieval import (
-    word_semantic_similarity,
-    phrase_semantic_similarity,
-    semantic_set_similarity,
-    semantic_text_similarity,
-    score_observation_relevance,
+    tokenize,
+    jaccard_similarity,
+    prepare_query,
+    score_observation,
+    retrieve_relevant_observations,
     retrieve_context,
-    format_retrieved_context_for_prompt
+    format_retrieved_context_for_prompt,
 )
 from core.embeddings import embed_text, dense_cosine_similarity
-from core.episode import find_matching_episode, create_episode, update_episode_with_observation
-from core.observation import create_observation
+from core.episode import find_matching_episode
 
 
 def test_dense_vector_embeddings():
     v1 = embed_text("Robotic arm servo actuators and motor wiring")
     v2 = embed_text("Manipulator joint actuator control")
-    v3 = embed_text("Italian tomato pasta recipe")
 
     assert v1 is not None and len(v1) == 384, f"Expected 384-dim dense vector, got {len(v1)}"
     assert v2 is not None and len(v2) == 384
@@ -43,46 +41,65 @@ def test_dense_vector_embeddings():
     print("[PASS] test_dense_vector_embeddings")
 
 
-def test_word_semantic_matching():
-    # 1. Exact match
-    assert word_semantic_similarity("robot", "robot") == 1.0
-
-    # 2. Morphological stem matching
-    assert word_semantic_similarity("debugging", "debug") >= 0.85
-    assert word_semantic_similarity("actuators", "actuator") >= 0.85
-    assert word_semantic_similarity("calculation", "calculating") >= 0.85
-
-    # 3. Semantic synonyms (meaning of words)
-    assert word_semantic_similarity("troubleshooting", "debugging") >= 0.80
-    assert word_semantic_similarity("actuator", "motor") >= 0.80
-    assert word_semantic_similarity("torque", "force") >= 0.80
-    assert word_semantic_similarity("rocket", "propulsion") >= 0.80
-    assert word_semantic_similarity("learning", "studying") >= 0.80
-    assert word_semantic_similarity("fastapi", "rest") >= 0.80
-
-    # 4. Unrelated concepts
-    assert word_semantic_similarity("robotics", "cooking") <= 0.15
-    assert word_semantic_similarity("rocket", "pasta") <= 0.15
-    print("[PASS] test_word_semantic_matching")
+def test_no_self_comparison_bug():
+    # Unrelated observation must NOT score high against a cooking query
+    robotics_obs = {
+        "id": "obs_test_rob",
+        "text": "I am debugging servo motors on my robotic arm",
+        "topics": ["robotics", "motor control", "ESP32"],
+        "entities": ["ESP32", "Jason"],
+    }
+    pq = prepare_query("How do I make homemade tomato pasta?")
+    score = score_observation(pq, robotics_obs)
+    assert score < 0.25, f"Unrelated observation should score low, got {score}"
+    print(f"[PASS] test_no_self_comparison_bug (score={score:.4f})")
 
 
-def test_phrase_and_set_similarity():
-    # Similar engineering topics with different wording
-    set_a = ["robotics", "motor control", "torque calculation"]
-    set_b = ["robotic arm", "actuators", "computing joint forces"]
+def test_delivery_agent_vs_chair_sale_agent_separation():
+    # Exact reproduction of the screenshot bug:
+    # Delivery agent episode must NOT swallow a completely different "chair sale agent" observation.
+    delivery_episode = {
+        "episode_id": "ep_002",
+        "title": "agent development / smart home automation / package tracking / computer vision / notification systems",
+        "status": "active",
+        "topics": [
+            "agent development",
+            "smart home automation",
+            "package tracking",
+            "computer vision",
+            "notification systems",
+        ],
+        "participants": ["Amazon", "smart house camera system"],
+        "related_observations": ["obj_010"],
+    }
 
-    sim = semantic_set_similarity(set_a, set_b)
-    assert sim >= 0.70, f"Expected high similarity, got {sim}"
+    chair_sale_obs = {
+        "id": "obj_012",
+        "text": "lets create an agent, where the agent is going to perform operation as chair sale agent",
+        "topics": ["agent development", "sales automation"],
+        "entities": ["chair sale agent"],
+        "intent": "building",
+    }
 
-    # Completely different domain
-    set_c = ["cooking", "italian recipes", "baking"]
-    unrelated_sim = semantic_set_similarity(set_a, set_c)
-    assert unrelated_sim < 0.35, f"Expected low similarity, got {unrelated_sim}"
-    print("[PASS] test_phrase_and_set_similarity")
+    same_project_obs = {
+        "id": "obj_011",
+        "text": "the smart house delivery camera is not working as it was supposed to",
+        "topics": ["smart home automation", "package tracking", "troubleshooting"],
+        "entities": ["smart house delivery camera", "smart house camera system"],
+        "intent": "debugging",
+    }
+
+    matched_chair = find_matching_episode(chair_sale_obs, [delivery_episode])
+    assert matched_chair is None, "Chair sale agent MUST NOT merge into the delivery camera episode!"
+
+    matched_delivery = find_matching_episode(same_project_obs, [delivery_episode])
+    assert matched_delivery is not None and matched_delivery["episode_id"] == "ep_002", (
+        "Smart house delivery camera issue SHOULD match the delivery camera episode!"
+    )
+    print("[PASS] test_delivery_agent_vs_chair_sale_agent_separation")
 
 
 def test_semantic_episode_linking():
-    # Create an existing episode
     existing_episode = {
         "episode_id": "ep_test_01",
         "title": "Robotic Arm Development",
@@ -90,42 +107,70 @@ def test_semantic_episode_linking():
         "topics": ["robotics", "motor control"],
         "participants": ["Jason"],
         "related_observations": ["obs_test_001"],
-        "created_at": "2026-10-01 10:00:00",
-        "last_updated": "2026-10-01 10:00:00",
-        "metadata": {}
     }
 
-    # Observation that uses synonyms ("actuators", "troubleshooting", "manipulator")
-    synonym_observation = {
+    related_observation = {
         "id": "obs_test_002",
-        "text": "I am troubleshooting actuator wiring for our manipulator with Jason",
-        "timestamp": "2026-10-02 11:00:00",
-        "topics": ["actuators", "troubleshooting"],
+        "text": "I am troubleshooting actuator wiring for our robotic arm with Jason",
+        "topics": ["robotics", "actuators", "troubleshooting"],
         "entities": ["Jason"],
         "intent": "debugging",
-        "metadata": {}
     }
 
-    # Unrelated observation
     unrelated_observation = {
         "id": "obs_test_003",
         "text": "I made homemade pizza for dinner",
-        "timestamp": "2026-10-02 12:00:00",
         "topics": ["cooking", "pizza"],
         "entities": [],
         "intent": "personal",
-        "metadata": {}
     }
 
-    episodes_list = [existing_episode]
+    matched = find_matching_episode(related_observation, [existing_episode])
+    assert matched is not None and matched["episode_id"] == "ep_test_01"
 
-    matched = find_matching_episode(synonym_observation, episodes_list)
-    assert matched is not None, "Synonym observation should semantically match existing episode!"
-    assert matched["episode_id"] == "ep_test_01"
-
-    unmatched = find_matching_episode(unrelated_observation, episodes_list)
-    assert unmatched is None, "Unrelated observation should NOT match existing episode!"
+    unmatched = find_matching_episode(unrelated_observation, [existing_episode])
+    assert unmatched is None
     print("[PASS] test_semantic_episode_linking")
+
+
+def test_smart_parking_episode_continuity():
+    # Exact reproduction of the smart parking split bug (ep_004 vs ep_005):
+    # Follow-up requirement with phrasing drift ("smart parking agent" -> "smart parking system")
+    # must link to the existing smart parking episode.
+    ep_parking = {
+        "episode_id": "ep_004",
+        "title": "smart parking system / agent development / notification systems / location tracking",
+        "status": "active",
+        "topics": [
+            "smart parking system",
+            "agent development",
+            "notification systems",
+            "location tracking",
+        ],
+        "participants": ["smart parking agent", "mall"],
+        "related_observations": ["obj_016"],
+        "last_updated": "2026-12-01 11:14:06",
+    }
+
+    follow_up_obs = {
+        "id": "obj_017",
+        "text": "I want to make sure that the current system atleast tracks about 200 cars at the same time. so we need quite the compute for the parking system",
+        "timestamp": "2026-12-01 11:15:13",
+        "topics": [
+            "smart parking system",
+            "system requirements",
+            "compute resources",
+            "location tracking",
+        ],
+        "entities": ["smart parking system"],
+        "intent": "planning",
+    }
+
+    matched = find_matching_episode(follow_up_obs, [ep_parking])
+    assert matched is not None and matched["episode_id"] == "ep_004", (
+        "Follow-up smart parking compute requirement should link to ep_004!"
+    )
+    print("[PASS] test_smart_parking_episode_continuity")
 
 
 def test_retrieve_context():
@@ -140,8 +185,9 @@ def test_retrieve_context():
 
 if __name__ == "__main__":
     test_dense_vector_embeddings()
-    test_word_semantic_matching()
-    test_phrase_and_set_similarity()
+    test_no_self_comparison_bug()
+    test_delivery_agent_vs_chair_sale_agent_separation()
     test_semantic_episode_linking()
+    test_smart_parking_episode_continuity()
     test_retrieve_context()
-    print("\nALL RETRIEVAL TESTS (INCLUDING DENSE VECTORS) PASSED SUCCESSFULLY!")
+    print("\nALL RETRIEVAL V2 TESTS PASSED SUCCESSFULLY!")

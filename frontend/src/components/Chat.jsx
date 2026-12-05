@@ -1,5 +1,12 @@
-import { useState  } from "react";
-import { sendMessage } from "../services/api";
+import { useEffect, useRef, useState } from "react";
+import { sendMessage, confirmEpisodeMatch, getAvailableModels } from "../services/api";
+import FormattedMessage from "./FormattedMessage";
+
+const DEFAULT_MODEL_TIERS = [
+    { tier: "fast", label: "Fast", reasoning_level: "Low", model: "openai/gpt-oss-20b", description: "Fastest response (20B, low reasoning)" },
+    { tier: "balanced", label: "Balanced", reasoning_level: "Medium", model: "openai/gpt-oss-20b", description: "Balanced speed & extraction depth (20B, medium reasoning)" },
+    { tier: "deep", label: "Deep", reasoning_level: "High", model: "qwen/qwen3.8-27b", description: "Deepest synthesis (27B Qwen3.8, high depth)" },
+];
 
 function Chat({
     conversation,
@@ -10,6 +17,25 @@ function Chat({
     
     const [loading,setLoading]=useState(false);
     const [error,setError]=useState("");
+    const [modelTier, setModelTier] = useState("balanced");
+    const [modelTiers, setModelTiers] = useState(DEFAULT_MODEL_TIERS);
+    const [pendingAmbiguity, setPendingAmbiguity] = useState(null);
+    const [confirming, setConfirming] = useState(false);
+    const messagesEndRef = useRef(null);
+
+    useEffect(() => {
+        getAvailableModels()
+            .then((data) => {
+                if (Array.isArray(data) && data.length > 0) {
+                    setModelTiers(data);
+                }
+            })
+            .catch(() => {});
+    }, []);
+
+    useEffect(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }, [conversation]);
 
     async function handleSend(){
         if(!message.trim()|| loading){
@@ -18,11 +44,14 @@ function Chat({
         const userMessage=message.trim();
         setLoading(true);
         setError("");
+        setPendingAmbiguity(null);
 
         try{
+            const apiConversation = conversation.map(({ role, content }) => ({ role, content }));
             const result=await sendMessage(
                 userMessage,
-                conversation
+                apiConversation,
+                modelTier
             );
 
             setConversation((previous)=>[
@@ -36,9 +65,25 @@ function Chat({
                     content:
                     result.extracted?.response ||
                     "JAMES processed the message.",
+                    modelInfo: result.model_info || null,
+                    latencyMs: result.timings?.total_ms ?? null,
                 },
             ]);
             setMessage("");
+
+            if (
+                result.status === "ambiguous" &&
+                (result.pending_episode || result.pending_candidate) &&
+                result.observation
+            ) {
+                setPendingAmbiguity({
+                    obsId: result.observation.id,
+                    episode: result.pending_episode || null,
+                    candidate: result.pending_candidate || null,
+                    score: result.match_score,
+                    baseResult: result,
+                });
+            }
 
             onProcessed(result);
         } catch(err)
@@ -47,6 +92,40 @@ function Chat({
             setError(err.message);
         } finally{
             setLoading(false);
+        }
+    }
+
+    async function handleAmbiguityDecision(linkToTarget) {
+        if (!pendingAmbiguity || confirming) return;
+        setConfirming(true);
+        setError("");
+        try {
+            const episodeId = linkToTarget && pendingAmbiguity.episode
+                ? pendingAmbiguity.episode.episode_id
+                : null;
+            const candidateId = linkToTarget && pendingAmbiguity.candidate
+                ? pendingAmbiguity.candidate.candidate_id
+                : null;
+            const resolved = await confirmEpisodeMatch(
+                pendingAmbiguity.obsId,
+                episodeId,
+                candidateId
+            );
+            onProcessed({
+                ...pendingAmbiguity.baseResult,
+                status: resolved.status,
+                episode: resolved.episode || null,
+                candidate: resolved.candidate || null,
+                pending_episode: null,
+                pending_candidate: null,
+                decision_log: resolved.decision_log || pendingAmbiguity.baseResult.decision_log,
+            });
+            setPendingAmbiguity(null);
+        } catch (err) {
+            console.error(err);
+            setError(err.message);
+        } finally {
+            setConfirming(false);
         }
     }
     function handleKeyDown(event){
@@ -83,17 +162,35 @@ function Chat({
         <div className="chat-container">
 
             <div className="chat-header">
-                <div>
+                <div className="chat-header-title">
                     <strong>Conversation</strong>
                     <span>JAMES interaction history</span>
                 </div>
 
-                <span className="message-count">
-                    {conversation.length}{" "}
-                    {conversation.length === 1
-                        ? "message"
-                        : "messages"}
-                </span>
+                <div className="chat-header-controls">
+                    <div className="model-tier-switch" role="group" aria-label="Model reasoning tier">
+                        {modelTiers.map((m) => (
+                            <button
+                                key={m.tier}
+                                type="button"
+                                className={`model-tier-btn ${modelTier === m.tier ? "active" : ""}`}
+                                onClick={() => setModelTier(m.tier)}
+                                title={`${m.description} (${m.model})`}
+                                disabled={loading}
+                            >
+                                {m.label}
+                                <span className="model-tier-level">{m.reasoning_level}</span>
+                            </button>
+                        ))}
+                    </div>
+
+                    <span className="message-count">
+                        {conversation.length}{" "}
+                        {conversation.length === 1
+                            ? "message"
+                            : "messages"}
+                    </span>
+                </div>
             </div>
 
 
@@ -117,29 +214,102 @@ function Chat({
                 )}
 
 
-                {conversation.map((message, index) => (
+                {conversation.map((msg, index) => (
                     <div
                         key={index}
                         className={`message-wrapper ${
-                            message.role === "user"
+                            msg.role === "user"
                                 ? "user-message"
                                 : "james-message"
                         }`}
                     >
                         <div className="message-label">
-                            {message.role === "user"
-                                ? "YOU"
-                                : "JAMES"}
+                            {msg.role === "user" ? "YOU" : "JAMES"}
                         </div>
 
                         <div className="message-bubble">
-                            {message.content}
+                            {msg.role === "assistant" ? (
+                                <FormattedMessage text={msg.content} />
+                            ) : (
+                                msg.content
+                            )}
                         </div>
                     </div>
                 ))}
 
+                <div ref={messagesEndRef} />
+
             </div>
 
+
+            {pendingAmbiguity && (
+                <div
+                    className="ambiguity-banner"
+                    style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "12px",
+                        padding: "10px 14px",
+                        marginBottom: "10px",
+                        borderRadius: "8px",
+                        background: "#f8fafc",
+                        border: "1px solid #cbd5e1",
+                        fontSize: "0.9rem",
+                    }}
+                >
+                    <span>
+                        {pendingAmbiguity.episode ? (
+                            <>
+                                Link this to existing episode{" "}
+                                <strong>{pendingAmbiguity.episode.title}</strong>{" "}
+                                ({pendingAmbiguity.episode.episode_id}, match{" "}
+                                {Math.round((pendingAmbiguity.score || 0) * 100)}%)?
+                            </>
+                        ) : (
+                            <>
+                                Is this the same project as candidate{" "}
+                                <strong>{pendingAmbiguity.candidate?.title}</strong>{" "}
+                                ({pendingAmbiguity.candidate?.participants?.join(", ") || pendingAmbiguity.candidate?.candidate_id}, match{" "}
+                                {Math.round((pendingAmbiguity.score || 0) * 100)}%)?
+                            </>
+                        )}
+                    </span>
+                    <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
+                        <button
+                            type="button"
+                            onClick={() => handleAmbiguityDecision(true)}
+                            disabled={confirming}
+                            style={{
+                                padding: "6px 12px",
+                                borderRadius: "6px",
+                                border: "none",
+                                background: "#059669",
+                                color: "#fff",
+                                fontWeight: 600,
+                                cursor: "pointer",
+                            }}
+                        >
+                            Yes, Link
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => handleAmbiguityDecision(false)}
+                            disabled={confirming}
+                            style={{
+                                padding: "6px 12px",
+                                borderRadius: "6px",
+                                border: "1px solid #cbd5e1",
+                                background: "#fff",
+                                color: "#334155",
+                                cursor: "pointer",
+                            }}
+                        >
+                            No, Keep Separate
+                        </button>
+                    </div>
+                </div>
+            )}
 
             {error && (
                 <div className="chat-error">

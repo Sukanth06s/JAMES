@@ -1,182 +1,293 @@
-from storage.db import(
-    load_all_candidates,load_all_observations,append_candidate,update_candidate,delete_candidate,append_episode,generate_id
+from datetime import datetime
+from storage.db import (
+    load_all_candidates,
+    load_all_observations,
+    append_candidate,
+    update_candidate,
+    delete_candidate,
+    append_episode,
+    generate_id,
 )
-from core.episode import(
-    create_episode,update_episode_with_observation
-)
+from core.episode import create_episode, update_episode_with_observation
 from core.utils import get_current_time
-from core.retrieval import semantic_set_similarity
+from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
+from core.retrieval import (
+    token_jaccard_similarity,
+    clean_str_list,
+    append_unique_ci,
+    has_conflicting_entities,
+)
 
-# ── Candidate settings ───────────────────────────────────
-TOPIC_WEIGHT=0.4
-# a weight given to topic similarity
-ENTITY_WEIGHT=0.6
-# a weight given to entity similarity
-SIMILARITY_THRESHOLD=0.60
-#a minimum score required for an observation
-# to match an existing candidate
+# ── Candidate settings (empirically tuned via 202-obs sweep) ──
+SIMILARITY_THRESHOLD = 0.44
+CANDIDATE_LOW_THRESHOLD = 0.35
+CANDIDATE_DISJOINT_CAP = 0.38
+MIN_OBSERVATIONS_FOR_EPISODE = 3
 
-MIN_OBSERVATIONS_FOR_EPISODE=3
-# minimum no of related observations required
-# before candidate is promoted to a episode
 
-# ── Similarity helpers ───────────────────────────────────
+# Parses a "YYYY-MM-DD HH:MM:SS" timestamp string safely.
+def _parse_ts(ts: str):
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.strptime(ts.strip(), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
 
-def normalise(values):
-    #converts values into lowercase strings
-    # and removes duplicate values
-    return set(str(value).lower() for value in values)
 
-def calculate_jaccard(first,second):
-    #calculates jaccard similarity between two sets
-    # J(A,B)=|A ∩ B|
-    #        -------
-    #        |A U B|    
-    first=normalise(first)
-    second=normalise(second)
+# Computes a logic-based similarity score between an observation and a candidate
+# using dense vector cosine similarity (meta, seed/summary, and member vectors),
+# generic-filtered token-level entity/topic Jaccard, and a bounded continuity bonus.
+def calculate_score(
+    observation,
+    candidate,
+    w_dense: float = 0.70,
+    w_entity: float = 0.20,
+    w_topic: float = 0.10,
+    disjoint_cap: float = CANDIDATE_DISJOINT_CAP,
+):
+    obs_topics = clean_str_list(observation.get("topics"))
+    obs_entities = clean_str_list(observation.get("entities"))
+    obs_text = str(observation.get("text") or "")
+    obs_time = _parse_ts(observation.get("timestamp", ""))
 
-    union=first.union(second)
+    obs_repr = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
+    obs_vec = embed_text(obs_repr)
 
-    #if both sets are empty, there is no information
-    # to compare, so similarity is zero
-    if not union:
-        return 0.0
-    intersection=first.intersection(second)
-    return len(intersection)/len(union)
+    cand_topics = clean_str_list(candidate.get("topics"))
+    cand_participants = clean_str_list(candidate.get("participants"))
+    cand_repr = f"{' '.join(cand_topics)} {' '.join(cand_participants)}".strip()
+    cand_vec = embed_text(cand_repr)
 
-def calculate_topic_jaccard(observation,candidate):
-    #compare observation topics with candidate topics
-    observation_topics=observation.get("topics",[])
-    candidate_topics=candidate.get("topics",[])
-
-    exact_j = calculate_jaccard(observation_topics, candidate_topics)
-    semantic_s = semantic_set_similarity(observation_topics, candidate_topics)
-    return max(exact_j, semantic_s)
-
-def calculate_entity_jaccard(observation, candidate):
-    # compares observation entities with candidate participants
-    observation_entities = observation.get("entities", [])
-    candidate_entities = candidate.get("participants", [])
-
-    exact_j = calculate_jaccard(observation_entities, candidate_entities)
-    semantic_s = semantic_set_similarity(observation_entities, candidate_entities)
-    return max(exact_j, semantic_s)
-
-def calculate_score(observation,candidate):
-    #candidate the final candidate similarity score
-    topic_score=calculate_topic_jaccard(observation,candidate)
-    entity_score=calculate_entity_jaccard(observation,candidate)
-    return (
-        TOPIC_WEIGHT*topic_score+ENTITY_WEIGHT*entity_score
+    meta_dense_sim = (
+        dense_vector_similarity(obs_vec, cand_vec)
+        if (obs_vec is not None and cand_vec is not None)
+        else 0.0
     )
+
+    # Separate seed/summary embedding similarity (captures text context before promotion)
+    cand_summary = candidate.get("summary") or (candidate.get("metadata") or {}).get("summary", "")
+    summary_dense_sim = 0.0
+    if obs_vec is not None and cand_summary:
+        sum_vec = embed_text(cand_summary)
+        if sum_vec is not None:
+            summary_dense_sim = dense_vector_similarity(obs_vec, sum_vec)
+
+    member_dense_sim = 0.0
+    if obs_vec is not None:
+        for member_id in candidate.get("related_observations", [])[-5:]:
+            member_vec = get_observation_vector(member_id)
+            if member_vec is not None:
+                sim = dense_vector_similarity(obs_vec, member_vec)
+                if sim > member_dense_sim:
+                    member_dense_sim = sim
+
+    dense_sim = max(meta_dense_sim, summary_dense_sim, member_dense_sim)
+    entity_jaccard = token_jaccard_similarity(
+        obs_entities, cand_participants, ignore_generic_entities=True
+    )
+    topic_jaccard = token_jaccard_similarity(obs_topics, cand_topics)
+
+    # Re-normalize when obs_entities is empty so rush/minimal observations aren't penalized by 0.20
+    if obs_entities:
+        score = (w_dense * dense_sim) + (w_entity * entity_jaccard) + (w_topic * topic_jaccard)
+    else:
+        w_no_ent_topic = w_topic / (w_dense + w_topic) if (w_dense + w_topic) > 0 else 0.125
+        score = ((1.0 - w_no_ent_topic) * dense_sim) + (w_no_ent_topic * topic_jaccard)
+
+    cand_time = _parse_ts(candidate.get("last_updated", ""))
+    if obs_time and cand_time and (dense_sim >= 0.35 or entity_jaccard > 0.0):
+        if abs((obs_time - cand_time).total_seconds()) <= 600:
+            score += 0.05
+
+    # Disjoint-entity & conflicting-team guard: if teams conflict or have zero specific overlap
+    # and weak narrative similarity (< 0.58), cap score so it asks user clarification
+    # instead of silently merging (e.g. Vijay/Suraj drones vs Sneha/Gouri drones, or shared-owner conflicts).
+    narrative_sim = max(summary_dense_sim, member_dense_sim)
+    obs_remove_entities = clean_str_list((observation.get("metadata") or {}).get("remove_entities"))
+    entity_conflict = has_conflicting_entities(obs_entities, cand_participants, ignore_generic_entities=True)
+    if entity_conflict and not obs_remove_entities and narrative_sim < 0.58:
+        score = min(score, disjoint_cap)
+
+    return score
+
 
 # ── Candidate creation ───────────────────────────────────
 
+# Creates and persists a new provisional candidate from a single observation.
 def create_candidate(observation):
-    candidate={
-        "candidate_id":generate_id("cand"),
-        "title":"/".join(observation.get("topics",[])) or "General Context",
-        "status":"candidate",
-        "topics":observation.get("topics",[]).copy(),
-        "participants":observation.get("entities",[]),
-        "related_observations":[observation["id"]],
-        "created_at":get_current_time(),
-        "last_updated":get_current_time()
+    topics: list = []
+    participants: list = []
+    append_unique_ci(topics, observation.get("topics"))
+    append_unique_ci(participants, observation.get("entities"))
+    candidate = {
+        "candidate_id": generate_id("cand"),
+        "title": " / ".join(topics[:3]) or "General Context",
+        "status": "candidate",
+        "topics": topics,
+        "participants": participants,
+        "summary": (observation.get("text") or "")[:240],
+        "related_observations": [observation["id"]],
+        "created_at": get_current_time(),
+        "last_updated": get_current_time(),
     }
     append_candidate(candidate)
     return candidate
 
+
 # ── Candidate update ─────────────────────────────────────
-def update_candidate_with_observation(candidate,observation):
-    for topic in observation.get("topics",[]):
-        if topic not in candidate["topics"]:
-            candidate["topics"].append(topic)
 
-    for entity in observation.get("entities", []):
-        if entity not in candidate["participants"]:
-            candidate["participants"].append(entity)
+# Attaches an observation to an existing candidate, merging unique topics, entities, and summary.
+def update_candidate_with_observation(candidate, observation):
+    append_unique_ci(candidate["topics"], observation.get("topics"))
+    append_unique_ci(candidate["participants"], observation.get("entities"))
 
-    candidate["related_observations"].append(observation["id"])
-    candidate["last_updated"]=get_current_time()
+    obs_text = (observation.get("text") or "").strip()
+    if obs_text and len(obs_text.split()) >= 4:
+        prev_sum = (candidate.get("summary") or "").strip()
+        if not prev_sum:
+            candidate["summary"] = obs_text[:240]
+        elif obs_text.lower() not in prev_sum.lower():
+            first_clause = prev_sum.split(" | Latest: ")[0][:120].rstrip(".")
+            candidate["summary"] = f"{first_clause}. | Latest: {obs_text[:130]}"
+
+    if observation["id"] not in candidate["related_observations"]:
+        candidate["related_observations"].append(observation["id"])
+    candidate["last_updated"] = get_current_time()
     update_candidate(candidate)
     return candidate
 
+
 # ── Candidate matching ───────────────────────────────────
-def find_matching_candidate(observation,candidates):
-    #finds highest similarality score
-    best_candidate=None
-    best_score=0.0
+
+# Evaluates an observation against existing candidates using 3-zone confidence:
+# - "matched"   (score >= high_threshold): auto-attach to candidate
+# - "ambiguous" (low_threshold <= score < high_threshold): ask user if same project
+# - "unmatched" (score < low_threshold): create new candidate
+def evaluate_candidate_match(
+    observation,
+    candidates,
+    high_threshold: float = SIMILARITY_THRESHOLD,
+    low_threshold: float = CANDIDATE_LOW_THRESHOLD,
+    w_dense: float = 0.70,
+    w_entity: float = 0.20,
+    w_topic: float = 0.10,
+    disjoint_cap: float = CANDIDATE_DISJOINT_CAP,
+) -> dict:
+    if not candidates:
+        return {"decision": "unmatched", "candidate": None, "score": 0.0}
+
+    best_candidate = None
+    best_score = 0.0
+    for candidate in candidates:
+        score = calculate_score(
+            observation,
+            candidate,
+            w_dense=w_dense,
+            w_entity=w_entity,
+            w_topic=w_topic,
+            disjoint_cap=disjoint_cap,
+        )
+        if score > best_score:
+            best_score = score
+            best_candidate = candidate
+
+    rounded = round(best_score, 4)
+    if best_candidate is not None and best_score >= high_threshold:
+        return {"decision": "matched", "candidate": best_candidate, "score": rounded}
+    if best_candidate is not None and best_score >= low_threshold:
+        return {"decision": "ambiguous", "candidate": best_candidate, "score": rounded}
+    return {"decision": "unmatched", "candidate": None, "score": rounded}
+
+
+# Finds the best matching provisional candidate for an observation above SIMILARITY_THRESHOLD.
+def find_matching_candidate(observation, candidates):
+    best_candidate = None
+    best_score = 0.0
 
     for candidate in candidates:
-        score=calculate_score(observation,candidate)
-        if score> best_score:
-            best_score=score
-            best_candidate=candidate
+        score = calculate_score(observation, candidate)
+        if score > best_score:
+            best_score = score
+            best_candidate = candidate
 
-    #candidate is accepted only when its source
-    # reaches configured similarity threshold 
-    if best_candidate is not None and best_score>=SIMILARITY_THRESHOLD:
+    if best_candidate is not None and best_score >= SIMILARITY_THRESHOLD:
         return best_candidate
+    return None
 
-# ── Candidate promotion ──────────────────────────────────
 
+# ── Candidate promotion & pruning ────────────────────────
+
+# Promotes a candidate into a permanent episode once it accumulates enough observations,
+# generating a concise title from its top topics.
 def promote_candidate(candidate):
-    observations=load_all_observations()
-    observation_ids=set(candidate.get("related_observations",[]))
-    #retrieves the actual observations belonging to this candidate
+    observations = load_all_observations()
+    observation_ids = set(candidate.get("related_observations", []))
 
-    candidate_observations=[
+    candidate_observations = [
         observation
         for observation in observations
         if observation.get("id") in observation_ids
-        ]
-    # safety check
+    ]
     if not candidate_observations:
         return None
-    #use the first observation to create the episode
-    episode=create_episode(candidate_observations[0])
-    #add the remaining observations to the episode
-    for observation in candidate_observations[1:]:
-        episode = update_episode_with_observation(
-            episode,
-            observation
-        )
-    append_episode(episode)
 
+    episode = create_episode(candidate_observations[0])
+    for observation in candidate_observations[1:]:
+        episode = update_episode_with_observation(episode, observation)
+
+    # Keep promoted episode title concise (top 2 core topics)
+    if episode.get("topics"):
+        episode["title"] = " / ".join(episode["topics"][:2])
+
+    append_episode(episode)
     delete_candidate(candidate["candidate_id"])
     return episode
 
+
+# Removes stale unpromoted candidates older than max_age_days to prevent candidate clutter.
+def prune_stale_candidates(max_age_days: int = 14) -> int:
+    candidates = load_all_candidates()
+    now = datetime.now()
+    removed = 0
+
+    for cand in candidates:
+        ts = _parse_ts(cand.get("last_updated", "")) or _parse_ts(cand.get("created_at", ""))
+        if ts is not None and (now - ts).days >= max_age_days:
+            delete_candidate(cand["candidate_id"])
+            removed += 1
+
+    return removed
+
+
 # ── Candidate processing ─────────────────────────────────
 
-def process_observation(observation):
-    candidates=load_all_candidates()
-    #check whether observation matches any existing candidate
-    matching_candidate=find_matching_candidate(observation,candidates)
+# Routes an observation through the candidate layer: matches an existing candidate or
+# creates a new one, and promotes it to an episode when MIN_OBSERVATIONS_FOR_EPISODE is reached.
+def process_observation(observation, force_new: bool = False):
+    candidates = load_all_candidates()
+    matching_candidate = None if force_new else find_matching_candidate(observation, candidates)
 
-    #no existing candidate matched
-    #so create a new candidate
     if matching_candidate is None:
-        candidate=create_candidate(observation)
-        return{
-            "status":"candidate",
-            "candidate":candidate,
-            "episode":None
-        }
-
-    #matching candidate found
-    candidate=update_candidate_with_observation(matching_candidate,observation)
-
-    #once has required no of observations then promote
-    if len(candidate["related_observations"])>=MIN_OBSERVATIONS_FOR_EPISODE:
-        episode=promote_candidate(candidate)
+        candidate = create_candidate(observation)
         return {
-             "status": "promoted",
-            "candidate": None,
-            "episode": episode
+            "status": "candidate",
+            "candidate": candidate,
+            "episode": None,
         }
-    # candidate has not reached the promotion threshold yet
+
+    candidate = update_candidate_with_observation(matching_candidate, observation)
+
+    if len(candidate["related_observations"]) >= MIN_OBSERVATIONS_FOR_EPISODE:
+        episode = promote_candidate(candidate)
+        return {
+            "status": "promoted",
+            "candidate": None,
+            "episode": episode,
+        }
+
     return {
         "status": "candidate",
         "candidate": candidate,
-        "episode": None
+        "episode": None,
     }

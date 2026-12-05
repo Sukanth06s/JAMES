@@ -21,6 +21,7 @@ _OBS_VECTOR_STORE: Dict[str, np.ndarray] = {}
 _INITIALIZED_STORE = False
 
 
+# Lazily loads and caches the fastembed BAAI/bge-small-en-v1.5 embedding model singleton.
 def get_embedding_model():
     """
     Returns the singleton TextEmbedding instance.
@@ -37,6 +38,7 @@ def get_embedding_model():
     return _EMBED_MODEL
 
 
+# Ensures the persisted observation vector dictionary is loaded from memory/vectors.npz once.
 def _ensure_vector_store_loaded():
     """
     Loads persisted observation vectors from memory/vectors.npz into memory.
@@ -47,6 +49,7 @@ def _ensure_vector_store_loaded():
         _INITIALIZED_STORE = True
 
 
+# Converts a text string into a unit-normalized 384-D dense float32 vector (with in-memory caching).
 def embed_text(text: str) -> Optional[np.ndarray]:
     """
     Generates a normalized 384-dimensional dense vector for a single string.
@@ -78,6 +81,7 @@ def embed_text(text: str) -> Optional[np.ndarray]:
     return None
 
 
+# Looks up the pre-computed dense vector for a given observation ID in O(1) time.
 def get_observation_vector(obs_id: str) -> Optional[np.ndarray]:
     """
     Retrieves the precomputed dense vector for an observation by ID.
@@ -87,6 +91,14 @@ def get_observation_vector(obs_id: str) -> Optional[np.ndarray]:
     return _OBS_VECTOR_STORE.get(obs_id)
 
 
+# Clears the in-memory observation vector cache and store (used when resetting all memory).
+def reset_in_memory_vectors():
+    global _OBS_VECTOR_STORE, _INITIALIZED_STORE
+    _OBS_VECTOR_STORE = {}
+    _INITIALIZED_STORE = False
+
+
+# Embeds an observation (text + topics + entities) and saves its vector to memory/vectors.npz.
 def store_observation_vector(
     obs_id: str,
     text: str,
@@ -109,6 +121,7 @@ def store_observation_vector(
     return vec
 
 
+# Backfills dense vectors into memory/vectors.npz for any stored observations missing an embedding.
 def sync_all_observation_vectors() -> int:
     """
     Indexes and saves dense vectors for all existing observations in
@@ -141,6 +154,7 @@ def sync_all_observation_vectors() -> int:
     return len(new_vectors)
 
 
+# Computes cosine similarity between two text strings, optionally calibrated to remove ~0.50 ambient noise.
 def dense_cosine_similarity(text1: str, text2: str, calibrated: bool = True) -> float:
     """
     Computes cosine similarity (0.0 to 1.0) between the dense vector embeddings
@@ -169,6 +183,7 @@ def dense_cosine_similarity(text1: str, text2: str, calibrated: bool = True) -> 
     return max(0.0, min(1.0, calibrated_sim))
 
 
+# Computes cosine similarity directly between two pre-computed unit vectors (with optional calibration).
 def dense_vector_similarity(vec1: np.ndarray, vec2: np.ndarray, calibrated: bool = True) -> float:
     """
     Computes cosine similarity directly between two pre-computed unit vectors.

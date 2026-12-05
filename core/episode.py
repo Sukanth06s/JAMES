@@ -1,24 +1,119 @@
-from storage.db import generate_id
+from datetime import datetime
+from storage.db import generate_id, load_all_episodes, update_episode, delete_episode
 from core.observation import validate_observation
 from core.utils import get_current_time
-from core.retrieval import semantic_set_similarity, phrase_semantic_similarity
+from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
+from core.retrieval import (
+    token_jaccard_similarity,
+    clean_str_list,
+    append_unique_ci,
+    has_conflicting_entities,
+)
 
 
-def create_episode(observation: dict) -> dict:
+# Truncates text cleanly on a word boundary so founding facts/names are never chopped mid-word.
+def _truncate_word_safe(text: str, max_len: int) -> str:
+    clean = (text or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len].rsplit(" ", 1)[0].rstrip(".,;:")
+    return cut if cut else clean[:max_len].rstrip(".")
+
+
+# Builds a stable, readable episode title anchored to the episode's core topics
+# (first 2 topics) so follow-up subtopics never erase the original project identity.
+def _build_episode_title(topics: list, participants: list) -> str:
+    core_topics = [t for t in topics[:2] if str(t).strip()]
+    if core_topics:
+        base = " / ".join(core_topics)
+        if participants:
+            primary_entity = str(participants[0]).strip()
+            if primary_entity and primary_entity.lower() not in base.lower():
+                return f"{base} ({primary_entity})"
+        return base
+    if participants:
+        return str(participants[0]).strip()
+    return "General Context"
+
+
+# Updates episode["metadata"] with a rolling "so far" summary, current_state,
+# non-destructive past_participants removals, and an evolution timeline.
+def _evolve_episode_metadata(
+    episode: dict,
+    observation: dict,
+    extracted: dict | None = None
+) -> None:
+    meta = episode.setdefault("metadata", {})
+    obs_meta = observation.get("metadata", {}) if isinstance(observation.get("metadata"), dict) else {}
+    ext = extracted or {}
+
+    # 1. Handle non-destructive entity/participant removals (e.g., team or stack changes)
+    remove_entities = ext.get("remove_entities") or obs_meta.get("remove_entities") or []
+    if remove_entities:
+        past = meta.setdefault("past_participants", [])
+        remove_lower = {str(r).lower().strip() for r in remove_entities if str(r).strip()}
+        kept = []
+        removed_names = []
+        for p in episode.get("participants", []):
+            if str(p).lower().strip() in remove_lower:
+                removed_names.append(p)
+            else:
+                kept.append(p)
+        append_unique_ci(past, removed_names)
+        episode["participants"] = kept
+        evo = meta.setdefault("evolution", [])
+        evo.append({
+            "timestamp": observation.get("timestamp") or get_current_time(),
+            "obs_id": observation.get("id"),
+            "change": f"Removed/replaced: {', '.join(remove_entities)}",
+        })
+
+    # 2. Update rolling "so far" summary (embedded separately during retrieval)
+    new_summary = (ext.get("summary") or obs_meta.get("summary") or "").strip()
+    obs_text = (observation.get("text") or "").strip()
+    if not new_summary and len(obs_text.split()) >= 4:
+        new_summary = obs_text
+
+    if new_summary:
+        prev_summary = (meta.get("summary") or "").strip()
+        active_entities = ", ".join(episode.get("participants", [])[:8])
+        if not prev_summary:
+            meta["summary"] = _truncate_word_safe(new_summary, 280)
+        elif new_summary.lower() not in prev_summary.lower():
+            # Preserve the founding project context + active participants + latest update
+            raw_origin = prev_summary.split(" | Active: ")[0].split(" | Latest: ")[0].rstrip(".")
+            origin = _truncate_word_safe(raw_origin, 240)
+            active_part = f" | Active: {active_entities}" if active_entities else ""
+            meta["summary"] = f"{origin}.{active_part} | Latest: {_truncate_word_safe(new_summary, 200)}"
+
+    # 3. Track current active state separately from historical topics
+    meta["current_state"] = {
+        "topics": observation.get("topics", [])[:4],
+        "entities": observation.get("entities", [])[:5],
+        "intent": observation.get("intent", ""),
+        "updated_at": observation.get("timestamp") or get_current_time(),
+    }
+
+
+# Creates and validates a new active episode dictionary seeded from a single unmatched observation.
+def create_episode(observation: dict, extracted: dict | None = None) -> dict:
     """
     Create a new episode from a single observation.
 
     Called when no existing episode matches.
     """
-    title = " / ".join(observation.get("topics", []))
-    if not title:
-        title = "General Context"
+    topics = clean_str_list(observation.get("topics"))
+    participants = clean_str_list(observation.get("entities"))
+    dedup_topics: list = []
+    dedup_participants: list = []
+    append_unique_ci(dedup_topics, topics)
+    append_unique_ci(dedup_participants, participants)
     episode = {
         "episode_id": generate_id("ep"),
-        "title": title,
+        "title": _build_episode_title(dedup_topics, dedup_participants),
         "status": "active",
-        "topics": observation.get("topics", []).copy(),
-        "participants": observation.get("entities", []).copy(),
+        "topics": dedup_topics,
+        "participants": dedup_participants,
         "related_observations": [
             observation["id"]
         ],
@@ -26,12 +121,15 @@ def create_episode(observation: dict) -> dict:
         "last_updated": get_current_time(),
         "metadata": {}
     }
+    _evolve_episode_metadata(episode, observation, extracted=extracted)
 
     if not validate_episode(episode):
         raise ValueError("Invalid episode")
 
     return episode
 
+
+# Validates that an episode dictionary has all required keys and proper list/dict types.
 def validate_episode(episode):
     fields = ["episode_id", "title", "status", "topics", "participants", "related_observations", "created_at", "last_updated", "metadata"]
     for f in fields:
@@ -47,86 +145,294 @@ def validate_episode(episode):
         return False
     return True
 
+
+# Links a new observation to an existing episode, evolves its title and rolling summary,
+# handles non-destructive entity removals, and refreshes the last_updated timestamp.
 def update_episode_with_observation(
     episode: dict,
-    observation: dict
+    observation: dict,
+    extracted: dict | None = None
 ) -> dict:
-    
     if not validate_episode(episode):
         raise ValueError("Invalid episode")
     if not validate_observation(observation):
         raise ValueError("Invalid observation")
 
-    for i in observation["topics"]:
-        if i not in episode["topics"]:
-            episode["topics"].append(i)
-            
-    for p in observation["entities"]:
-        if p not in episode["participants"]:
-            episode["participants"].append(p)
-    
-    episode["related_observations"].append(observation["id"])
+    append_unique_ci(episode["topics"], observation.get("topics"))
+    append_unique_ci(episode["participants"], observation.get("entities"))
+
+    if observation["id"] not in episode["related_observations"]:
+        episode["related_observations"].append(observation["id"])
+
+    _evolve_episode_metadata(episode, observation, extracted=extracted)
+    episode["title"] = _build_episode_title(episode["topics"], episode["participants"])
     episode["last_updated"] = get_current_time()
     return episode
 
+
+# Parses a "YYYY-MM-DD HH:MM:SS" timestamp string safely, returning None on invalid input.
+def _parse_timestamp(ts: str) -> datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.strptime(ts.strip(), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+# Evaluates an observation against existing episodes using 3-zone confidence + margin guard:
+# - "matched"   (score >= high_threshold AND clear margin over 2nd-best): auto-link
+# - "ambiguous" (in [low_threshold, high_threshold) OR close tie < min_margin): ask user clarification
+# - "unmatched" (score < low_threshold): send to candidate layer
+def evaluate_episode_match(
+    observation: dict,
+    episodes: list,
+    retrieved_context: list | None = None,
+    high_threshold: float = 0.50,
+    low_threshold: float = 0.35,
+    min_margin: float = 0.08,
+    w_dense: float = 0.70,
+    w_entity: float = 0.20,
+    w_topic: float = 0.10,
+    max_total_bonus: float = 0.08,
+    disjoint_cap: float = 0.45,
+    narrative_override: float = 0.58,
+    uncontested_threshold: float = 0.46,
+) -> dict:
+    if not episodes:
+        return {
+            "decision": "unmatched",
+            "episode": None,
+            "score": 0.0,
+            "best_episode_id": None,
+            "ambiguous_reason": None,
+            "competing_episodes": [],
+            "evaluations": [],
+        }
+
+    obs_topics = clean_str_list(observation.get("topics"))
+    obs_entities = clean_str_list(observation.get("entities"))
+    obs_text = str(observation.get("text") or "")
+    obs_time = _parse_timestamp(observation.get("timestamp", ""))
+    obs_remove_entities = clean_str_list((observation.get("metadata") or {}).get("remove_entities"))
+
+    obs_repr = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
+    obs_vec = embed_text(obs_repr)
+
+    retrieved_ep_ids = {
+        ep.get("episode_id")
+        for ep in (retrieved_context or [])
+        if ep.get("episode_id") and ep.get("episode_id") != "standalone"
+    }
+
+    scored_pairs = []
+    evaluations = []
+
+    for episode in episodes:
+        ep_topics = clean_str_list(episode.get("topics"))
+        ep_participants = clean_str_list(episode.get("participants"))
+        ep_title = str(episode.get("title") or "")
+        ep_summary = str((episode.get("metadata", {}) or {}).get("summary") or "")
+
+        # Embed episode metadata WITHOUT concatenating summary (avoids vector dilution)
+        joined_topics = " / ".join(ep_topics)
+        title_part = "" if ep_title == joined_topics else ep_title
+        ep_repr = f"{title_part} {' '.join(ep_topics)} {' '.join(ep_participants)}".strip()
+        ep_vec = embed_text(ep_repr)
+
+        meta_dense_sim = (
+            dense_vector_similarity(obs_vec, ep_vec)
+            if (obs_vec is not None and ep_vec is not None)
+            else 0.0
+        )
+
+        # Separate summary embedding similarity (proven higher precision than concatenating)
+        summary_dense_sim = 0.0
+        if obs_vec is not None and ep_summary:
+            sum_vec = embed_text(ep_summary)
+            if sum_vec is not None:
+                summary_dense_sim = dense_vector_similarity(obs_vec, sum_vec)
+
+        # Compare against the episode's recent member observation vectors (last 5, O(1) lookup)
+        member_sims = []
+        if obs_vec is not None:
+            for member_id in episode.get("related_observations", [])[-5:]:
+                member_vec = get_observation_vector(member_id)
+                if member_vec is not None:
+                    sim = dense_vector_similarity(obs_vec, member_vec)
+                    member_sims.append((sim, member_id))
+
+        member_sims.sort(key=lambda x: x[0], reverse=True)
+        member_dense_sim = member_sims[0][0] if member_sims else 0.0
+        best_member_obs_id = member_sims[0][1] if member_sims else None
+
+        avg_top2_member_sim = (
+            sum(s for s, _ in member_sims[:2]) / 2.0
+            if len(member_sims) >= 2
+            else 0.0
+        )
+
+        dense_sim = max(meta_dense_sim, summary_dense_sim, member_dense_sim)
+        entity_jaccard = token_jaccard_similarity(
+            obs_entities, ep_participants, ignore_generic_entities=True
+        )
+        topic_jaccard = token_jaccard_similarity(obs_topics, ep_topics)
+
+        # Re-normalize weights when obs_entities is empty (e.g. rush/minimal messages)
+        # so missing entities don't artificially cap the score at 0.80.
+        if obs_entities:
+            base_score = (w_dense * dense_sim) + (w_entity * entity_jaccard) + (w_topic * topic_jaccard)
+        else:
+            w_no_ent_topic = w_topic / (w_dense + w_topic) if (w_dense + w_topic) > 0 else 0.20
+            base_score = ((1.0 - w_no_ent_topic) * dense_sim) + (w_no_ent_topic * topic_jaccard)
+
+        retrieval_prior = 0.0
+        if episode.get("episode_id") in retrieved_ep_ids and (dense_sim >= 0.30 or topic_jaccard > 0.0):
+            retrieval_prior = 0.04
+
+        recency_bonus = 0.0
+        ep_time = _parse_timestamp(episode.get("last_updated", ""))
+        if obs_time and ep_time and (dense_sim >= 0.35 or entity_jaccard > 0.0):
+            delta_seconds = abs((obs_time - ep_time).total_seconds())
+            if delta_seconds <= 600:
+                recency_bonus = 0.05
+
+        cohesion_bonus = 0.0
+        if len(member_sims) >= 2 and avg_top2_member_sim >= 0.35:
+            cohesion_bonus = min(0.05, round(0.08 * avg_top2_member_sim, 4))
+
+        # Cap total additive bonuses so bonuses never overpower weak base similarity
+        total_bonus = min(max_total_bonus, retrieval_prior + recency_bonus + cohesion_bonus)
+        score = base_score + total_bonus
+
+        # New-entity & conflicting-team project isolation guard
+        # (fixes WB-4, generic-adjective traps, and EDGE-02 shared-owner conflicting teams):
+        narrative_sim = max(summary_dense_sim, member_dense_sim)
+        entity_conflict = has_conflicting_entities(obs_entities, ep_participants, ignore_generic_entities=True)
+        if entity_conflict and not obs_remove_entities and narrative_sim < narrative_override:
+            score = min(score, disjoint_cap)
+
+        evaluations.append({
+            "episode_id": episode.get("episode_id"),
+            "title": ep_title,
+            "final_score": round(score, 4),
+            "metrics": {
+                "meta_dense_sim": round(meta_dense_sim, 4),
+                "summary_dense_sim": round(summary_dense_sim, 4),
+                "member_dense_sim": round(member_dense_sim, 4),
+                "best_member_obs_id": best_member_obs_id,
+                "avg_top2_member_sim": round(avg_top2_member_sim, 4),
+                "dense_sim": round(dense_sim, 4),
+                "entity_jaccard": round(entity_jaccard, 4),
+                "topic_jaccard": round(topic_jaccard, 4),
+                "base_score": round(base_score, 4),
+                "retrieval_prior": round(retrieval_prior, 4),
+                "recency_bonus": round(recency_bonus, 4),
+                "cohesion_bonus": round(cohesion_bonus, 4),
+            },
+        })
+        scored_pairs.append((score, episode))
+
+    evaluations.sort(key=lambda e: e["final_score"], reverse=True)
+    scored_pairs.sort(key=lambda p: p[0], reverse=True)
+
+    best_score, best_episode = scored_pairs[0]
+    second_score, second_episode = scored_pairs[1] if len(scored_pairs) > 1 else (0.0, None)
+    rounded_score = round(best_score, 4)
+
+    # Margin-based ambiguity guard: if two episodes compete closely, ask user clarification
+    if (
+        best_episode is not None
+        and second_episode is not None
+        and best_score >= low_threshold
+        and second_score >= low_threshold
+        and (best_score - second_score) < min_margin
+    ):
+        return {
+            "decision": "ambiguous",
+            "episode": best_episode,
+            "score": rounded_score,
+            "best_episode_id": best_episode.get("episode_id"),
+            "ambiguous_reason": "close_competition",
+            "competing_episodes": [best_episode, second_episode],
+            "evaluations": evaluations,
+        }
+
+    if best_episode is not None and (
+        best_score >= high_threshold
+        or (
+            best_score >= uncontested_threshold
+            and second_score < 0.25
+            and (best_score - second_score) >= 0.25
+            and (not obs_entities or evaluations[0]["metrics"]["entity_jaccard"] > 0.0)
+        )
+    ):
+        return {
+            "decision": "matched",
+            "episode": best_episode,
+            "score": rounded_score,
+            "best_episode_id": best_episode.get("episode_id"),
+            "ambiguous_reason": None,
+            "competing_episodes": [],
+            "evaluations": evaluations,
+        }
+    if best_episode is not None and best_score >= low_threshold:
+        return {
+            "decision": "ambiguous",
+            "episode": best_episode,
+            "score": rounded_score,
+            "best_episode_id": best_episode.get("episode_id"),
+            "ambiguous_reason": "gray_zone_confidence",
+            "competing_episodes": [best_episode],
+            "evaluations": evaluations,
+        }
+    return {
+        "decision": "unmatched",
+        "episode": None,
+        "score": rounded_score,
+        "best_episode_id": best_episode.get("episode_id") if best_episode else None,
+        "ambiguous_reason": None,
+        "competing_episodes": [],
+        "evaluations": evaluations,
+    }
+
+
+# Backward-compatible wrapper returning the best matching episode if score >= match_threshold.
 def find_matching_episode(
     observation: dict,
     episodes: list,
-    match_threshold: float = 0.35
+    match_threshold: float = 0.50
 ) -> dict | None:
-    """
-    Return best matching episode using semantic matching (meaning of words).
-    Returns:
-        episode dict OR None
-    """
-    best_episode = None
-    best_score = 0.0
-
-    obs_topics = observation.get("topics", [])
-    obs_entities = observation.get("entities", [])
-    obs_text = observation.get("text", "")
-
-    for episode in episodes:
-        ep_topics = episode.get("topics", [])
-        ep_participants = episode.get("participants", [])
-        ep_title = episode.get("title", "")
-
-        # 1. Semantic match on topics (against episode topics and title)
-        title_and_topics = list(ep_topics) + ([ep_title] if ep_title else [])
-        topic_sim = semantic_set_similarity(obs_topics, title_and_topics) if obs_topics else 0.0
-
-        # Exact keyword overlap bonus
-        exact_topic_overlap = len(
-            set(t.lower() for t in obs_topics).intersection(set(t.lower() for t in ep_topics))
-        ) if obs_topics else 0
-
-        # 2. Participant / Entity semantic similarity
-        participant_sim = semantic_set_similarity(obs_entities, ep_participants) if (obs_entities and ep_participants) else 0.0
-        exact_participant_overlap = len(
-            set(e.lower() for e in obs_entities).intersection(set(p.lower() for p in ep_participants))
-        ) if (obs_entities and ep_participants) else 0
-
-        # 3. Observation text vs Episode Title semantic match
-        title_sim = phrase_semantic_similarity(obs_text, ep_title) if (obs_text and ep_title) else 0.0
-
-        # Weighted semantic score (0.0 to 1.0+)
-        semantic_score = (
-            (0.50 * topic_sim) +
-            (0.30 * participant_sim) +
-            (0.20 * title_sim)
-        )
-
-        # Exact match boosts
-        if exact_topic_overlap > 0:
-            semantic_score += 0.20 * exact_topic_overlap
-        if exact_participant_overlap > 0:
-            semantic_score += 0.15 * exact_participant_overlap
-
-        if semantic_score > best_score:
-            best_score = semantic_score
-            best_episode = episode
-
-    if best_episode is not None and best_score >= match_threshold:
-        return best_episode
-
+    result = evaluate_episode_match(
+        observation=observation,
+        episodes=episodes,
+        high_threshold=match_threshold,
+        low_threshold=match_threshold,
+        min_margin=0.0,
+    )
+    if result["decision"] == "matched":
+        return result["episode"]
     return None
+
+
+# Merges source_episode_id into target_episode_id (deduplicating topics, participants,
+# and related_observations) and deletes source_episode_id.
+def merge_episodes(target_episode_id: str, source_episode_id: str) -> dict | None:
+    if target_episode_id == source_episode_id:
+        return None
+    episodes = load_all_episodes()
+    target = next((e for e in episodes if e.get("episode_id") == target_episode_id), None)
+    source = next((e for e in episodes if e.get("episode_id") == source_episode_id), None)
+    if not target or not source:
+        return None
+
+    append_unique_ci(target["topics"], source.get("topics"))
+    append_unique_ci(target["participants"], source.get("participants"))
+    for oid in source.get("related_observations", []):
+        if oid not in target["related_observations"]:
+            target["related_observations"].append(oid)
+
+    target["last_updated"] = get_current_time()
+    update_episode(target)
+    delete_episode(source_episode_id)
+    return target

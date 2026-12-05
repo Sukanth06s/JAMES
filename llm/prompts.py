@@ -54,6 +54,8 @@
 #     User message:
 #     {message}
 #     '''
+# Builds the complete LLM prompt by combining extraction/response instructions
+# with the current conversation history, latest user message, and retrieved memory.
 def build_prompt(message, conversation=None, retrieved_info=None):
     retrieved_info = retrieved_info or []
     converstaion = conversation or ""
@@ -90,6 +92,7 @@ Schema:
 {{
     "topics": [],
     "entities": [],
+    "remove_entities": [],
     "intent": "",
     "summary": "",
     "takeaway": "",
@@ -106,13 +109,18 @@ Topics:
 Entities:
 - Named people, organizations, technologies, tools, products, projects, places,
   courses, or other identifiable objects explicitly mentioned.
+- Do NOT extract generic role labels like "teammate", "partner", "friend", or "user".
 - Do not infer entities.
+
+Remove_entities:
+- Entities explicitly removed, replaced, or dropped from a project or team
+  (for example, "remove Vijay and add Sid" -> ["Vijay"]). Return [] if none.
 
 Intent:
 - The primary activity explicitly being performed by the user.
 - Examples: learning, building, debugging, planning, researching, testing,
-  purchasing, implementing.
-- Return a single intent.
+  purchasing, implementing, or inquiring (for read-only questions).
+- Return a single lowercase word (do NOT combine words with "/").
 - If unclear, return an empty string.
 
 Summary:
@@ -141,6 +149,13 @@ Takeaway:
 Response:
 - Respond naturally to the user's latest message.
 - Use relevant retrieved information when it improves the answer.
+- If the user refers to someone by role (e.g., "my teammate", "my partner") and
+  RETRIEVED INFORMATION or conversation history gives their actual name (e.g., in
+  Summary, Active Participants/Entities, or Related Observations), address them by
+  their real name rather than using placeholders like "[Teammate's Name]".
+- Never fabricate test numbers, percentages, win rates, or dates that were not
+  explicitly provided by the user; if test metrics are missing, state what values
+  are needed rather than inventing sample stats.
 - Give greater weight to detailed retrieved observations than short takeaways.
 - Do not mention the retrieval process to the user.
 - Do not claim that something happened previously unless supported by the retrieved
