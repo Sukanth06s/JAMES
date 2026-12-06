@@ -1,3 +1,15 @@
+---
+title: JAMES
+emoji: 🧠
+colorFrom: green
+colorTo: emerald
+sdk: gradio
+sdk_version: "5.23.1"
+python_version: "3.10"
+app_file: app.py
+pinned: false
+---
+
 # JAMES
 James is a locally run personal AI system, that is capable of remembering and retrieval of relevant information. 
 Im using ollama's models for the AI engine. Currently working on desiging the memory architecture.
