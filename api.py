@@ -1,3 +1,4 @@
+import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -9,8 +10,10 @@ for _stream in (sys.stdout, sys.stderr):
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from core.processor import process_input, confirm_ambiguous_match
@@ -27,13 +30,17 @@ from storage.db import (
     load_query_timings,
     clear_all_memory,
     clear_query_timings,
+    is_postgres_enabled,
+    set_current_user_id,
+    reset_current_user_id,
 )
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Pre-warm dense embedding model & vector sidecar store at startup (eliminates first-query cold start)
+    # Pre-warm dense embedding model & local vector store at startup
     get_embedding_model()
-    _ensure_vector_store_loaded()
+    if not is_postgres_enabled():
+        _ensure_vector_store_loaded()
     yield
 
 
@@ -43,13 +50,30 @@ app=FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+_raw_cors = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:7860,http://127.0.0.1:7860",
+)
+_cors_origins = [o.strip() for o in _raw_cors.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def bind_user_context(request: Request, call_next):
+    # Scope storage reads/writes to the caller's X-User-Id header (defaults to "default")
+    token = set_current_user_id(request.headers.get("X-User-Id"))
+    try:
+        return await call_next(request)
+    finally:
+        reset_current_user_id(token)
 
 class ChatRequest(BaseModel):
     message: str
@@ -66,7 +90,8 @@ class RetrieveRequest(BaseModel):
 def health_check():
     return {
         "status": "ok",
-        "service": "JAMES API"
+        "service": "JAMES API",
+        "storage": "supabase_pgvector" if is_postgres_enabled() else "local_json",
     }
 
 @app.get("/models")
@@ -211,3 +236,15 @@ def clear_memory_endpoint():
     clear_all_memory()
     reset_in_memory_vectors()
     return {"status": "cleared", "message": "All memory layers and ID counters reset to zero."}
+
+
+# ── Serve compiled React frontend (./static inside Docker) ──────────────────
+_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+_ASSETS_DIR = os.path.join(_STATIC_DIR, "assets")
+if os.path.isdir(_ASSETS_DIR):
+    app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
+
+if os.path.isdir(_STATIC_DIR):
+    @app.get("/")
+    def serve_spa_root():
+        return FileResponse(os.path.join(_STATIC_DIR, "index.html"))

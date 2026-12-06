@@ -13,12 +13,17 @@ Features:
 
 from typing import List, Union, Optional, Dict
 import numpy as np
-from storage.db import load_all_vectors, save_all_vectors, append_vector, load_all_observations
+from storage.db import (
+    load_all_vectors,
+    save_all_vectors,
+    append_vector,
+    load_all_observations,
+    get_current_user_id,
+)
 
 _EMBED_MODEL = None
 _TEXT_VECTOR_CACHE: Dict[str, np.ndarray] = {}
-_OBS_VECTOR_STORE: Dict[str, np.ndarray] = {}
-_INITIALIZED_STORE = False
+_OBS_VECTOR_STORES: Dict[str, Dict[str, np.ndarray]] = {}
 
 
 # Lazily loads and caches the fastembed BAAI/bge-small-en-v1.5 embedding model singleton.
@@ -38,15 +43,15 @@ def get_embedding_model():
     return _EMBED_MODEL
 
 
-# Ensures the persisted observation vector dictionary is loaded from memory/vectors.npz once.
-def _ensure_vector_store_loaded():
+# Ensures the persisted observation vector dictionary for the active user is loaded once.
+def _ensure_vector_store_loaded() -> Dict[str, np.ndarray]:
     """
-    Loads persisted observation vectors from memory/vectors.npz into memory.
+    Loads persisted observation vectors for the active user into memory.
     """
-    global _OBS_VECTOR_STORE, _INITIALIZED_STORE
-    if not _INITIALIZED_STORE:
-        _OBS_VECTOR_STORE = load_all_vectors()
-        _INITIALIZED_STORE = True
+    uid = get_current_user_id()
+    if uid not in _OBS_VECTOR_STORES:
+        _OBS_VECTOR_STORES[uid] = load_all_vectors()
+    return _OBS_VECTOR_STORES[uid]
 
 
 # Converts a text string into a unit-normalized 384-D dense float32 vector (with in-memory caching).
@@ -87,18 +92,17 @@ def get_observation_vector(obs_id: str) -> Optional[np.ndarray]:
     Retrieves the precomputed dense vector for an observation by ID.
     O(1) time complexity.
     """
-    _ensure_vector_store_loaded()
-    return _OBS_VECTOR_STORE.get(obs_id)
+    store = _ensure_vector_store_loaded()
+    return store.get(obs_id)
 
 
-# Clears the in-memory observation vector cache and store (used when resetting all memory).
+# Clears the in-memory observation vector cache for the active user (or all if global reset).
 def reset_in_memory_vectors():
-    global _OBS_VECTOR_STORE, _INITIALIZED_STORE
-    _OBS_VECTOR_STORE = {}
-    _INITIALIZED_STORE = False
+    uid = get_current_user_id()
+    _OBS_VECTOR_STORES.pop(uid, None)
 
 
-# Embeds an observation (text + topics + entities) and saves its vector to memory/vectors.npz.
+# Embeds an observation (text + topics + entities) and saves its vector to storage.
 def store_observation_vector(
     obs_id: str,
     text: str,
@@ -107,35 +111,34 @@ def store_observation_vector(
 ) -> Optional[np.ndarray]:
     """
     Embeds an observation's full representation and persists it to the
-    binary sidecar storage file (memory/vectors.npz).
+    configured vector store (Supabase pgvector or memory/vectors.npz).
     """
-    _ensure_vector_store_loaded()
+    store = _ensure_vector_store_loaded()
     topics_str = " ".join(topics or [])
     entities_str = " ".join(entities or [])
     rep_text = f"{text} {topics_str} {entities_str}".strip()
 
     vec = embed_text(rep_text)
     if vec is not None:
-        _OBS_VECTOR_STORE[obs_id] = vec
+        store[obs_id] = vec
         append_vector(obs_id, vec)
     return vec
 
 
-# Backfills dense vectors into memory/vectors.npz for any stored observations missing an embedding.
+# Backfills dense vectors into storage for any stored observations missing an embedding.
 def sync_all_observation_vectors() -> int:
     """
-    Indexes and saves dense vectors for all existing observations in
-    memory/observations.json that do not yet have a vector in vectors.npz.
-    Returns the count of newly embedded observations.
+    Indexes and saves dense vectors for all existing observations that do not yet
+    have a persisted vector. Returns the count of newly embedded observations.
     """
-    _ensure_vector_store_loaded()
+    store = _ensure_vector_store_loaded()
     observations = load_all_observations()
-    missing = [obs for obs in observations if obs.get("id") and obs["id"] not in _OBS_VECTOR_STORE]
+    missing = [obs for obs in observations if obs.get("id") and obs["id"] not in store]
 
     if not missing:
         return 0
 
-    print(f"[embeddings] Indexing {len(missing)} observations into vectors.npz...")
+    print(f"[embeddings] Indexing {len(missing)} observations into vector store...")
     new_vectors = {}
     for obs in missing:
         obs_id = obs["id"]
@@ -145,11 +148,11 @@ def sync_all_observation_vectors() -> int:
         vec = embed_text(rep_text)
         if vec is not None:
             new_vectors[obs_id] = vec
-            _OBS_VECTOR_STORE[obs_id] = vec
+            store[obs_id] = vec
 
     if new_vectors:
-        save_all_vectors(_OBS_VECTOR_STORE)
-        print(f"[embeddings] Successfully saved {len(new_vectors)} vectors to memory/vectors.npz")
+        save_all_vectors(store)
+        print(f"[embeddings] Successfully saved {len(new_vectors)} vectors")
 
     return len(new_vectors)
 

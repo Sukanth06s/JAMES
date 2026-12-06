@@ -1,395 +1,784 @@
 """
 storage/db.py
 -------------
-every read and write to disk goes through this file
-no other modules  should open files directly - they always call these functions.
-(swap json for sql lite later)
-
-functions exported:
-    load_json(path,default)    -> load file or return default
-    save_json(path,data)       -> overwrite a file safely
-    append_json(path,item)     -> add one item to json array file
-    generate_id(prefix)        -> "obj_001", "epi_002" , etc
-    ensure_memory_dir()        -> create ./memory/ if missing
-    load_all_vectors()         -> load sidecar vectors from vectors.npz
-    save_all_vectors()         -> persist sidecar vectors to vectors.npz
-    append_vector()            -> append one vector to vectors.npz
+Every read and write goes through this module.
+Supports two storage modes automatically:
+  1. Cloud / Multi-User Mode (when DATABASE_URL is set):
+     Stores all observations, episodes, candidates, logbooks, timings, ID counters,
+     and 384-D pgvector embeddings in Supabase PostgreSQL, isolated per `user_id`.
+  2. Local Mode (when DATABASE_URL is not set):
+     Uses atomic local JSON files + memory/vectors.npz in ./memory/.
 """
 
-import json       #reading and writing json
-import os         #checking whether files / directories exists
+import json
+import os
+import re
+from contextvars import ContextVar
 import numpy as np
-from config import(
-    MEMORY_PATH, OBSERVATIONS_FILE, CANDIDATES_FILE, EPISODES_FILE, USER_PROFILE_FILE, ID_COUNTERS_FILE, VECTORS_FILE, DECISION_LOGBOOK_FILE, QUERY_TIMINGS_FILE
+from dotenv import load_dotenv
+from config import (
+    MEMORY_PATH,
+    OBSERVATIONS_FILE,
+    CANDIDATES_FILE,
+    EPISODES_FILE,
+    USER_PROFILE_FILE,
+    ID_COUNTERS_FILE,
+    VECTORS_FILE,
+    DECISION_LOGBOOK_FILE,
+    QUERY_TIMINGS_FILE,
 )
+
+load_dotenv()
+
+_CURRENT_USER_ID: ContextVar[str] = ContextVar("james_user_id", default="default")
+
+
+def sanitize_user_id(raw_id: str | None) -> str:
+    if not raw_id:
+        return "default"
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw_id).strip())[:64]
+    return cleaned or "default"
+
+
+def set_current_user_id(user_id: str | None):
+    return _CURRENT_USER_ID.set(sanitize_user_id(user_id))
+
+
+def reset_current_user_id(token) -> None:
+    _CURRENT_USER_ID.reset(token)
+
+
+def get_current_user_id() -> str:
+    return _CURRENT_USER_ID.get()
+
+
+def _get_database_url() -> str:
+    return (os.getenv("DATABASE_URL") or "").strip()
+
+
+def is_postgres_enabled() -> bool:
+    return bool(_get_database_url())
+
+
+def _get_pg_conn():
+    import psycopg
+    # prepare_threshold=None disables prepared statements for Supabase Transaction Pooler (PgBouncer/Supavisor)
+    return psycopg.connect(_get_database_url(), prepare_threshold=None, autocommit=True)
+
+
+def _vec_to_pg(vec: np.ndarray) -> str:
+    arr = np.asarray(vec, dtype=np.float32).ravel()
+    return "[" + ",".join(f"{float(x):.7g}" for x in arr) + "]"
+
+
+def _pg_to_vec(val) -> np.ndarray | None:
+    if val is None:
+        return None
+    if isinstance(val, np.ndarray):
+        return val.astype(np.float32)
+    if isinstance(val, (list, tuple)):
+        return np.array(val, dtype=np.float32)
+    s = str(val).strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    if not s:
+        return None
+    return np.fromstring(s, sep=",", dtype=np.float32)
+
+
+def _json_param(val) -> str:
+    return json.dumps(val)
+
 
 # ── ensure_memory_dir ────────────────────────────────────────────────────────
 
 def ensure_memory_dir():
     """
-    create ./memory/ folder if it does not exists
-    called once at start in main.py so every other function can assume the folder is there
+    Create ./memory/ folder if it does not exist (used in local mode).
     """
-    os.makedirs(MEMORY_PATH,exist_ok=True)
-    # exist_ok=True means: don't crash if the folder already exists.
- 
- 
-# ── load_json ────────────────────────────────────────────────────────────────
- 
-def load_json(path:str,default):
-    """
-    safely loads a json file from disk
+    os.makedirs(MEMORY_PATH, exist_ok=True)
 
-    args:
-    path    : file path to load
-    default : value to return whn file is missing or empty
-              (pass [] for array and {} for object)
 
-    it returns parsed Python object (list or dict)
+# ── Local JSON helpers ───────────────────────────────────────────────────────
 
-    y 'default' coz on 1st run no memory files exist . so instead of crashing we return default so as to rest of code can run normally
-    """
-    
+def load_json(path: str, default):
     if not os.path.exists(path):
-        #file doesn't exists
         return default
     try:
-        with open(path,"r",encoding="utf-8") as f:
-            content=f.read().strip()
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read().strip()
         if not content:
-            # file exists but empty 
             return default
-        
         return json.loads(content)
     except json.JSONDecodeError:
-        # file is corrupted
         print(f"[db] WARNING: could not parse {path} - using default.")
         return default
 
-# ── save_json ────────────────────────────────────────────────────────────────
- 
-def save_json(path:str,data):
-    """
-    overwrite a json file with new data
 
-    the write  is done a temp file 1st then renamed
-    this is called as atomic write-
-    if process crashes halfway through, the original file doesn't get corrupted
-
-    args:
-        path : destination file path
-        data : any JSON-serialisable Python object (list or dict) 
-    """
-
-    tmp_path = path+".tmp"
+def save_json(path: str, data):
+    tmp_path = path + ".tmp"
     try:
-        with open(tmp_path,"w",encoding="utf-8") as f:
-            # indent 4 makes file readable 
-            json.dump(data,f,indent=4)
-        
-        # safely replaces the original file
-        os.replace(tmp_path,path)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4)
+        os.replace(tmp_path, path)
     except Exception as e:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise e
- 
- 
-# ── append_json ──────────────────────────────────────────────────────────────
 
-def append_json(path:str,item:dict):
-     """
-    Add a single dict to a JSON array file.
- 
-    If the file does not exist yet, it is created with [item] as
-    its sole contents.
- 
-    Args:
-        path : path to a JSON file whose top-level value is an array
-        item : the dict to append
-    """
-     existing=load_json(path,default=[])
-     if isinstance(existing, dict):
-         existing = [existing]
-     #load what's already there
-     existing.append(item)
-     #add the new item in the end of the list
-     save_json(path,existing)
-     #write the updated list in disk
+
+def append_json(path: str, item: dict):
+    existing = load_json(path, default=[])
+    if isinstance(existing, dict):
+        existing = [existing]
+    existing.append(item)
+    save_json(path, existing)
+
 
 # ── User profile helpers ─────────────────────────────────────────────────────
- 
-def load_user_profile()->dict:
-     """
-    Load the stable user memory object.
-    Returns a dict with empty defaults if the file doesn't exist yet.
-    """
-     default_profile={
-         "name":"",
-         "interests":[],
-         "goals":[],
-         "preferences":[],
-         "important_people":[],
-     }
-     return load_json(USER_PROFILE_FILE,default=default_profile)
 
-def save_user_profile(profile:dict):
-    """
-    Persist the user profile dict back to disk.
-    """
-    save_json(USER_PROFILE_FILE, profile)
-
-# ── ID generator ─────────────────────────────────────────────────────────────
- 
-def generate_id(prefix:str)->str:
-    """
-    return next sequential id for a given prefix
-    IDs are stored in memory/id_counters.json so they survive restarts
-    """
-    counters=load_json(ID_COUNTERS_FILE,default={})
-    #load existing counters (or empty dict on 1st run)
-    current=counters.get(prefix,0)
-    new_count=current+1
-    counters[prefix]=new_count
-    #update count in memory
-    save_json(ID_COUNTERS_FILE,counters)
-    #persist the update counter to disk 
-    return f"{prefix}_{str(new_count).zfill(3)}"
-    #zfill(3) ->pads to 3 digits: 1->"001" 12->"012" 100->"100"
-
-# ── Observation helpers ───────────────────────────────────────────────────────
- 
-def append_observation(observation:dict):
-    """
-    saves one observation in observation file
-    called by processor.py after building an observation object
-    """
-    append_json(OBSERVATIONS_FILE,observation)
-
-def load_all_observations()->list:
-    """
-    return every observation stored
-    """
-    result = load_json(OBSERVATIONS_FILE,default=[])
-    if isinstance(result, dict):
-        return [result]
-    return result if isinstance(result, list) else []
-
-def update_observation(updated_observation:dict):
-    """
-    Replace an existing observation in observations.json by id.
-    """
-    observations = load_all_observations()
-    for i, obs in enumerate(observations):
-        if obs.get("id") == updated_observation.get("id"):
-            observations[i] = updated_observation
-            save_json(OBSERVATIONS_FILE, observations)
-            return
-    observations.append(updated_observation)
-    save_json(OBSERVATIONS_FILE, observations)
-
-# ── Episode helpers ───────────────────────────────────────────────────────────
- 
-def append_episode(episode:dict):
-    """
-    save a brand new episode to episode file
-    """
-    append_json(EPISODES_FILE,episode)
-
-def load_all_episodes()->list:
-    """
-    return every episode
-    """
-    result = load_json(EPISODES_FILE,default=[])
-    if isinstance(result, dict):
-        return [result]
-    return result if isinstance(result, list) else []
-
-def update_episode(updated_episode:dict):
-    """
-    replace an existing episode with updated version
-    args:
-    updated_episode: the full episode dict with changes
-    """
-    episodes=load_all_episodes()
-    # find the index of episode to replace
-    for i,ep in enumerate(episodes):
-        if ep.get("episode_id")==updated_episode.get("episode_id"):
-            episodes[i]=updated_episode
-            #swap old episode out , new one in
-            save_json(EPISODES_FILE,episodes)
-            return 
-    #fallback: episode_id not found thenjust append
-    print(f"[db]WARNING: episode {updated_episode.get('episode_id')} not found - appending instead")
-    episodes.append(updated_episode)
-    save_json(EPISODES_FILE,episodes)
-
-def delete_episode(episode_id: str):
-    """
-    Remove an episode from episodes.json by episode_id.
-    """
-    episodes = load_all_episodes()
-    episodes = [ep for ep in episodes if ep.get("episode_id") != episode_id]
-    save_json(EPISODES_FILE, episodes)
-
-def load_all_candidates():
-    result = load_json(CANDIDATES_FILE,default=[])
-    if isinstance(result, dict):
-        return [result]
-    return result if isinstance(result, list) else []
-
-def append_candidate(candidate):
-    append_json(CANDIDATES_FILE,candidate)
-
-def update_candidate(updated_candidate):
-    candidates=load_all_candidates()
-
-    for i,candidate in enumerate(candidates):
-        if candidate.get("candidate_id")==updated_candidate.get("candidate_id"):
-            candidates[i]=updated_candidate
-            save_json(CANDIDATES_FILE,candidates)
-            return
-    print(
-         f"[db] WARNING: candidate "
-        f"{updated_candidate.get('candidate_id')} not found - appending instead"
-    )
-
-    candidates.append(updated_candidate)
-    save_json(CANDIDATES_FILE,candidates)
-    
-
-def delete_candidate(candidate_id):
-    candidates=load_all_candidates()
-    candidates=[
-        candidate
-        for candidate in candidates
-        if candidate.get("candidate_id")!=candidate_id
-    ]
-    save_json(CANDIDATES_FILE,candidates)
-
-# ── Dense Vector Sidecar storage (Option B) ──────────────────────────────────
-
-def load_all_vectors() -> dict:
-    """
-    Load all observation vectors from the binary sidecar file (memory/vectors.npz).
-    Returns a dictionary mapping {obs_id: np.ndarray}.
-    """
-    if not os.path.exists(VECTORS_FILE):
-        return {}
-    try:
-        data = np.load(VECTORS_FILE)
-        return {key: data[key] for key in data.files}
-    except Exception as e:
-        print(f"[db] WARNING: could not load vectors from {VECTORS_FILE}: {e}")
-        return {}
-
-def save_all_vectors(vectors_dict: dict):
-    """
-    Safely saves all vectors to memory/vectors.npz using atomic write.
-    """
-    if not vectors_dict:
-        return
-    tmp_path = VECTORS_FILE + ".tmp.npz"
-    try:
-        np.savez_compressed(tmp_path, **vectors_dict)
-        os.replace(tmp_path, VECTORS_FILE)
-    except Exception as e:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        print(f"[db] ERROR: failed to save vectors: {e}")
-
-def append_vector(obs_id: str, vector: np.ndarray):
-    """
-    Appends or updates a single vector in the sidecar storage file.
-    """
-    vectors = load_all_vectors()
-    vectors[obs_id] = vector
-    save_all_vectors(vectors)
-
-
-# ── Permanent Decision Logbook ───────────────────────────────────────────────
-
-def append_decision_log(entry: dict):
-    """
-    Appends a permanent reasoning & metric breakdown entry to memory/decision_logbook.json.
-    """
-    append_json(DECISION_LOGBOOK_FILE, entry)
-
-def load_decision_logbook(limit: int = None) -> list:
-    """
-    Loads entries from memory/decision_logbook.json (optionally returning the most recent `limit`).
-    """
-    result = load_json(DECISION_LOGBOOK_FILE, default=[])
-    if isinstance(result, dict):
-        result = [result]
-    if not isinstance(result, list):
-        return []
-    if limit is not None and limit > 0:
-        return result[-limit:]
-    return result
-
-
-# ── Query Timings ────────────────────────────────────────────────────────────
-
-def append_query_timing(entry: dict):
-    """
-    Appends a per-query timing breakdown entry to memory/query_timings.json.
-    """
-    append_json(QUERY_TIMINGS_FILE, entry)
-
-def load_query_timings(limit: int = None) -> list:
-    """
-    Loads per-query timing entries from memory/query_timings.json.
-    """
-    result = load_json(QUERY_TIMINGS_FILE, default=[])
-    if isinstance(result, dict):
-        result = [result]
-    if not isinstance(result, list):
-        return []
-    if limit is not None and limit > 0:
-        return result[-limit:]
-    return result
-
-
-# ── Reset / Clear Helpers ────────────────────────────────────────────────────
-
-def clear_query_timings():
-    """
-    Clears all recorded query timings and resets the 'time' ID counter to 0.
-    """
-    save_json(QUERY_TIMINGS_FILE, [])
-    counters = load_json(ID_COUNTERS_FILE, default={})
-    if isinstance(counters, dict):
-        counters["time"] = 0
-        save_json(ID_COUNTERS_FILE, counters)
-
-def clear_all_memory():
-    """
-    Resets all memory layers (observations, candidates, episodes, decision logbook,
-    user profile, dense vectors) and resets memory ID counters to 0.
-    """
-    ensure_memory_dir()
-    save_json(OBSERVATIONS_FILE, [])
-    save_json(CANDIDATES_FILE, [])
-    save_json(EPISODES_FILE, [])
-    save_json(DECISION_LOGBOOK_FILE, [])
-    save_json(USER_PROFILE_FILE, {
+def load_user_profile() -> dict:
+    default_profile = {
         "name": "",
         "interests": [],
         "goals": [],
         "preferences": [],
         "important_people": [],
-    })
+    }
+    if not is_postgres_enabled():
+        return load_json(USER_PROFILE_FILE, default=default_profile)
 
-    counters = load_json(ID_COUNTERS_FILE, default={})
-    time_count = counters.get("time", 0) if isinstance(counters, dict) else 0
-    save_json(ID_COUNTERS_FILE, {
-        "obj": 0,
-        "ep": 0,
-        "cand": 0,
-        "log": 0,
-        "time": time_count,
-    })
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        row = conn.execute(
+            "SELECT name, interests, goals, preferences, important_people "
+            "FROM user_profiles WHERE user_id = %s",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return default_profile
+        return {
+            "name": row[0] or "",
+            "interests": row[1] or [],
+            "goals": row[2] or [],
+            "preferences": row[3] or [],
+            "important_people": row[4] or [],
+        }
 
-    if os.path.exists(VECTORS_FILE):
-        os.remove(VECTORS_FILE)
+
+def save_user_profile(profile: dict):
+    if not is_postgres_enabled():
+        save_json(USER_PROFILE_FILE, profile)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_profiles (user_id, name, interests, goals, preferences, important_people)
+            VALUES (%s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
+            ON CONFLICT (user_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                interests = EXCLUDED.interests,
+                goals = EXCLUDED.goals,
+                preferences = EXCLUDED.preferences,
+                important_people = EXCLUDED.important_people
+            """,
+            (
+                uid,
+                profile.get("name", ""),
+                _json_param(profile.get("interests", [])),
+                _json_param(profile.get("goals", [])),
+                _json_param(profile.get("preferences", [])),
+                _json_param(profile.get("important_people", [])),
+            ),
+        )
+
+
+# ── ID generator ─────────────────────────────────────────────────────────────
+
+def generate_id(prefix: str) -> str:
+    if not is_postgres_enabled():
+        counters = load_json(ID_COUNTERS_FILE, default={})
+        current = counters.get(prefix, 0)
+        new_count = current + 1
+        counters[prefix] = new_count
+        save_json(ID_COUNTERS_FILE, counters)
+        return f"{prefix}_{str(new_count).zfill(3)}"
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO id_counters (user_id, prefix, count)
+            VALUES (%s, %s, 1)
+            ON CONFLICT (user_id, prefix)
+            DO UPDATE SET count = id_counters.count + 1
+            RETURNING count
+            """,
+            (uid, prefix),
+        ).fetchone()
+        new_count = int(row[0]) if row else 1
+        return f"{prefix}_{str(new_count).zfill(3)}"
+
+
+# ── Observation helpers ───────────────────────────────────────────────────────
+
+def append_observation(observation: dict):
+    if not is_postgres_enabled():
+        append_json(OBSERVATIONS_FILE, observation)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO observations (user_id, id, text, timestamp, topics, entities, intent, metadata)
+            VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s::jsonb)
+            ON CONFLICT (user_id, id) DO UPDATE SET
+                text = EXCLUDED.text,
+                timestamp = EXCLUDED.timestamp,
+                topics = EXCLUDED.topics,
+                entities = EXCLUDED.entities,
+                intent = EXCLUDED.intent,
+                metadata = EXCLUDED.metadata
+            """,
+            (
+                uid,
+                observation["id"],
+                observation.get("text", ""),
+                observation.get("timestamp", ""),
+                _json_param(observation.get("topics", [])),
+                _json_param(observation.get("entities", [])),
+                observation.get("intent", ""),
+                _json_param(observation.get("metadata", {})),
+            ),
+        )
+
+
+def load_all_observations() -> list:
+    if not is_postgres_enabled():
+        result = load_json(OBSERVATIONS_FILE, default=[])
+        if isinstance(result, dict):
+            return [result]
+        return result if isinstance(result, list) else []
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, text, timestamp, topics, entities, intent, metadata "
+            "FROM observations WHERE user_id = %s ORDER BY timestamp ASC, id ASC",
+            (uid,),
+        ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "text": r[1],
+                "timestamp": r[2],
+                "topics": r[3] or [],
+                "entities": r[4] or [],
+                "intent": r[5] or "",
+                "metadata": r[6] or {},
+            }
+            for r in rows
+        ]
+
+
+def update_observation(updated_observation: dict):
+    if not is_postgres_enabled():
+        observations = load_all_observations()
+        for i, obs in enumerate(observations):
+            if obs.get("id") == updated_observation.get("id"):
+                observations[i] = updated_observation
+                save_json(OBSERVATIONS_FILE, observations)
+                return
+        observations.append(updated_observation)
+        save_json(OBSERVATIONS_FILE, observations)
+        return
+
+    append_observation(updated_observation)
+
+
+# ── Episode helpers ───────────────────────────────────────────────────────────
+
+def append_episode(episode: dict):
+    if not is_postgres_enabled():
+        append_json(EPISODES_FILE, episode)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO episodes (
+                user_id, episode_id, title, status, topics, participants,
+                related_observations, created_at, last_updated, metadata
+            )
+            VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s::jsonb)
+            ON CONFLICT (user_id, episode_id) DO UPDATE SET
+                title = EXCLUDED.title,
+                status = EXCLUDED.status,
+                topics = EXCLUDED.topics,
+                participants = EXCLUDED.participants,
+                related_observations = EXCLUDED.related_observations,
+                last_updated = EXCLUDED.last_updated,
+                metadata = EXCLUDED.metadata
+            """,
+            (
+                uid,
+                episode["episode_id"],
+                episode.get("title", ""),
+                episode.get("status", "active"),
+                _json_param(episode.get("topics", [])),
+                _json_param(episode.get("participants", [])),
+                _json_param(episode.get("related_observations", [])),
+                episode.get("created_at", ""),
+                episode.get("last_updated", ""),
+                _json_param(episode.get("metadata", {})),
+            ),
+        )
+
+
+def load_all_episodes() -> list:
+    if not is_postgres_enabled():
+        result = load_json(EPISODES_FILE, default=[])
+        if isinstance(result, dict):
+            return [result]
+        return result if isinstance(result, list) else []
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT episode_id, title, status, topics, participants, related_observations, "
+            "created_at, last_updated, metadata FROM episodes WHERE user_id = %s "
+            "ORDER BY created_at ASC, episode_id ASC",
+            (uid,),
+        ).fetchall()
+        return [
+            {
+                "episode_id": r[0],
+                "title": r[1],
+                "status": r[2],
+                "topics": r[3] or [],
+                "participants": r[4] or [],
+                "related_observations": r[5] or [],
+                "created_at": r[6],
+                "last_updated": r[7],
+                "metadata": r[8] or {},
+            }
+            for r in rows
+        ]
+
+
+def update_episode(updated_episode: dict):
+    if not is_postgres_enabled():
+        episodes = load_all_episodes()
+        for i, ep in enumerate(episodes):
+            if ep.get("episode_id") == updated_episode.get("episode_id"):
+                episodes[i] = updated_episode
+                save_json(EPISODES_FILE, episodes)
+                return
+        print(f"[db]WARNING: episode {updated_episode.get('episode_id')} not found - appending instead")
+        episodes.append(updated_episode)
+        save_json(EPISODES_FILE, episodes)
+        return
+
+    append_episode(updated_episode)
+
+
+def delete_episode(episode_id: str):
+    if not is_postgres_enabled():
+        episodes = load_all_episodes()
+        episodes = [ep for ep in episodes if ep.get("episode_id") != episode_id]
+        save_json(EPISODES_FILE, episodes)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            "DELETE FROM episodes WHERE user_id = %s AND episode_id = %s",
+            (uid, episode_id),
+        )
+
+
+# ── Candidate helpers ─────────────────────────────────────────────────────────
+
+def load_all_candidates():
+    if not is_postgres_enabled():
+        result = load_json(CANDIDATES_FILE, default=[])
+        if isinstance(result, dict):
+            return [result]
+        return result if isinstance(result, list) else []
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT candidate_id, title, status, topics, participants, summary, "
+            "related_observations, created_at, last_updated FROM candidates WHERE user_id = %s "
+            "ORDER BY created_at ASC, candidate_id ASC",
+            (uid,),
+        ).fetchall()
+        return [
+            {
+                "candidate_id": r[0],
+                "title": r[1],
+                "status": r[2],
+                "topics": r[3] or [],
+                "participants": r[4] or [],
+                "summary": r[5] or "",
+                "related_observations": r[6] or [],
+                "created_at": r[7],
+                "last_updated": r[8],
+            }
+            for r in rows
+        ]
+
+
+def append_candidate(candidate):
+    if not is_postgres_enabled():
+        append_json(CANDIDATES_FILE, candidate)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO candidates (
+                user_id, candidate_id, title, status, topics, participants,
+                summary, related_observations, created_at, last_updated
+            )
+            VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s::jsonb, %s, %s)
+            ON CONFLICT (user_id, candidate_id) DO UPDATE SET
+                title = EXCLUDED.title,
+                status = EXCLUDED.status,
+                topics = EXCLUDED.topics,
+                participants = EXCLUDED.participants,
+                summary = EXCLUDED.summary,
+                related_observations = EXCLUDED.related_observations,
+                last_updated = EXCLUDED.last_updated
+            """,
+            (
+                uid,
+                candidate["candidate_id"],
+                candidate.get("title", ""),
+                candidate.get("status", "candidate"),
+                _json_param(candidate.get("topics", [])),
+                _json_param(candidate.get("participants", [])),
+                candidate.get("summary", ""),
+                _json_param(candidate.get("related_observations", [])),
+                candidate.get("created_at", ""),
+                candidate.get("last_updated", ""),
+            ),
+        )
+
+
+def update_candidate(updated_candidate):
+    if not is_postgres_enabled():
+        candidates = load_all_candidates()
+        for i, candidate in enumerate(candidates):
+            if candidate.get("candidate_id") == updated_candidate.get("candidate_id"):
+                candidates[i] = updated_candidate
+                save_json(CANDIDATES_FILE, candidates)
+                return
+        print(
+            f"[db] WARNING: candidate "
+            f"{updated_candidate.get('candidate_id')} not found - appending instead"
+        )
+        candidates.append(updated_candidate)
+        save_json(CANDIDATES_FILE, candidates)
+        return
+
+    append_candidate(updated_candidate)
+
+
+def delete_candidate(candidate_id):
+    if not is_postgres_enabled():
+        candidates = load_all_candidates()
+        candidates = [
+            candidate
+            for candidate in candidates
+            if candidate.get("candidate_id") != candidate_id
+        ]
+        save_json(CANDIDATES_FILE, candidates)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            "DELETE FROM candidates WHERE user_id = %s AND candidate_id = %s",
+            (uid, candidate_id),
+        )
+
+
+# ── Dense Vector Sidecar / pgvector storage ──────────────────────────────────
+
+def load_all_vectors() -> dict:
+    if not is_postgres_enabled():
+        if not os.path.exists(VECTORS_FILE):
+            return {}
+        try:
+            data = np.load(VECTORS_FILE)
+            return {key: data[key] for key in data.files}
+        except Exception as e:
+            print(f"[db] WARNING: could not load vectors from {VECTORS_FILE}: {e}")
+            return {}
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, embedding::text FROM observations "
+            "WHERE user_id = %s AND embedding IS NOT NULL",
+            (uid,),
+        ).fetchall()
+        vectors = {}
+        for obs_id, vec_str in rows:
+            vec = _pg_to_vec(vec_str)
+            if vec is not None:
+                vectors[obs_id] = vec
+        return vectors
+
+
+def save_all_vectors(vectors_dict: dict):
+    if not vectors_dict:
+        return
+
+    if not is_postgres_enabled():
+        tmp_path = VECTORS_FILE + ".tmp.npz"
+        try:
+            np.savez_compressed(tmp_path, **vectors_dict)
+            os.replace(tmp_path, VECTORS_FILE)
+        except Exception as e:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            print(f"[db] ERROR: failed to save vectors: {e}")
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        for obs_id, vec in vectors_dict.items():
+            conn.execute(
+                "UPDATE observations SET embedding = %s::vector "
+                "WHERE user_id = %s AND id = %s",
+                (_vec_to_pg(vec), uid, obs_id),
+            )
+
+
+def append_vector(obs_id: str, vector: np.ndarray):
+    if not is_postgres_enabled():
+        vectors = load_all_vectors()
+        vectors[obs_id] = vector
+        save_all_vectors(vectors)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            "UPDATE observations SET embedding = %s::vector "
+            "WHERE user_id = %s AND id = %s",
+            (_vec_to_pg(vector), uid, obs_id),
+        )
+
+
+# ── Permanent Decision Logbook ───────────────────────────────────────────────
+
+def append_decision_log(entry: dict):
+    if not is_postgres_enabled():
+        append_json(DECISION_LOGBOOK_FILE, entry)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO decision_logbook (
+                user_id, log_id, timestamp, obs_id, obs_text, obs_topics, obs_entities,
+                obs_intent, decision, target_id, target_title, final_score,
+                thresholds, reason, episodes_evaluated
+            )
+            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)
+            ON CONFLICT (user_id, log_id) DO NOTHING
+            """,
+            (
+                uid,
+                entry["log_id"],
+                entry.get("timestamp", ""),
+                entry.get("obs_id"),
+                entry.get("obs_text", ""),
+                _json_param(entry.get("obs_topics", [])),
+                _json_param(entry.get("obs_entities", [])),
+                entry.get("obs_intent", ""),
+                entry.get("decision", ""),
+                entry.get("target_id"),
+                entry.get("target_title"),
+                entry.get("final_score"),
+                _json_param(entry.get("thresholds", {})),
+                entry.get("reason", ""),
+                _json_param(entry.get("episodes_evaluated", [])),
+            ),
+        )
+
+
+def load_decision_logbook(limit: int = None) -> list:
+    if not is_postgres_enabled():
+        result = load_json(DECISION_LOGBOOK_FILE, default=[])
+        if isinstance(result, dict):
+            result = [result]
+        if not isinstance(result, list):
+            return []
+        if limit is not None and limit > 0:
+            return result[-limit:]
+        return result
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT log_id, timestamp, obs_id, obs_text, obs_topics, obs_entities, "
+            "obs_intent, decision, target_id, target_title, final_score, thresholds, "
+            "reason, episodes_evaluated FROM decision_logbook WHERE user_id = %s "
+            "ORDER BY timestamp ASC, log_id ASC",
+            (uid,),
+        ).fetchall()
+        entries = [
+            {
+                "log_id": r[0],
+                "timestamp": r[1],
+                "obs_id": r[2],
+                "obs_text": r[3],
+                "obs_topics": r[4] or [],
+                "obs_entities": r[5] or [],
+                "obs_intent": r[6],
+                "decision": r[7],
+                "target_id": r[8],
+                "target_title": r[9],
+                "final_score": r[10],
+                "thresholds": r[11] or {},
+                "reason": r[12],
+                "episodes_evaluated": r[13] or [],
+            }
+            for r in rows
+        ]
+        if limit is not None and limit > 0:
+            return entries[-limit:]
+        return entries
+
+
+# ── Query Timings ────────────────────────────────────────────────────────────
+
+def append_query_timing(entry: dict):
+    if not is_postgres_enabled():
+        append_json(QUERY_TIMINGS_FILE, entry)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO query_timings (
+                user_id, timing_id, timestamp, query, obs_id, status,
+                model_tier, model_id, model_info, total_ms, breakdown
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)
+            ON CONFLICT (user_id, timing_id) DO NOTHING
+            """,
+            (
+                uid,
+                entry["timing_id"],
+                entry.get("timestamp", ""),
+                entry.get("query", ""),
+                entry.get("obs_id"),
+                entry.get("status", ""),
+                entry.get("model_tier", "balanced"),
+                entry.get("model_id", ""),
+                _json_param(entry.get("model_info", {})),
+                entry.get("total_ms", 0.0),
+                _json_param(entry.get("breakdown", {})),
+            ),
+        )
+
+
+def load_query_timings(limit: int = None) -> list:
+    if not is_postgres_enabled():
+        result = load_json(QUERY_TIMINGS_FILE, default=[])
+        if isinstance(result, dict):
+            result = [result]
+        if not isinstance(result, list):
+            return []
+        if limit is not None and limit > 0:
+            return result[-limit:]
+        return result
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT timing_id, timestamp, query, obs_id, status, model_tier, "
+            "model_id, model_info, total_ms, breakdown FROM query_timings "
+            "WHERE user_id = %s ORDER BY timestamp ASC, timing_id ASC",
+            (uid,),
+        ).fetchall()
+        entries = [
+            {
+                "timing_id": r[0],
+                "timestamp": r[1],
+                "query": r[2],
+                "obs_id": r[3],
+                "status": r[4],
+                "model_tier": r[5],
+                "model_id": r[6],
+                "model_info": r[7] or {},
+                "total_ms": r[8],
+                "breakdown": r[9] or {},
+            }
+            for r in rows
+        ]
+        if limit is not None and limit > 0:
+            return entries[-limit:]
+        return entries
+
+
+# ── Reset / Clear Helpers ────────────────────────────────────────────────────
+
+def clear_query_timings():
+    if not is_postgres_enabled():
+        save_json(QUERY_TIMINGS_FILE, [])
+        counters = load_json(ID_COUNTERS_FILE, default={})
+        if isinstance(counters, dict):
+            counters["time"] = 0
+            save_json(ID_COUNTERS_FILE, counters)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        conn.execute("DELETE FROM query_timings WHERE user_id = %s", (uid,))
+        conn.execute(
+            "DELETE FROM id_counters WHERE user_id = %s AND prefix = 'time'",
+            (uid,),
+        )
+
+
+def clear_all_memory():
+    if not is_postgres_enabled():
+        ensure_memory_dir()
+        save_json(OBSERVATIONS_FILE, [])
+        save_json(CANDIDATES_FILE, [])
+        save_json(EPISODES_FILE, [])
+        save_json(DECISION_LOGBOOK_FILE, [])
+        save_json(USER_PROFILE_FILE, {
+            "name": "",
+            "interests": [],
+            "goals": [],
+            "preferences": [],
+            "important_people": [],
+        })
+        if os.path.exists(VECTORS_FILE):
+            os.remove(VECTORS_FILE)
+        save_json(ID_COUNTERS_FILE, {"obj": 0, "ep": 0, "cand": 0, "log": 0, "time": 0})
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        for table in ("observations", "candidates", "episodes", "decision_logbook", "user_profiles"):
+            conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (uid,))
+        conn.execute(
+            "DELETE FROM id_counters WHERE user_id = %s AND prefix <> 'time'",
+            (uid,),
+        )
