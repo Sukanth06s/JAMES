@@ -88,16 +88,6 @@ def ensure_pg_schema() -> tuple[bool, str | None]:
         with _get_pg_conn() as conn:
             conn.execute(
                 """
-                create table if not exists users (
-                    user_id text primary key,
-                    username text not null unique,
-                    password_hash text not null,
-                    created_at text not null default ''
-                );
-                """
-            )
-            conn.execute(
-                """
                 create table if not exists user_profiles (
                     user_id text primary key,
                     name text not null default '',

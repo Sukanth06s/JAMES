@@ -40,7 +40,11 @@ function App() {
   const [clearingMemory, setClearingMemory] = useState(false);
   const [memoryVersion, setMemoryVersion] = useState(0);
   const [authUser, setAuthUser] = useState(() => getStoredAuthUser());
-  const [authChecking, setAuthChecking] = useState(() => Boolean(getAuthToken()));
+  const [authChecking, setAuthChecking] = useState(() => {
+    const hasHashToken =
+      typeof window !== "undefined" && window.location.hash.includes("access_token=");
+    return Boolean(getAuthToken() || hasHashToken);
+  });
   const [health, setHealth] = useState(null);
 
   useEffect(() => {
@@ -53,8 +57,18 @@ function App() {
         if (active) setHealth({ status: "error", db_ok: false, db_error: err.message });
       });
 
-    if (getAuthToken()) {
-      fetchCurrentUser()
+    let hashToken = "";
+    if (typeof window !== "undefined" && window.location.hash.includes("access_token=")) {
+      const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+      hashToken = params.get("access_token") || "";
+      if (hashToken) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    }
+
+    const tokenToVerify = hashToken || getAuthToken();
+    if (tokenToVerify) {
+      fetchCurrentUser(hashToken || undefined)
         .then((user) => {
           if (!active) return;
           if (user) {
@@ -172,7 +186,7 @@ function App() {
                     {authUser && (
                         <>
                             <div className="user-pill" title={`Isolated store: ${authUser.user_id}`}>
-                                @{authUser.username}
+                                {authUser.email || authUser.username}
                             </div>
                             <button
                                 type="button"

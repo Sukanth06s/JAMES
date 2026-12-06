@@ -81,11 +81,11 @@ export async function fetchHealth() {
     return response.json();
 }
 
-export async function registerUser(username, password) {
+export async function registerUser(email, password) {
     const response = await apiFetch("/auth/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ email, password }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -95,11 +95,11 @@ export async function registerUser(username, password) {
     return data;
 }
 
-export async function loginUser(username, password) {
+export async function loginUser(email, password) {
     const response = await apiFetch("/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ email, password }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -109,12 +109,46 @@ export async function loginUser(username, password) {
     return data;
 }
 
-export async function fetchCurrentUser() {
-    const response = await apiFetch("/auth/me");
+export async function sendLoginOtp(email) {
+    const redirect_to = typeof window !== "undefined" ? window.location.origin : undefined;
+    const response = await apiFetch("/auth/otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, redirect_to }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to send login link: ${response.status}`);
+    }
+    return data;
+}
+
+export async function verifyLoginOtp(email, code) {
+    const response = await apiFetch("/auth/otp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, code }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Verification failed: ${response.status}`);
+    }
+    saveAuthSession(data.token, data.user);
+    return data;
+}
+
+export async function fetchCurrentUser(tokenOverride) {
+    const response = await apiFetch(
+        "/auth/me",
+        tokenOverride ? { headers: { Authorization: `Bearer ${tokenOverride}` } } : {}
+    );
     if (!response.ok) {
         return null;
     }
     const data = await response.json().catch(() => null);
+    if (data?.user && tokenOverride) {
+        saveAuthSession(tokenOverride, data.user);
+    }
     return data?.user || null;
 }
 

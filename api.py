@@ -38,8 +38,12 @@ from storage.db import (
 )
 from storage.auth import (
     AuthError,
+    is_public_signup_enabled,
+    is_supabase_auth_enabled,
     register_user,
     login_user,
+    send_login_otp,
+    verify_login_otp,
     verify_access_token,
 )
 
@@ -93,8 +97,19 @@ async def bind_user_context(request: Request, call_next):
         reset_current_user_id(token)
 
 class AuthRequest(BaseModel):
-    username: str
+    email: Optional[str] = None
+    username: Optional[str] = None
     password: str
+
+
+class OtpSendRequest(BaseModel):
+    email: str
+    redirect_to: Optional[str] = None
+
+
+class OtpVerifyRequest(BaseModel):
+    email: str
+    code: str
 
 class ChatRequest(BaseModel):
     message: str
@@ -117,13 +132,16 @@ def health_check():
         "db_ok": db_ok,
         "db_error": db_error,
         "groq_configured": bool((os.getenv("GROQ_API_KEY") or "").strip()),
+        "auth_mode": "supabase" if is_supabase_auth_enabled() else "local",
+        "supabase_auth_configured": is_supabase_auth_enabled(),
+        "public_signup_enabled": is_public_signup_enabled(),
     }
 
 
 @app.post("/auth/register")
 def auth_register(request: AuthRequest):
     try:
-        return register_user(request.username, request.password)
+        return register_user(request.email or request.username or "", request.password)
     except AuthError as ae:
         raise HTTPException(status_code=ae.status_code, detail=str(ae))
 
@@ -131,7 +149,23 @@ def auth_register(request: AuthRequest):
 @app.post("/auth/login")
 def auth_login(request: AuthRequest):
     try:
-        return login_user(request.username, request.password)
+        return login_user(request.email or request.username or "", request.password)
+    except AuthError as ae:
+        raise HTTPException(status_code=ae.status_code, detail=str(ae))
+
+
+@app.post("/auth/otp")
+def auth_send_otp(request: OtpSendRequest):
+    try:
+        return send_login_otp(request.email, redirect_to=request.redirect_to)
+    except AuthError as ae:
+        raise HTTPException(status_code=ae.status_code, detail=str(ae))
+
+
+@app.post("/auth/otp/verify")
+def auth_verify_otp(request: OtpVerifyRequest):
+    try:
+        return verify_login_otp(request.email, request.code)
     except AuthError as ae:
         raise HTTPException(status_code=ae.status_code, detail=str(ae))
 
