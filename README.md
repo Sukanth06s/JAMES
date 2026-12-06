@@ -2,7 +2,7 @@
 title: JAMES
 emoji: 🧠
 colorFrom: green
-colorTo: emerald
+colorTo: green
 sdk: gradio
 sdk_version: "5.23.1"
 python_version: "3.10"
