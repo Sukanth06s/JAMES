@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import Chat from "./components/Chat";
 import SignalPanel from "./components/SignalPanel";
@@ -6,7 +6,15 @@ import EpisodePanel from "./components/EpisodePanel";
 import MemoryBrowser from "./components/MemoryBrowser";
 import QueryTimingsPanel from "./components/QueryTimingsPanel";
 import DotMatrixTransition from "./components/DotMatrixTransition";
-import { clearAllMemory } from "./services/api";
+import AuthPanel from "./components/AuthPanel";
+import {
+  clearAllMemory,
+  clearAuthSession,
+  fetchCurrentUser,
+  fetchHealth,
+  getAuthToken,
+  getStoredAuthUser,
+} from "./services/api";
 
 import "./App.css";
 
@@ -31,6 +39,58 @@ function App() {
   const [conversation, setConversation] = useState([]);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [memoryVersion, setMemoryVersion] = useState(0);
+  const [authUser, setAuthUser] = useState(() => getStoredAuthUser());
+  const [authChecking, setAuthChecking] = useState(() => Boolean(getAuthToken()));
+  const [health, setHealth] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchHealth()
+      .then((h) => {
+        if (active) setHealth(h);
+      })
+      .catch((err) => {
+        if (active) setHealth({ status: "error", db_ok: false, db_error: err.message });
+      });
+
+    if (getAuthToken()) {
+      fetchCurrentUser()
+        .then((user) => {
+          if (!active) return;
+          if (user) {
+            setAuthUser(user);
+          } else {
+            clearAuthSession();
+            setAuthUser(null);
+          }
+        })
+        .finally(() => {
+          if (active) setAuthChecking(false);
+        });
+    } else {
+      setAuthChecking(false);
+    }
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function handleAuthenticated(user) {
+    setAuthUser(user);
+    setConversation([]);
+    setLastResult(null);
+    setMemoryVersion((v) => v + 1);
+  }
+
+  function handleSignOut() {
+    clearAuthSession();
+    setAuthUser(null);
+    setConversation([]);
+    setLastResult(null);
+    setActiveView("chat");
+    setMemoryVersion((v) => v + 1);
+  }
 
   function handleViewChange(view) {
     if (view === activeView) return;
@@ -109,19 +169,33 @@ function App() {
                         Transitions: {transitionsEnabled ? "On" : "Off"}
                     </button>
 
-                    <button
-                        type="button"
-                        className="clear-memory-btn"
-                        onClick={handleClearAllMemory}
-                        disabled={clearingMemory}
-                        title="Reset observations, candidates, episodes, vectors, logbook, and ID counters to 0"
-                    >
-                        {clearingMemory ? "Resetting..." : "Clear All Memory"}
-                    </button>
+                    {authUser && (
+                        <>
+                            <div className="user-pill" title={`Isolated store: ${authUser.user_id}`}>
+                                @{authUser.username}
+                            </div>
+                            <button
+                                type="button"
+                                className="sign-out-btn"
+                                onClick={handleSignOut}
+                            >
+                                Sign Out
+                            </button>
+                            <button
+                                type="button"
+                                className="clear-memory-btn"
+                                onClick={handleClearAllMemory}
+                                disabled={clearingMemory}
+                                title="Reset your observations, candidates, episodes, vectors, logbook, and ID counters to 0"
+                            >
+                                {clearingMemory ? "Resetting..." : "Clear All Memory"}
+                            </button>
+                        </>
+                    )}
 
                     <div className="system-status">
-                        <span className="status-dot"></span>
-                        System Ready
+                        <span className={`status-dot ${health?.db_ok === false ? "error" : ""}`}></span>
+                        {health?.db_ok === false ? "DB Disconnected" : "System Ready"}
                     </div>
                 </div>
 
@@ -131,95 +205,111 @@ function App() {
 
 
         {/* =================================================
-            NAVIGATION
+            NAVIGATION & MAIN CONTENT
            ================================================= */}
 
-        <nav className="app-nav">
-
-            <button
-                className={`nav-item ${
-                    activeView === "chat"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("chat")}
-            >
-                Conversation
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "signals"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("signals")}
-            >
-                Signals
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "episode"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("episode")}
-            >
-                Current Episode
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "memory"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("memory")}
-            >
-                Memory & History
-            </button>
-
-        </nav>
-
-
-        {/* =================================================
-            MAIN CONTENT
-           ================================================= */}
-
-        <main className="main-content">
-
-            {activeView === "chat" && (
-                <div className="chat-workspace-grid">
-                    <Chat
-                        conversation={conversation}
-                        setConversation={setConversation}
-                        onProcessed={setLastResult}
-                    />
-                    <QueryTimingsPanel lastResult={lastResult} />
+        {authChecking ? (
+            <main className="main-content">
+                <div className="auth-gate">
+                    <div className="auth-card">Checking session...</div>
                 </div>
-            )}
+            </main>
+        ) : !authUser ? (
+            <main className="main-content">
+                <AuthPanel onAuthenticated={handleAuthenticated} health={health} />
+            </main>
+        ) : (
+            <>
+                <nav className="app-nav">
 
-            {activeView === "signals" && (
-                <SignalPanel
-                    result={lastResult}
-                />
-            )}
+                    <button
+                        className={`nav-item ${
+                            activeView === "chat"
+                                ? "active"
+                                : ""
+                        }`}
+                        onClick={() => handleViewChange("chat")}
+                    >
+                        Conversation
+                    </button>
 
-            {activeView === "episode" && (
-                <EpisodePanel
-                    result={lastResult}
-                />
-            )}
 
-            {activeView === "memory" && (
-                <MemoryBrowser key={memoryVersion} />
-            )}
+                    <button
+                        className={`nav-item ${
+                            activeView === "signals"
+                                ? "active"
+                                : ""
+                        }`}
+                        onClick={() => handleViewChange("signals")}
+                    >
+                        Signals
+                    </button>
 
-        </main>
+
+                    <button
+                        className={`nav-item ${
+                            activeView === "episode"
+                                ? "active"
+                                : ""
+                        }`}
+                        onClick={() => handleViewChange("episode")}
+                    >
+                        Current Episode
+                    </button>
+
+
+                    <button
+                        className={`nav-item ${
+                            activeView === "memory"
+                                ? "active"
+                                : ""
+                        }`}
+                        onClick={() => handleViewChange("memory")}
+                    >
+                        Memory & History
+                    </button>
+
+                </nav>
+
+
+                <main className="main-content">
+                    {health && health.db_ok === false && (
+                        <div className="health-alert error">
+                            <strong>Backend Database Error:</strong> {health.db_error || "Unable to connect to Supabase PostgreSQL."}
+                        </div>
+                    )}
+
+                    {activeView === "chat" && (
+                        <div className="chat-workspace-grid">
+                            <Chat
+                                key={authUser.user_id}
+                                conversation={conversation}
+                                setConversation={setConversation}
+                                onProcessed={setLastResult}
+                            />
+                            <QueryTimingsPanel key={`timings-${authUser.user_id}-${memoryVersion}`} lastResult={lastResult} />
+                        </div>
+                    )}
+
+                    {activeView === "signals" && (
+                        <SignalPanel
+                            result={lastResult}
+                        />
+                    )}
+
+                    {activeView === "episode" && (
+                        <EpisodePanel
+                            result={lastResult}
+                        />
+                    )}
+
+                    {activeView === "memory" && (
+                        <MemoryBrowser key={`${authUser.user_id}-${memoryVersion}`} />
+                    )}
+
+                </main>
+            </>
+        )}
 
 
         {/* =================================================

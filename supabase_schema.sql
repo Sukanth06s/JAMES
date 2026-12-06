@@ -99,3 +99,10 @@ create table if not exists user_profiles (
     preferences jsonb not null default '[]'::jsonb,
     important_people jsonb not null default '[]'::jsonb
 );
+
+create table if not exists users (
+    user_id text primary key,
+    username text not null unique,
+    password_hash text not null,
+    created_at text not null default ''
+);

@@ -1846,3 +1846,180 @@ textarea {
         gap: 4px;
     }
 }
+
+
+/* =================================================
+   AUTHENTICATION & HEALTH DIAGNOSTICS
+   ================================================= */
+
+.auth-gate {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 58vh;
+  padding: 24px 12px;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 420px;
+  background: #ffffff;
+  border: 1px solid #d9ebe2;
+  border-radius: 16px;
+  padding: 26px;
+  box-shadow: 0 12px 30px rgba(16, 62, 42, 0.06);
+}
+
+.auth-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.auth-header h2 {
+  margin: 0;
+  font-size: 1.15rem;
+  color: #102a1e;
+}
+
+.auth-header p {
+  margin: 3px 0 0;
+  font-size: 0.84rem;
+  color: #546e61;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: #f2f8f5;
+  padding: 4px;
+  border-radius: 10px;
+  margin-bottom: 16px;
+}
+
+.auth-tab {
+  border: none;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: #486457;
+  cursor: pointer;
+}
+
+.auth-tab.active {
+  background: #ffffff;
+  color: #0d6e47;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.07);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: #264134;
+}
+
+.auth-field input {
+  padding: 10px 12px;
+  border: 1px solid #cbe0d5;
+  border-radius: 10px;
+  font-size: 0.94rem;
+  outline: none;
+}
+
+.auth-field input:focus {
+  border-color: #0f8a58;
+  box-shadow: 0 0 0 3px rgba(15, 138, 88, 0.12);
+}
+
+.auth-error {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 0.85rem;
+}
+
+.auth-submit-btn {
+  margin-top: 4px;
+  padding: 10px 14px;
+  border: none;
+  border-radius: 10px;
+  background: #0f8a58;
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 0.94rem;
+  cursor: pointer;
+}
+
+.auth-submit-btn:hover:not(:disabled) {
+  background: #0b7349;
+}
+
+.auth-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.health-alert {
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 0.86rem;
+  margin-bottom: 14px;
+  word-break: break-word;
+}
+
+.health-alert.error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.health-alert.warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.user-pill {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #eaf7f0;
+  border: 1px solid #c5e6d4;
+  color: #0d6e47;
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.sign-out-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid #d1dfd8;
+  background: #ffffff;
+  color: #354f43;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sign-out-btn:hover {
+  background: #f3f7f5;
+}
+
+.status-dot.error {
+  background: #dc2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.16);
+}

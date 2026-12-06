@@ -63,7 +63,94 @@ def is_postgres_enabled() -> bool:
 def _get_pg_conn():
     import psycopg
     # prepare_threshold=None disables prepared statements for Supabase Transaction Pooler (PgBouncer/Supavisor)
-    return psycopg.connect(_get_database_url(), prepare_threshold=None, autocommit=True)
+    return psycopg.connect(
+        _get_database_url(),
+        prepare_threshold=None,
+        autocommit=True,
+        connect_timeout=8,
+    )
+
+
+def _sanitize_db_error(err: Exception) -> str:
+    msg = str(err).strip()
+    url = _get_database_url()
+    if url:
+        # Strip any password/userinfo from error strings before returning to API/UI
+        msg = re.sub(r"://([^:@/\s]+):([^@/\s]+)@", r"://\1:***@", msg)
+    return msg or err.__class__.__name__
+
+
+def ensure_pg_schema() -> tuple[bool, str | None]:
+    """Ensure required tables exist in PostgreSQL when DATABASE_URL is configured."""
+    if not is_postgres_enabled():
+        return True, None
+    try:
+        with _get_pg_conn() as conn:
+            conn.execute(
+                """
+                create table if not exists users (
+                    user_id text primary key,
+                    username text not null unique,
+                    password_hash text not null,
+                    created_at text not null default ''
+                );
+                """
+            )
+            conn.execute(
+                """
+                create table if not exists user_profiles (
+                    user_id text primary key,
+                    name text not null default '',
+                    interests jsonb not null default '[]'::jsonb,
+                    goals jsonb not null default '[]'::jsonb,
+                    preferences jsonb not null default '[]'::jsonb,
+                    important_people jsonb not null default '[]'::jsonb
+                );
+                """
+            )
+            conn.execute(
+                """
+                create table if not exists id_counters (
+                    user_id text not null default 'default',
+                    prefix text not null,
+                    count integer not null default 0,
+                    primary key (user_id, prefix)
+                );
+                """
+            )
+            conn.execute(
+                """
+                create table if not exists query_timings (
+                    user_id text not null default 'default',
+                    timing_id text not null,
+                    timestamp text not null default '',
+                    query text not null default '',
+                    obs_id text,
+                    status text not null default '',
+                    model_tier text not null default 'balanced',
+                    model_id text not null default '',
+                    model_info jsonb not null default '{}'::jsonb,
+                    total_ms double precision not null default 0,
+                    breakdown jsonb not null default '{}'::jsonb,
+                    primary key (user_id, timing_id)
+                );
+                """
+            )
+        return True, None
+    except Exception as e:
+        return False, _sanitize_db_error(e)
+
+
+def check_db_health() -> tuple[bool, str | None]:
+    """Run a lightweight connectivity check against PostgreSQL."""
+    if not is_postgres_enabled():
+        return True, None
+    try:
+        with _get_pg_conn() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True, None
+    except Exception as e:
+        return False, _sanitize_db_error(e)
 
 
 def _vec_to_pg(vec: np.ndarray) -> str:
@@ -92,35 +179,50 @@ def _json_param(val) -> str:
 
 # ── ensure_memory_dir ────────────────────────────────────────────────────────
 
+def _user_local_path(path: str) -> str:
+    uid = get_current_user_id()
+    if uid == "default":
+        return path
+    if os.path.abspath(os.path.dirname(path)) == os.path.abspath(MEMORY_PATH):
+        return os.path.join(MEMORY_PATH, "users", uid, os.path.basename(path))
+    return path
+
+
 def ensure_memory_dir():
     """
-    Create ./memory/ folder if it does not exist (used in local mode).
+    Create ./memory/ (and per-user subfolder if active) when in local mode.
     """
     os.makedirs(MEMORY_PATH, exist_ok=True)
+    uid = get_current_user_id()
+    if uid != "default":
+        os.makedirs(os.path.join(MEMORY_PATH, "users", uid), exist_ok=True)
 
 
 # ── Local JSON helpers ───────────────────────────────────────────────────────
 
 def load_json(path: str, default):
-    if not os.path.exists(path):
+    resolved = _user_local_path(path)
+    if not os.path.exists(resolved):
         return default
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(resolved, "r", encoding="utf-8") as f:
             content = f.read().strip()
         if not content:
             return default
         return json.loads(content)
     except json.JSONDecodeError:
-        print(f"[db] WARNING: could not parse {path} - using default.")
+        print(f"[db] WARNING: could not parse {resolved} - using default.")
         return default
 
 
 def save_json(path: str, data):
-    tmp_path = path + ".tmp"
+    resolved = _user_local_path(path)
+    os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
+    tmp_path = resolved + ".tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, resolved)
     except Exception as e:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -514,13 +616,14 @@ def delete_candidate(candidate_id):
 
 def load_all_vectors() -> dict:
     if not is_postgres_enabled():
-        if not os.path.exists(VECTORS_FILE):
+        vec_path = _user_local_path(VECTORS_FILE)
+        if not os.path.exists(vec_path):
             return {}
         try:
-            data = np.load(VECTORS_FILE)
+            data = np.load(vec_path)
             return {key: data[key] for key in data.files}
         except Exception as e:
-            print(f"[db] WARNING: could not load vectors from {VECTORS_FILE}: {e}")
+            print(f"[db] WARNING: could not load vectors from {vec_path}: {e}")
             return {}
 
     uid = get_current_user_id()
@@ -543,10 +646,12 @@ def save_all_vectors(vectors_dict: dict):
         return
 
     if not is_postgres_enabled():
-        tmp_path = VECTORS_FILE + ".tmp.npz"
+        vec_path = _user_local_path(VECTORS_FILE)
+        os.makedirs(os.path.dirname(os.path.abspath(vec_path)), exist_ok=True)
+        tmp_path = vec_path + ".tmp.npz"
         try:
             np.savez_compressed(tmp_path, **vectors_dict)
-            os.replace(tmp_path, VECTORS_FILE)
+            os.replace(tmp_path, vec_path)
         except Exception as e:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
@@ -769,8 +874,9 @@ def clear_all_memory():
             "preferences": [],
             "important_people": [],
         })
-        if os.path.exists(VECTORS_FILE):
-            os.remove(VECTORS_FILE)
+        vec_path = _user_local_path(VECTORS_FILE)
+        if os.path.exists(vec_path):
+            os.remove(vec_path)
         save_json(ID_COUNTERS_FILE, {"obj": 0, "ep": 0, "cand": 0, "log": 0, "time": 0})
         return
 

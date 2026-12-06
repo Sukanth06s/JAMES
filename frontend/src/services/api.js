@@ -2,8 +2,49 @@ const API_BASE_URL =
     import.meta.env.VITE_API_BASE_URL ??
     (import.meta.env.DEV ? "http://127.0.0.1:8000" : "");
 
+const TOKEN_KEY = "james_auth_token";
+const USER_KEY = "james_auth_user";
+
+export function getAuthToken() {
+    try {
+        return localStorage.getItem(TOKEN_KEY) || "";
+    } catch {
+        return "";
+    }
+}
+
+export function getStoredAuthUser() {
+    try {
+        const raw = localStorage.getItem(USER_KEY);
+        return raw ? JSON.parse(raw) : null;
+    } catch {
+        return null;
+    }
+}
+
+export function saveAuthSession(token, user) {
+    try {
+        localStorage.setItem(TOKEN_KEY, token);
+        localStorage.setItem(USER_KEY, JSON.stringify(user));
+        if (user?.user_id) {
+            localStorage.setItem("james_user_id", user.user_id);
+        }
+    } catch {}
+}
+
+export function clearAuthSession() {
+    try {
+        localStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(USER_KEY);
+    } catch {}
+}
+
 // Generates and persists a stable per-browser user ID for multi-user isolation
 export function getUserId() {
+    const authUser = getStoredAuthUser();
+    if (authUser?.user_id) {
+        return authUser.user_id;
+    }
     try {
         let uid = localStorage.getItem("james_user_id");
         if (!uid) {
@@ -20,14 +61,61 @@ export function getUserId() {
 }
 
 function apiFetch(path, options = {}) {
+    const token = getAuthToken();
     const headers = {
         ...(options.headers || {}),
         "X-User-Id": getUserId(),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
     return fetch(`${API_BASE_URL}${path}`, {
         ...options,
         headers,
     });
+}
+
+export async function fetchHealth() {
+    const response = await apiFetch("/health");
+    if (!response.ok) {
+        throw new Error(`Health check failed: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function registerUser(username, password) {
+    const response = await apiFetch("/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Registration failed: ${response.status}`);
+    }
+    saveAuthSession(data.token, data.user);
+    return data;
+}
+
+export async function loginUser(username, password) {
+    const response = await apiFetch("/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Login failed: ${response.status}`);
+    }
+    saveAuthSession(data.token, data.user);
+    return data;
+}
+
+export async function fetchCurrentUser() {
+    const response = await apiFetch("/auth/me");
+    if (!response.ok) {
+        return null;
+    }
+    const data = await response.json().catch(() => null);
+    return data?.user || null;
 }
 
 export async function sendMessage(message, conversation = [], modelTier = "balanced") {

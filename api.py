@@ -31,15 +31,27 @@ from storage.db import (
     clear_all_memory,
     clear_query_timings,
     is_postgres_enabled,
+    ensure_pg_schema,
+    check_db_health,
     set_current_user_id,
     reset_current_user_id,
+)
+from storage.auth import (
+    AuthError,
+    register_user,
+    login_user,
+    verify_access_token,
 )
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Pre-warm dense embedding model & local vector store at startup
     get_embedding_model()
-    if not is_postgres_enabled():
+    if is_postgres_enabled():
+        ok, err = ensure_pg_schema()
+        if not ok:
+            print(f"[startup] WARNING: PostgreSQL schema/connection check failed: {err}")
+    else:
         _ensure_vector_store_loaded()
     yield
 
@@ -68,12 +80,21 @@ app.add_middleware(
 
 @app.middleware("http")
 async def bind_user_context(request: Request, call_next):
-    # Scope storage reads/writes to the caller's X-User-Id header (defaults to "default")
-    token = set_current_user_id(request.headers.get("X-User-Id"))
+    # Prefer verified Bearer token user_id; fall back to X-User-Id (or "default")
+    auth_header = request.headers.get("Authorization") or ""
+    verified = None
+    if auth_header.lower().startswith("bearer "):
+        verified = verify_access_token(auth_header[7:].strip())
+    uid = verified["user_id"] if verified else request.headers.get("X-User-Id")
+    token = set_current_user_id(uid)
     try:
         return await call_next(request)
     finally:
         reset_current_user_id(token)
+
+class AuthRequest(BaseModel):
+    username: str
+    password: str
 
 class ChatRequest(BaseModel):
     message: str
@@ -88,11 +109,42 @@ class RetrieveRequest(BaseModel):
 
 @app.get("/health")
 def health_check():
+    db_ok, db_error = check_db_health()
     return {
-        "status": "ok",
+        "status": "ok" if db_ok else "degraded",
         "service": "JAMES API",
         "storage": "supabase_pgvector" if is_postgres_enabled() else "local_json",
+        "db_ok": db_ok,
+        "db_error": db_error,
+        "groq_configured": bool((os.getenv("GROQ_API_KEY") or "").strip()),
     }
+
+
+@app.post("/auth/register")
+def auth_register(request: AuthRequest):
+    try:
+        return register_user(request.username, request.password)
+    except AuthError as ae:
+        raise HTTPException(status_code=ae.status_code, detail=str(ae))
+
+
+@app.post("/auth/login")
+def auth_login(request: AuthRequest):
+    try:
+        return login_user(request.username, request.password)
+    except AuthError as ae:
+        raise HTTPException(status_code=ae.status_code, detail=str(ae))
+
+
+@app.get("/auth/me")
+def auth_me(request: Request):
+    auth_header = request.headers.get("Authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    user = verify_access_token(auth_header[7:].strip())
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return {"user": user}
 
 @app.get("/models")
 def get_models():
