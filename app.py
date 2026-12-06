@@ -25,5 +25,5 @@ with gr.Blocks(title="JAMES") as _zg_blocks:
 gr.mount_gradio_app(app, _zg_blocks, path="/gradio")
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "7860"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    # ZeroGPU uses 7861 internally; always serve the web app on 7860
+    uvicorn.run(app, host="0.0.0.0", port=7860)
