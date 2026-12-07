@@ -1,0 +1,54 @@
+{
+  "manifest_version": "0.3",
+  "name": "james-memory",
+  "display_name": "JAMES Persistent Memory",
+  "version": "1.0.0",
+  "description": "100% local, zero-API-key episodic & semantic memory for Claude Desktop powered by FastEmbed 384-D vectors.",
+  "author": {
+    "name": "Sukanth Saravanan"
+  },
+  "server": {
+    "type": "python",
+    "entry_point": "mcp_server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "mcp_server.py"
+      ]
+    }
+  },
+  "tools": [
+    {
+      "name": "james_recall",
+      "description": "Proactively recall relevant episodes, observations, and preferences from local JAMES memory."
+    },
+    {
+      "name": "james_remember",
+      "description": "Proactively store durable facts, projects, teammates, deadlines, decisions, and updates in JAMES."
+    },
+    {
+      "name": "james_confirm_episode",
+      "description": "Confirm or separate an ambiguous episode match returned by james_remember."
+    },
+    {
+      "name": "james_list_episodes",
+      "description": "List all permanent episodes currently stored in JAMES memory."
+    }
+  ],
+  "prompts": [
+    {
+      "name": "james_memory_protocol",
+      "description": "Activate JAMES's proactive recall-and-remember workflow for the current conversation.",
+      "text": "Use james_recall at the start of conversations and before answering questions about projects, teammates, deadlines, or preferences. Call james_remember immediately and without being asked whenever the user shares durable facts, projects, teammates, dates, decisions, or progress updates."
+    }
+  ],
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "python": ">=3.10"
+    }
+  }
+}
