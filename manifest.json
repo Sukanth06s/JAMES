@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "james-memory",
   "display_name": "JAMES Persistent Memory",
-  "version": "1.0.0",
+  "version": "1.0.7",
   "description": "100% local, zero-API-key episodic & semantic memory for Claude Desktop powered by FastEmbed 384-D vectors.",
   "author": {
     "name": "Sukanth Saravanan"
@@ -17,7 +17,10 @@
         "--directory",
         "${__dirname}",
         "mcp_server.py"
-      ]
+      ],
+      "env": {
+        "UV_LINK_MODE": "copy"
+      }
     }
   },
   "tools": [
@@ -35,7 +38,11 @@
     },
     {
       "name": "james_list_episodes",
-      "description": "List all permanent episodes currently stored in JAMES memory."
+      "description": "List all permanent memory episodes with active_participants and past_participants."
+    },
+    {
+      "name": "james_health",
+      "description": "Check JAMES memory server health, local storage path, and stored item counts."
     }
   ],
   "prompts": [

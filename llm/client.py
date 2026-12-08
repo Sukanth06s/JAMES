@@ -6,9 +6,8 @@ import os
 
 load_dotenv()
 
-groq_client = Groq(
-    api_key=os.getenv("GROQ_API_KEY")
-)
+_groq_api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+groq_client = Groq(api_key=_groq_api_key) if _groq_api_key else None
 
 #ollama_client=Client(
 #    host="http://localhost:11434"

@@ -1,12 +1,12 @@
 """
 mcp_server.py
 -------------
-100% local stdio MCP server for JAMES (Claude Desktop, Claude Code, Gemini CLI).
+100% local MCP server for JAMES Persistent Memory (Claude Desktop, Claude Code, Gemini, OpenAI).
 
-- Runs entirely on the local machine using ./memory/ JSON + vectors.npz + FastEmbed.
-- Does NOT require GROQ_API_KEY or Supabase: the host LLM (Claude / Gemini) acts as
-  the conversational brain and passes extracted signals directly into JAMES.
-- All internal logs are redirected to stderr so stdout remains clean for JSON-RPC.
+- Runs entirely on the local machine using ./memory/ (or ~/.james/memory/ when installed via .mcpb).
+- Does NOT require GROQ_API_KEY or Supabase: the host LLM acts as the brain and passes
+  extracted signals directly into JAMES.
+- All internal logs go to stderr so stdout remains clean for MCP JSON-RPC.
 """
 
 import argparse
@@ -14,6 +14,7 @@ import contextlib
 import hmac
 import logging
 import os
+import re
 import sys
 
 # Ensure relative paths resolve inside the JAMES bundle/project directory
@@ -45,24 +46,35 @@ from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 
 with contextlib.redirect_stdout(sys.stderr):
+    from config import MEMORY_PATH
     from core.processor import confirm_ambiguous_match, ingest_observation
     from core.retrieval import format_retrieved_context_for_prompt, retrieve_context
-    from storage.db import load_all_episodes, set_current_user_id
+    from storage.db import (
+        load_all_candidates,
+        load_all_episodes,
+        load_all_observations,
+        set_current_user_id,
+    )
 
 # Optional per-client local store namespace via JAMES_USER_ID (defaults to "default")
 _LOCAL_USER_ID = (os.getenv("JAMES_USER_ID") or "default").strip() or "default"
 set_current_user_id(_LOCAL_USER_ID)
 
+_REMOVAL_CUE_RE = re.compile(
+    r"\b(remov(e|ed|ing)|left|no longer (on|in|with|part of)|replac(e|ed|ing)|switch(ed|ing)? out|dropped|quit|resign(ed)?)\b",
+    re.IGNORECASE,
+)
+
 _SERVER_INSTRUCTIONS = (
-    "JAMES is the user's persistent long-term memory system. Follow this protocol automatically in every chat:\n"
-    "1. RECALL AT START: Call james_recall at the start of conversations and before answering questions "
-    "about ongoing projects, teammates, deadlines, preferences, or past decisions.\n"
-    "2. REMEMBER PROACTIVELY: Call james_remember IMMEDIATELY and WITHOUT being asked whenever the user "
-    "shares durable or useful context — a project, teammate/person name, deadline/date, goal, plan, "
-    "decision, task split, preference, or progress update. Do NOT wait for the user to say 'remember'. "
-    "Briefly confirm what was saved.\n"
-    "3. DO NOT MICRO-MANAGE STORAGE: Never manually edit files or invent episode/candidate IDs; always let "
-    "james_remember and james_recall handle vectorization, clustering, and retrieval."
+    "JAMES is the user's persistent long-term memory across conversations.\n"
+    "- At the start of every conversation, and before answering anything about the user's projects, "
+    "people/teammates, plans, deadlines, or preferences, call james_recall.\n"
+    "- Whenever the user shares durable info (projects, teammates, deadlines, decisions, plans, "
+    "preferences, progress updates), call james_remember immediately without waiting to be asked.\n"
+    "- Whenever someone leaves, is replaced, or switches projects, set remove_entities to who left. "
+    "A swap between two projects requires one james_remember call per project.\n"
+    "- If a result returns status='ambiguous', resolve it with james_confirm_episode.\n"
+    "- If a JAMES call fails or is unavailable, tell the user in that same reply."
 )
 
 mcp = FastMCP(
@@ -73,22 +85,31 @@ mcp = FastMCP(
 )
 
 
+def _merge_unique(*lists: list[str] | None) -> list[str]:
+    seen = set()
+    out = []
+    for items in lists:
+        for item in items or []:
+            s = str(item or "").strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+    return out
+
+
 @mcp.tool()
 def james_recall(
     query: str,
     top_k_episodes: int = 3,
     top_k_observations: int = 4,
 ) -> dict:
-    """
-    PROACTIVE REQUIREMENT: Call this at the START of every conversation and BEFORE answering
-    any question that could involve the user's projects, teammates, deadlines, preferences,
-    goals, or past decisions — without waiting to be asked.
+    """Recall persistent memory about user projects, teammates, deadlines, decisions, and preferences.
 
-    Searches JAMES local persistent memory (FastEmbed 384-D dense vectors + lexical + episodes)
-    and returns relevant context for answering the user.
+    When to call: Call at the START of every conversation and BEFORE answering any question
+    about past projects, people, plans, preferences, or ongoing work — without waiting to be asked.
 
     Args:
-        query: The user's question, project name, topic, or search query.
+        query: The user's question, project name, teammate, or topic to search.
         top_k_episodes: Maximum number of matching episodes to return.
         top_k_observations: Maximum number of matching observations to return.
     """
@@ -104,6 +125,7 @@ def james_recall(
     return {
         "context": formatted,
         "matches": retrieved,
+        "reminder": "Set remove_entities on james_remember whenever someone leaves, is replaced, or switches projects.",
     }
 
 
@@ -111,60 +133,115 @@ def james_recall(
 def james_remember(
     text: str,
     topics: list[str],
-    entities: list[str],
+    entities: list[str] | None = None,
     intent: str = "statement",
     remove_entities: list[str] | None = None,
     summary: str = "",
     takeaway: str = "",
+    added_entities: list[str] | None = None,
+    removed_entities: list[str] | None = None,
+    entity_types: dict[str, str] | None = None,
 ) -> dict:
-    """
-    PROACTIVE REQUIREMENT: Call this IMMEDIATELY and WITHOUT being asked whenever the user
-    shares ANY durable or valuable information: a new project, teammate/person name, deadline
-    or date range, decision, plan, goal, task split, workflow preference, or progress update.
-    Do NOT wait for the user to ask you to save it. Briefly tell the user what was saved.
-    Skip only pure greetings, simple standalone questions, or throwaway requests.
+    """Save durable user memory (projects, teammates, decisions, deadlines, preferences, team changes).
 
-    Runs the full JAMES pipeline locally: creates an observation, computes FastEmbed 384-D
-    vector, matches/promotes episodes and candidates, handles superseded facts, and logs
-    the decision.
+    When to call: Call IMMEDIATELY and WITHOUT being asked whenever the user shares a project,
+    teammate/person, deadline/date, decision, plan, goal, preference, or progress update.
+    For any team departure, replacement, or project switch, you MUST set remove_entities for who left.
+    A swap across two projects requires two calls (one per project).
+
+    Examples:
+    - "Suraj is removed and Vijay is added to IndiGo":
+      topics=["indigo", "stock-tracking"], entities=["Pawan", "Vijay"], remove_entities=["Suraj"], intent="update"
+    - "Alice and Bob switched between Alpha and Beta projects" (2 calls):
+      Call 1 (Alpha): entities=["Alice"], remove_entities=["Bob"], topics=["alpha"]
+      Call 2 (Beta):  entities=["Bob"], remove_entities=["Alice"], topics=["beta"]
 
     Args:
-        text: The user's message or distilled factual statement to store.
-        topics: 1-5 concise lowercase topic keywords (e.g. ["college-project", "indigo", "stock-tracking"]).
-        entities: Key named entities, tools, projects, dates, or people (e.g. ["IndiGo", "Pawan", "Suraj"]).
+        text: The factual statement, decision, or update to remember.
+        topics: 1-5 concise lowercase topic/project keywords (e.g. ["indigo", "college-project"]).
+        entities: Active people, projects, or tools in this update (e.g. ["Pawan", "Vijay"]).
         intent: One of "statement", "preference", "decision", "goal", "update", "fact".
-        remove_entities: Entities explicitly replaced/removed by this update, if any.
+        remove_entities: REQUIRED whenever someone leaves, is removed, replaced, or switches out.
+            Moves them from active_participants to past_participants of the episode.
         summary: One-sentence summary of the memory.
         takeaway: Concise actionable takeaway, if any.
+        added_entities: Optional structured list of newly added entities (merged with entities).
+        removed_entities: Optional structured alias for remove_entities (merged with remove_entities).
+        entity_types: Optional map of entity name -> type ("person" | "project" | "topic").
     """
+    merged_entities = _merge_unique(entities, added_entities)
+    merged_removals = _merge_unique(remove_entities, removed_entities)
+
+    warnings: list[str] = []
+    if _REMOVAL_CUE_RE.search(text or "") and not merged_removals:
+        warnings.append(
+            "The text mentions a removal/replacement/departure, but remove_entities is empty. "
+            "Re-call james_remember with remove_entities=[...] so past_participants updates properly."
+        )
+
     with contextlib.redirect_stdout(sys.stderr):
         set_current_user_id(_LOCAL_USER_ID)
         result = ingest_observation(
             text=text,
             topics=topics,
-            entities=entities,
+            entities=merged_entities,
             intent=intent,
-            remove_entities=remove_entities,
+            remove_entities=merged_removals,
             summary=summary,
             takeaway=takeaway,
             source_model="mcp-host-llm",
         )
 
     obs = result.get("observation") or {}
+    if entity_types and obs:
+        obs.setdefault("metadata", {})["entity_types"] = entity_types
+
     ep = result.get("episode") or {}
     cand = result.get("candidate") or {}
     pending = result.get("pending_episode") or {}
+    status = result.get("status")
 
+    if merged_removals and status not in ("matched", "promoted"):
+        warnings.append(
+            f"remove_entities={merged_removals} was provided, but status is '{status}' (not linked to an existing episode). "
+            "Confirm the target episode with james_confirm_episode if this update belongs to an existing project."
+        )
+
+    if status in ("matched", "promoted"):
+        next_step = (
+            f"Saved to episode '{ep.get('title')}' ({ep.get('episode_id')}). "
+            "Briefly confirm to the user what was saved."
+        )
+    elif status == "ambiguous":
+        next_step = (
+            f"Ambiguous match to '{pending.get('title')}' ({pending.get('episode_id')}). "
+            f"Call james_confirm_episode(obs_id='{obs.get('id')}', episode_id='{pending.get('episode_id')}') to link it, "
+            f"or call james_confirm_episode(obs_id='{obs.get('id')}') with NO episode_id/candidate_id to separate it into a new candidate."
+        )
+    elif status == "candidate":
+        next_step = (
+            f"Stored in candidate '{cand.get('title')}' ({cand.get('candidate_id')}). "
+            "It will promote to a permanent episode as more related updates arrive."
+        )
+    else:
+        next_step = "No durable observation was stored (status='skipped')."
+
+    ep_meta = (ep.get("metadata") or {}) if ep else {}
     return {
-        "status": result.get("status"),
+        "status": status,
         "obs_id": obs.get("id"),
         "episode_id": ep.get("episode_id"),
         "episode_title": ep.get("title"),
+        "active_participants": ep.get("participants", []) if ep else None,
+        "past_participants": ep_meta.get("past_participants", []) if ep else None,
         "candidate_id": cand.get("candidate_id"),
         "candidate_title": cand.get("title"),
         "pending_episode_id": pending.get("episode_id"),
         "pending_episode_title": pending.get("title"),
         "match_score": result.get("match_score", 0.0),
+        "warnings": warnings,
+        "next_step": next_step,
+        "reminder": "Set remove_entities whenever someone leaves, is replaced, or switches projects.",
     }
 
 
@@ -174,23 +251,30 @@ def james_confirm_episode(
     episode_id: str | None = None,
     candidate_id: str | None = None,
 ) -> dict:
-    """
-    Resolve an ambiguous match returned by james_remember by linking the observation
-    to a specific episode/candidate (or omit both IDs to start a new candidate).
+    """Confirm or split an ambiguous episode match returned by james_remember.
+
+    When to call: Call ONLY when james_remember returns status='ambiguous' (or a wrong auto-match).
+    - To LINK obs_id to an existing episode: pass episode_id='ep_...'.
+    - To LINK obs_id to a candidate: pass candidate_id='cand_...'.
+    - To REJECT the match and start a SEPARATE new candidate: omit both episode_id and candidate_id.
     """
     with contextlib.redirect_stdout(sys.stderr):
         set_current_user_id(_LOCAL_USER_ID)
-        return confirm_ambiguous_match(
+        res = confirm_ambiguous_match(
             obs_id=obs_id,
             target_episode_id=episode_id,
             target_candidate_id=candidate_id,
         )
+    res["reminder"] = "Set remove_entities whenever someone leaves, is replaced, or switches projects."
+    return res
 
 
 @mcp.tool()
 def james_list_episodes() -> list[dict]:
-    """
-    List all permanent episodes currently stored in JAMES local memory.
+    """List all permanent memory episodes with titles, topics, active_participants, and past_participants.
+
+    When to call: Call when you need to inspect existing project episodes, check who is currently
+    active vs replaced on a team, or verify where an observation landed.
     """
     with contextlib.redirect_stdout(sys.stderr):
         set_current_user_id(_LOCAL_USER_ID)
@@ -202,11 +286,37 @@ def james_list_episodes() -> list[dict]:
             "title": ep.get("title"),
             "status": ep.get("status"),
             "topics": ep.get("topics", []),
+            "active_participants": ep.get("participants", []),
+            "past_participants": (ep.get("metadata") or {}).get("past_participants", []),
             "observation_count": len(ep.get("related_observations", [])),
             "last_updated": ep.get("last_updated"),
         }
         for ep in episodes
     ]
+
+
+@mcp.tool()
+def james_health() -> dict:
+    """Check JAMES memory server health, local storage path, and stored item counts.
+
+    When to call: Call to verify JAMES is running or troubleshoot missing memories.
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        set_current_user_id(_LOCAL_USER_ID)
+        eps = load_all_episodes()
+        cands = load_all_candidates()
+        obs = load_all_observations()
+
+    return {
+        "status": "ok",
+        "user_id": _LOCAL_USER_ID,
+        "memory_path": os.path.abspath(MEMORY_PATH),
+        "counts": {
+            "episodes": len(eps),
+            "candidates": len(cands),
+            "observations": len(obs),
+        },
+    }
 
 
 @mcp.prompt()

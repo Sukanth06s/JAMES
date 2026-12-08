@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "james": {
+      "command": "python",
+      "args": [
+        "C:/Users/s sukanth saravanan/Desktop/Projects/james_v2/mcp_server.py"
+      ]
+    }
+  }
+}

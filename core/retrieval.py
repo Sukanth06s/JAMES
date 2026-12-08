@@ -403,6 +403,7 @@ def retrieve_context(
                     "observations": [],
                 }
 
+        obs_meta = obs.get("metadata") or {}
         grouped[group_key]["observations"].append({
             "id": obs_id,
             "text": obs.get("text"),
@@ -410,6 +411,8 @@ def retrieve_context(
             "topics": obs.get("topics", []),
             "entities": obs.get("entities", []),
             "intent": obs.get("intent", ""),
+            "status": obs_meta.get("status", "active"),
+            "superseded_by": obs_meta.get("superseded_by"),
             "score": obs["_relevance_score"],
         })
 
@@ -421,6 +424,7 @@ def retrieve_context(
             for oid in ep.get("related_observations", []):
                 member = obs_by_id.get(oid)
                 if member:
+                    m_meta = member.get("metadata") or {}
                     ep_obs_list.append({
                         "id": oid,
                         "text": member.get("text"),
@@ -428,6 +432,8 @@ def retrieve_context(
                         "topics": member.get("topics", []),
                         "entities": member.get("entities", []),
                         "intent": member.get("intent", ""),
+                        "status": m_meta.get("status", "active"),
+                        "superseded_by": m_meta.get("superseded_by"),
                         "score": score_observation(pq, member),
                     })
             ep_meta = ep.get("metadata") or {}
@@ -455,6 +461,7 @@ def retrieve_context(
         origin_id = parent_ep["related_observations"][0]
         if origin_id not in seen_ids and origin_id in obs_by_id:
             origin_obs = obs_by_id[origin_id]
+            o_meta = origin_obs.get("metadata") or {}
             entry["observations"].append({
                 "id": origin_id,
                 "text": origin_obs.get("text"),
@@ -462,6 +469,8 @@ def retrieve_context(
                 "topics": origin_obs.get("topics", []),
                 "entities": origin_obs.get("entities", []),
                 "intent": origin_obs.get("intent", ""),
+                "status": o_meta.get("status", "active"),
+                "superseded_by": o_meta.get("superseded_by"),
                 "score": score_observation(pq, origin_obs),
             })
 
@@ -505,7 +514,11 @@ def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]])
                 text = obs.get("text", "").strip()
                 intent = obs.get("intent", "")
                 intent_str = f" [intent: {intent}]" if intent else ""
-                lines.append(f"    - [{obs_id}{ts_str}]{intent_str} \"{text}\"")
+                sup_flag = ""
+                if obs.get("status") == "superseded":
+                    by_id = obs.get("superseded_by")
+                    sup_flag = f" [SUPERSEDED by {by_id}]" if by_id else " [SUPERSEDED]"
+                lines.append(f"    - [{obs_id}{ts_str}]{intent_str}{sup_flag} \"{text}\"")
         lines.append("")
 
     return "\n".join(lines).strip()

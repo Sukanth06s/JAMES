@@ -60,6 +60,8 @@ class Extractor:
             kwargs["reasoning_effort"] = reasoning_effort
 
         fallback_used = False
+        if groq_client is None:
+            raise RuntimeError("GROQ_API_KEY is not configured.")
         try:
             response = groq_client.chat.completions.create(**kwargs)
         except APIError:

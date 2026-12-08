@@ -145,9 +145,13 @@ def _build_timing_entry(
 # Orchestrates the end-to-end pipeline for a single user message:
 # retrieves past context, extracts structured signals & generates a reply via LLM,
 # saves the observation and its dense vector, and routes to episode / ambiguity / candidate layer.
-def process_input(user_message: str, conversation: list = None, model_tier: str = "balanced") -> dict:
+def process_input(
+    user_message: str,
+    conversation: list = None,
+    model_tier: str = "balanced",
+    pre_extracted: dict | None = None,
+) -> dict:
     t_total_start = time.perf_counter()
-    preset = _extractor.resolve_preset(model_tier)
 
     # ── Step 0: Context Retrieval ─────────────────────────────────────────
     print("[processor] Retrieving contextual memory for message...")
@@ -156,24 +160,55 @@ def process_input(user_message: str, conversation: list = None, model_tier: str 
     formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
     retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
-    # ── Step 1: Extract ───────────────────────────────────────────────────
-    _log(f"[processor] Extracting signals with model tier '{preset['tier']}' ({preset['model']})...")
-    t1 = time.perf_counter()
-    extracted = _extractor.extract(
-        message=user_message,
-        conversation=conversation,
-        retrieved_info=formatted_retrieval,
-        model_tier=preset["tier"],
-    )
-    llm_extraction_ms = (time.perf_counter() - t1) * 1000.0
-    receipt = extracted.pop("model_receipt", None) or {}
-    model_info = _build_model_info(preset, receipt)
-    _log(
-        f"[processor] Groq receipt -> tier={model_info['tier']} | "
-        f"served={model_info['served_model']} | id={model_info['completion_id']} | "
-        f"tokens={model_info['total_tokens']} | verified={model_info['verified']}"
-    )
-    _log(f"[processor] Extracted : {extracted}")
+    # ── Step 1: Extract (or use host-LLM supplied signals) ────────────────
+    if pre_extracted is not None:
+        extracted = {
+            "topics": list(pre_extracted.get("topics") or []),
+            "entities": list(pre_extracted.get("entities") or []),
+            "remove_entities": list(pre_extracted.get("remove_entities") or []),
+            "intent": str(pre_extracted.get("intent") or "statement"),
+            "summary": str(pre_extracted.get("summary") or ""),
+            "response": str(pre_extracted.get("response") or ""),
+            "takeaway": str(pre_extracted.get("takeaway") or ""),
+        }
+        llm_extraction_ms = 0.0
+        host_name = str(pre_extracted.get("source_model") or "host-llm")
+        model_info = {
+            "tier": "external",
+            "label": "Host LLM",
+            "reasoning_level": "External",
+            "requested_model": host_name,
+            "served_model": host_name,
+            "completion_id": None,
+            "system_fingerprint": None,
+            "reasoning_effort": "external",
+            "fallback_used": False,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "verified": True,
+            "error": None,
+        }
+        _log(f"[processor] Using host-LLM extracted signals ({host_name}): {extracted}")
+    else:
+        preset = _extractor.resolve_preset(model_tier)
+        _log(f"[processor] Extracting signals with model tier '{preset['tier']}' ({preset['model']})...")
+        t1 = time.perf_counter()
+        extracted = _extractor.extract(
+            message=user_message,
+            conversation=conversation,
+            retrieved_info=formatted_retrieval,
+            model_tier=preset["tier"],
+        )
+        llm_extraction_ms = (time.perf_counter() - t1) * 1000.0
+        receipt = extracted.pop("model_receipt", None) or {}
+        model_info = _build_model_info(preset, receipt)
+        _log(
+            f"[processor] Groq receipt -> tier={model_info['tier']} | "
+            f"served={model_info['served_model']} | id={model_info['completion_id']} | "
+            f"tokens={model_info['total_tokens']} | verified={model_info['verified']}"
+        )
+        _log(f"[processor] Extracted : {extracted}")
 
     # ── Step 2: Check if observation worthy and build if needed ───────────
     intent_norm = (extracted.get("intent") or "").strip().lower()
@@ -511,3 +546,32 @@ def confirm_ambiguous_match(
         "candidate": cand_result.get("candidate"),
         "decision_log": log_entry,
     }
+
+
+def ingest_observation(
+    text: str,
+    topics: list[str] | None = None,
+    entities: list[str] | None = None,
+    intent: str = "statement",
+    remove_entities: list[str] | None = None,
+    summary: str = "",
+    takeaway: str = "",
+    conversation: list | None = None,
+    source_model: str = "mcp-host",
+) -> dict:
+    """Ingest pre-extracted signals from a host LLM (Claude/Gemini/ChatGPT) through JAMES."""
+    pre_extracted = {
+        "topics": topics or [],
+        "entities": entities or [],
+        "remove_entities": remove_entities or [],
+        "intent": intent or "statement",
+        "summary": summary or "",
+        "response": "",
+        "takeaway": takeaway or "",
+        "source_model": source_model,
+    }
+    return process_input(
+        user_message=text,
+        conversation=conversation,
+        pre_extracted=pre_extracted,
+    )

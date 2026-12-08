@@ -191,9 +191,9 @@ def evaluate_episode_match(
     high_threshold: float = 0.50,
     low_threshold: float = 0.35,
     min_margin: float = 0.08,
-    w_dense: float = 0.70,
-    w_entity: float = 0.20,
-    w_topic: float = 0.10,
+    w_dense: float = 0.65,
+    w_entity: float = 0.12,
+    w_topic: float = 0.23,
     max_total_bonus: float = 0.08,
     disjoint_cap: float = 0.45,
     narrative_override: float = 0.58,
@@ -311,6 +311,10 @@ def evaluate_episode_match(
         entity_conflict = has_conflicting_entities(obs_entities, ep_participants, ignore_generic_entities=True)
         if entity_conflict and not obs_remove_entities and narrative_sim < narrative_override:
             score = min(score, disjoint_cap)
+
+        # Never auto-match across unrelated domains solely because a person/entity overlaps
+        if obs_topics and ep_topics and topic_jaccard == 0.0 and dense_sim < 0.55:
+            score = min(score, 0.44)
 
         evaluations.append({
             "episode_id": episode.get("episode_id"),

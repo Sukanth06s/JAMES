@@ -7,3 +7,4 @@ numpy>=1.26.0
 groq>=0.15.0
 python-dotenv>=1.0.0
 psycopg[binary]>=3.2.0
+mcp>=1.2.0,<2
