@@ -48,9 +48,19 @@ from mcp.server.transport_security import TransportSecuritySettings  # noqa: E40
 with contextlib.redirect_stdout(sys.stderr):
     from config import MEMORY_PATH
     from core.embeddings import remove_observation_vector, store_observation_vector
+    from core.episode import merge_episodes, move_observation_to_episode, split_episode
     from core.processor import confirm_ambiguous_match, ingest_observation
-    from core.retrieval import format_retrieved_context_for_prompt, retrieve_context
+    from core.registry import register_alias
+    from core.retrieval import format_retrieved_context_for_prompt, prepare_query, retrieve_context
     from core.security import has_sensitive_data
+    from core.stable_memory import (
+        derive_stable_memory_from_observation,
+        forget_stable_memory,
+        list_stable_memory,
+        pin_stable_memory,
+        remove_stable_memory_for_obs,
+        retrieve_stable_memory,
+    )
     from storage.db import (
         delete_observation,
         get_current_user_id,
@@ -147,16 +157,27 @@ def james_recall(
         include_history: Set True to also include superseded/outdated observations in context.
     """
     with contextlib.redirect_stdout(sys.stderr):
+        pq = prepare_query(query)
         retrieved = retrieve_context(
             query_or_message=query,
             top_k_episodes=top_k_episodes,
             top_k_observations=top_k_observations,
         )
-        formatted = format_retrieved_context_for_prompt(retrieved, include_history=include_history)
+        stable_matches = retrieve_stable_memory(
+            query_tokens=pq.get("tokens", set()),
+            query_vec=pq.get("vector"),
+            top_k=4,
+        )
+        formatted = format_retrieved_context_for_prompt(
+            retrieved,
+            include_history=include_history,
+            stable_items=stable_matches,
+        )
 
     return {
         "context": formatted,
         "matches": retrieved,
+        "stable_memory": stable_matches,
     }
 
 
@@ -319,18 +340,20 @@ def james_remember(
 
 @mcp.tool()
 def james_forget(obs_id: str) -> dict:
-    """Delete an observation from JAMES memory and remove its vector and episode/candidate links.
+    """Delete an observation from JAMES memory and remove its vector, episode/candidate links, and derived stable memory.
 
     When to call: Call when the user asks to delete a memory, or to clean up an incorrect entry.
     """
     with contextlib.redirect_stdout(sys.stderr):
         deleted = delete_observation(obs_id)
+        stable_removed = remove_stable_memory_for_obs(obs_id)
         if deleted:
             remove_observation_vector(obs_id)
 
     return {
         "status": "deleted" if deleted else "not_found",
         "obs_id": obs_id,
+        "stable_memory_updated": stable_removed,
     }
 
 
@@ -372,6 +395,7 @@ def james_edit(
                 topics=obs.get("topics", []),
                 entities=obs.get("entities", []),
             )
+            derive_stable_memory_from_observation(obs, routing_status="matched")
 
     return {"status": "updated", "observation": obs}
 
@@ -419,6 +443,81 @@ def james_list_episodes() -> list[dict]:
         }
         for ep in episodes
     ]
+
+
+@mcp.tool()
+def james_merge_episodes(target_episode_id: str, source_episode_id: str) -> dict:
+    """Merge two duplicate or closely related episodes into target_episode_id and remove source_episode_id.
+
+    When to call: Call when two episodes represent the same project/context and should be combined.
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        merged = merge_episodes(target_episode_id=target_episode_id, source_episode_id=source_episode_id)
+    if merged is None:
+        return {"status": "error", "error": "Could not merge episodes (check IDs are distinct and exist)."}
+    return {"status": "merged", "episode": merged}
+
+
+@mcp.tool()
+def james_split_episode(episode_id: str, obs_ids: list[str], new_title: str = "") -> dict:
+    """Split selected observation IDs out of an over-merged episode into a separate new episode.
+
+    When to call: Call when unrelated observations were merged into one episode and should be separated.
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        res = split_episode(episode_id=episode_id, obs_ids=obs_ids, new_title=new_title)
+    return {"status": "split", **res}
+
+
+@mcp.tool()
+def james_move_observation(obs_id: str, target_episode_id: str) -> dict:
+    """Move an existing observation from its current episode or candidate into target_episode_id.
+
+    When to call: Call to reassign a misplaced observation to the right episode.
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        res = move_observation_to_episode(obs_id=obs_id, target_episode_id=target_episode_id)
+    return {"status": "moved", **res}
+
+
+@mcp.tool()
+def james_stable_memory(
+    action: str = "list",
+    item_id: str = "",
+    text: str = "",
+    category: str = "fact",
+    entities: list[str] | None = None,
+    attribute: str = "",
+    alias_from: str = "",
+    alias_to: str = "",
+) -> dict:
+    """Inspect or curate derived Stable User Memory (durable facts, preferences, goals) and canonical aliases.
+
+    Args:
+        action: "list" | "pin" | "forget" | "alias"
+        item_id: Required when action="forget" (sm_... ID from list).
+        text: Required when action="pin".
+        category: "fact" | "preference" | "goal" | "person" | "interest" (for pin).
+        entities: Optional entities for action="pin".
+        attribute: Optional attribute key for action="pin".
+        alias_from: Shorthand term when action="alias" (e.g. "k8s").
+        alias_to: Canonical term when action="alias" (e.g. "kubernetes").
+    """
+    act = (action or "list").strip().lower()
+    with contextlib.redirect_stdout(sys.stderr):
+        if act == "list":
+            items = list_stable_memory(include_inactive=False)
+            return {"status": "ok", "count": len(items), "items": items}
+        if act == "pin":
+            item = pin_stable_memory(text=text, category=category, entities=entities, attribute=attribute)
+            return {"status": "pinned", "item": item}
+        if act == "forget":
+            ok = forget_stable_memory(item_id=item_id)
+            return {"status": "deleted" if ok else "not_found", "item_id": item_id}
+        if act == "alias":
+            aliases = register_alias(alias=alias_from, canonical=alias_to)
+            return {"status": "alias_saved", "aliases": aliases}
+    return {"status": "error", "error": f"Unknown action '{action}'. Use list, pin, forget, or alias."}
 
 
 @mcp.tool()
@@ -948,9 +1047,37 @@ async def _handle_revoke_tenant(request):
         return JSONResponse({"error": str(e)}, status_code=400)
 
 
+def _redact_query_tokens_in_msg(msg: str) -> str:
+    return re.sub(r"((?:token|access_token)=)[^\s&\"]+", r"\1[REDACTED]", msg, flags=re.IGNORECASE)
+
+
+class _RedactQueryTokenFilter(logging.Filter):
+    """Ensure ?token= / ?access_token= query params never appear in Uvicorn/HTTP access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            cleaned = _redact_query_tokens_in_msg(rendered)
+            if cleaned != rendered:
+                record.msg = cleaned
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+def _install_access_log_redaction() -> None:
+    flt = _RedactQueryTokenFilter()
+    for name in ("uvicorn.access", "uvicorn", "uvicorn.error", ""):
+        lgr = logging.getLogger(name)
+        if not any(isinstance(f, _RedactQueryTokenFilter) for f in lgr.filters):
+            lgr.addFilter(flt)
+
+
 def build_http_app():
     global _ACTIVE_TRANSPORT
     _ACTIVE_TRANSPORT = "mcp-http"
+    _install_access_log_redaction()
     starlette_app = mcp.streamable_http_app()
     starlette_app.add_route("/", _handle_setup_page, methods=["GET"])
     starlette_app.add_route("/health", _handle_health, methods=["GET"])

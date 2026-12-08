@@ -33,6 +33,7 @@ def _log(msg: str) -> None:
 from core.observation import create_observation
 from core.attributes import infer_observation_attribute, is_uncertain_borderline_statement
 from core.security import has_sensitive_data, redact_sensitive_text
+from core.stable_memory import derive_stable_memory_from_observation, sync_stable_memory_on_supersede
 from core.episode import evaluate_episode_match, update_episode_with_observation
 from core.retrieval import retrieve_context, format_retrieved_context_for_prompt, is_inquiry_intent
 from core.embeddings import store_observation_vector
@@ -581,6 +582,13 @@ def process_input(
                         print(f"[processor] Stored in candidate memory: {candidate_obj['candidate_id']}")
 
             shadow_fast = evaluate_fast_promotion_shadow(observation)
+            if superseded_ids:
+                sync_stable_memory_on_supersede(superseded_ids)
+            stable_item = derive_stable_memory_from_observation(
+                observation,
+                routing_status=status,
+                episode=matched_or_new_episode,
+            )
             target_obj = matched_or_new_episode or pending_episode or pending_candidate or candidate_obj
             decision_log = {
                 "log_id": generate_id("log"),
@@ -642,6 +650,7 @@ def process_input(
             "pending_candidate": pending_candidate,
             "match_score": match_score,
             "decision_log": decision_log,
+            "stable_memory": locals().get("stable_item"),
             "timings": timing_entry,
             "model_info": model_info,
             "extracted": extracted,
@@ -678,13 +687,16 @@ def confirm_ambiguous_match(
                 return {"status": "matched", "episode": ep, "candidate": None, "decision_log": None, "idempotent": True}
             updated = update_episode_with_observation(ep, obs)
             update_episode(updated)
-            _supersede_conflicting_observations(
+            sup_ids = _supersede_conflicting_observations(
                 updated,
                 obs,
                 remove_entities=(obs.get("metadata") or {}).get("remove_entities"),
                 attribute=(obs.get("metadata") or {}).get("attribute", ""),
                 intent=obs.get("intent", ""),
             )
+            if sup_ids:
+                sync_stable_memory_on_supersede(sup_ids)
+            derive_stable_memory_from_observation(obs, routing_status="matched", episode=updated)
             log_entry = {
                 "log_id": generate_id("log"),
                 "timestamp": get_current_time(),

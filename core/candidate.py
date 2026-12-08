@@ -25,7 +25,9 @@ from core.retrieval import (
 SIMILARITY_THRESHOLD = 0.44
 CANDIDATE_LOW_THRESHOLD = 0.35
 CANDIDATE_DISJOINT_CAP = 0.38
+CAND_CROSS_DOMAIN_CAP = 0.34
 MIN_OBSERVATIONS_FOR_EPISODE = 3
+MIN_PROMOTION_COHERENCE = 0.25
 # Reviewer A & B consensus: keep 1-obs fast promotion DISABLED (shadow telemetry only)
 ENABLE_FAST_EPISODE_PROMOTION = False
 
@@ -132,6 +134,11 @@ def calculate_score(
     entity_conflict = has_conflicting_entities(obs_entities, cand_participants, ignore_generic_entities=True)
     if entity_conflict and not obs_remove_entities and narrative_sim < 0.58:
         score = min(score, disjoint_cap)
+
+    # Wave 2 cross-domain guard: prevent completely unrelated candidate topics from triggering
+    # unnecessary candidate-level ambiguity prompts when narrative overlap is weak.
+    if obs_topics and cand_topics and topic_jaccard == 0.0 and dense_sim < 0.45 and not obs_remove_entities:
+        score = min(score, CAND_CROSS_DOMAIN_CAP)
 
     return score
 
@@ -242,7 +249,48 @@ def find_matching_candidate(observation, candidates):
 
 # ── Candidate promotion & pruning ────────────────────────
 
-# Promotes a candidate into a permanent episode once it accumulates enough observations,
+def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool, float]:
+    """Wave 2 promotion validation: ensure member observations form a coherent cluster
+    (via shared topics/entities or >= MIN_PROMOTION_COHERENCE mean pairwise vector similarity).
+    """
+    if len(candidate_observations) < 2:
+        return True, 1.0
+
+    vecs = []
+    for obs in candidate_observations:
+        v = get_observation_vector(obs.get("id", ""))
+        if v is None:
+            rep = f"{obs.get('text', '')} {' '.join(obs.get('topics', []))} {' '.join(obs.get('entities', []))}".strip()
+            v = embed_text(rep)
+        if v is not None:
+            vecs.append(v)
+
+    pair_sims: list[float] = []
+    for i in range(len(vecs)):
+        for j in range(i + 1, len(vecs)):
+            pair_sims.append(dense_vector_similarity(vecs[i], vecs[j]))
+
+    mean_sim = round(sum(pair_sims) / len(pair_sims), 4) if pair_sims else 0.0
+
+    # Check if at least two observations share a normalized non-empty topic or specific entity
+    shared_pair = False
+    for i in range(len(candidate_observations)):
+        ti = {str(t).strip().lower() for t in (candidate_observations[i].get("topics") or []) if str(t).strip()}
+        ei = {str(e).strip().lower() for e in (candidate_observations[i].get("entities") or []) if str(e).strip()}
+        for j in range(i + 1, len(candidate_observations)):
+            tj = {str(t).strip().lower() for t in (candidate_observations[j].get("topics") or []) if str(t).strip()}
+            ej = {str(e).strip().lower() for e in (candidate_observations[j].get("entities") or []) if str(e).strip()}
+            if (ti & tj) or (ei & ej):
+                shared_pair = True
+                break
+        if shared_pair:
+            break
+
+    is_coherent = bool(shared_pair or mean_sim >= MIN_PROMOTION_COHERENCE)
+    return is_coherent, mean_sim
+
+
+# Promotes a candidate into a permanent episode once it accumulates enough coherent observations,
 # generating a concise title from its top topics.
 def promote_candidate(candidate):
     observations = load_all_observations()
@@ -253,16 +301,24 @@ def promote_candidate(candidate):
         for observation in observations
         if observation.get("id") in observation_ids and is_observation_eligible(observation)
     ]
-    if not candidate_observations:
+    if len(candidate_observations) < MIN_OBSERVATIONS_FOR_EPISODE:
+        return None
+
+    coherent, coherence_score = check_candidate_coherence(candidate_observations)
+    if not coherent:
+        print(f"[candidate] Deferring promotion of {candidate.get('candidate_id')}: coherence={coherence_score:.4f} < {MIN_PROMOTION_COHERENCE}")
         return None
 
     episode = create_episode(candidate_observations[0])
     for observation in candidate_observations[1:]:
         episode = update_episode_with_observation(episode, observation)
 
-    # Keep promoted episode title concise (top 2 core topics)
+    # Keep promoted episode title anchored to top 2 core topics
     if episode.get("topics"):
         episode["title"] = " / ".join(episode["topics"][:2])
+    ep_meta = episode.setdefault("metadata", {})
+    ep_meta["coherence_score"] = coherence_score
+    ep_meta["promotion_obs_count"] = len(candidate_observations)
 
     append_episode(episode)
     delete_candidate(candidate["candidate_id"])

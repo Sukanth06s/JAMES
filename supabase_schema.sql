@@ -97,5 +97,10 @@ create table if not exists user_profiles (
     interests jsonb not null default '[]'::jsonb,
     goals jsonb not null default '[]'::jsonb,
     preferences jsonb not null default '[]'::jsonb,
-    important_people jsonb not null default '[]'::jsonb
+    important_people jsonb not null default '[]'::jsonb,
+    facts jsonb not null default '[]'::jsonb,
+    aliases jsonb not null default '{}'::jsonb
 );
+
+alter table user_profiles add column if not exists facts jsonb not null default '[]'::jsonb;
+alter table user_profiles add column if not exists aliases jsonb not null default '{}'::jsonb;

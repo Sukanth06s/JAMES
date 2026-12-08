@@ -155,10 +155,14 @@ def ensure_pg_schema() -> tuple[bool, str | None]:
                     interests jsonb not null default '[]'::jsonb,
                     goals jsonb not null default '[]'::jsonb,
                     preferences jsonb not null default '[]'::jsonb,
-                    important_people jsonb not null default '[]'::jsonb
+                    important_people jsonb not null default '[]'::jsonb,
+                    facts jsonb not null default '[]'::jsonb,
+                    aliases jsonb not null default '{}'::jsonb
                 );
                 """
             )
+            conn.execute("alter table user_profiles add column if not exists facts jsonb not null default '[]'::jsonb;")
+            conn.execute("alter table user_profiles add column if not exists aliases jsonb not null default '{}'::jsonb;")
             conn.execute(
                 """
                 create table if not exists id_counters (
@@ -299,14 +303,21 @@ def load_user_profile() -> dict:
         "goals": [],
         "preferences": [],
         "important_people": [],
+        "facts": [],
+        "aliases": {},
     }
     if not is_postgres_enabled():
-        return load_json(USER_PROFILE_FILE, default=default_profile)
+        data = load_json(USER_PROFILE_FILE, default=default_profile)
+        if isinstance(data, dict):
+            for k, v in default_profile.items():
+                data.setdefault(k, list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
+            return data
+        return default_profile
 
     uid = get_current_user_id()
     with _get_pg_conn() as conn:
         row = conn.execute(
-            "SELECT name, interests, goals, preferences, important_people "
+            "SELECT name, interests, goals, preferences, important_people, facts, aliases "
             "FROM user_profiles WHERE user_id = %s",
             (uid,),
         ).fetchone()
@@ -318,6 +329,8 @@ def load_user_profile() -> dict:
             "goals": row[2] or [],
             "preferences": row[3] or [],
             "important_people": row[4] or [],
+            "facts": row[5] or [],
+            "aliases": row[6] or {},
         }
 
 
@@ -330,14 +343,16 @@ def save_user_profile(profile: dict):
     with _get_pg_conn() as conn:
         conn.execute(
             """
-            INSERT INTO user_profiles (user_id, name, interests, goals, preferences, important_people)
-            VALUES (%s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
+            INSERT INTO user_profiles (user_id, name, interests, goals, preferences, important_people, facts, aliases)
+            VALUES (%s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
             ON CONFLICT (user_id) DO UPDATE SET
                 name = EXCLUDED.name,
                 interests = EXCLUDED.interests,
                 goals = EXCLUDED.goals,
                 preferences = EXCLUDED.preferences,
-                important_people = EXCLUDED.important_people
+                important_people = EXCLUDED.important_people,
+                facts = EXCLUDED.facts,
+                aliases = EXCLUDED.aliases
             """,
             (
                 uid,
@@ -346,6 +361,8 @@ def save_user_profile(profile: dict):
                 _json_param(profile.get("goals", [])),
                 _json_param(profile.get("preferences", [])),
                 _json_param(profile.get("important_people", [])),
+                _json_param(profile.get("facts", [])),
+                _json_param(profile.get("aliases", {})),
             ),
         )
 
@@ -998,6 +1015,8 @@ def clear_all_memory():
                 "goals": [],
                 "preferences": [],
                 "important_people": [],
+                "facts": [],
+                "aliases": {},
             })
             vec_path = _user_local_path(VECTORS_FILE)
             if os.path.exists(vec_path):

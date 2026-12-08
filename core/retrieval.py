@@ -19,6 +19,7 @@ import re
 from typing import List, Dict, Any, Optional, Set, Iterable
 from storage.db import load_all_episodes, load_all_observations
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
+from core.registry import canonicalize_term, get_active_aliases
 
 
 _STOP_WORDS = {
@@ -57,12 +58,18 @@ def append_unique_ci(target: List[str], items: Optional[Iterable[Any]]) -> None:
             target.append(item)
 
 
-# Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens.
+# Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens,
+# and normalizing common canonical aliases (e.g. k8s -> kubernetes, pg -> postgres).
 def tokenize(text: str) -> Set[str]:
     if not text:
         return set()
+    aliases = get_active_aliases()
     raw = re.findall(r"[a-zA-Z0-9]+", text.lower())
-    return {t for t in raw if len(t) > 1 and not t.isdigit() and t not in _STOP_WORDS}
+    return {
+        canonicalize_term(t, aliases)
+        for t in raw
+        if len(t) > 1 and not t.isdigit() and t not in _STOP_WORDS
+    }
 
 
 # Computes exact Jaccard similarity |A ∩ B| / |A ∪ B| on two collections of strings (case-insensitive).
@@ -493,16 +500,27 @@ def retrieve_context(
     return results[:max(top_k_episodes + 1, len(results))]
 
 
-# Formats retrieved episodes and observations into a readable text block for injection into the LLM prompt.
+# Formats retrieved stable memory, episodes, and observations into a readable text block.
 def format_retrieved_context_for_prompt(
     retrieved_context: List[Dict[str, Any]],
     include_history: bool = False,
+    stable_items: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
-    if not retrieved_context:
+    if not retrieved_context and not stable_items:
         return "None"
 
     lines = []
-    for ep in retrieved_context:
+    if stable_items:
+        lines.append("Stable User Memory (durable facts & preferences):")
+        for item in stable_items:
+            cat = item.get("category", "fact")
+            txt = str(item.get("text") or "").strip()
+            sid = item.get("id", "")
+            pin_tag = " [pinned]" if item.get("pinned") else ""
+            lines.append(f"  - [{sid} | {cat}{pin_tag}] \"{txt}\"")
+        lines.append("")
+
+    for ep in (retrieved_context or []):
         title = ep.get("title", "Untitled Context")
         ep_id = ep.get("episode_id", "")
         topics = ", ".join(ep.get("topics", [])) or "None"
