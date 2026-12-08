@@ -38,7 +38,16 @@ The setup script (`deploy/setup_gce_ubuntu.sh`):
 - Configures `ufw` to allow `OpenSSH`, `80/tcp`, and `443/tcp`.
 - Installs `/etc/systemd/system/james-mcp.service` and `/etc/caddy/Caddyfile`, then starts both services.
 
-*(Optional)* If you want to provide a custom server encryption secret (`JAMES_SERVER_SECRET`) or env overrides, put them in `/opt/james/.env` (`chmod 600 /opt/james/.env`, `chown james:james /opt/james/.env`) and restart `james-mcp`. Never commit `.env` or `memory/` files to Git.
+*(Required for Auth-gated Setup UI)* Configure your dedicated Auth-only Supabase project and server secret in `/opt/james/.env` (`chmod 600 /opt/james/.env`, `chown james:james /opt/james/.env`), then restart `james-mcp`. Never commit `.env` or `memory/` files to Git:
+
+```env
+SUPABASE_URL=https://YOUR_AUTH_PROJECT_REF.supabase.co
+SUPABASE_ANON_KEY=eyJhbGciOi...your_auth_project_anon_key...
+ALLOWED_EMAILS=you@example.com
+JAMES_SERVER_SECRET=replace_with_64_hex_chars
+```
+
+Notice that `DATABASE_URL` is **not** set here — the Auth Supabase project only verifies login accounts (`SUPABASE_URL` + `SUPABASE_ANON_KEY`), never stores any memories.
 
 ---
 
@@ -52,7 +61,7 @@ curl -s https://34.58.153.90.sslip.io/health
 
 Expected `/health` JSON:
 ```json
-{"status":"ok","service":"JAMES MCP","memory_dir_writable":true,"latency_ms":0.15}
+{"status":"ok","service":"JAMES MCP","auth_configured":true,"memory_dir_writable":true,"latency_ms":0.15}
 ```
 
 Live logs:
@@ -63,14 +72,14 @@ sudo journalctl -u caddy -f
 
 ---
 
-## 4. Generate Isolated Tokens & Connect Gemini / ChatGPT
+## 4. Sign In, Generate Isolated Tokens & Connect Gemini / ChatGPT
 
-1. Open **`https://34.58.153.90.sslip.io/`** in your browser.
+1. Open **`https://34.58.153.90.sslip.io/`** in your browser and sign in with an invited account from your Auth-only Supabase project (Email + Password or 6-digit Email OTP / Magic Link).
 2. Create a profile for **Gemini** (e.g. label `gemini`) and choose either:
    - **Private isolated store on JAMES server** (`/opt/james/memory/users/<user_id>/`), or
-   - **My own PostgreSQL + pgvector** (paste a Supabase or Neon `DATABASE_URL`).
+   - **My own PostgreSQL + pgvector** (paste a separate memory Supabase/Neon `DATABASE_URL`).
 3. Copy the generated URL (`https://34.58.153.90.sslip.io/mcp?token=jm_...`) or Bearer token.
-4. Repeat with label `chatgpt` if you want ChatGPT and Gemini completely separate — or paste the **same** token into both to share one cross-model memory store.
+4. Repeat with label `chatgpt` if you want ChatGPT and Gemini completely separate — or paste the **same** token into both to share one cross-model memory store. You can revoke any token anytime from the **My MCP Endpoints** list.
 
 ### Connect Gemini App
 - **Settings → Connectors → `+ Custom`** → paste `https://34.58.153.90.sslip.io/mcp?token=<gemini_token>`.

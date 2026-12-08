@@ -63,7 +63,15 @@ with contextlib.redirect_stdout(sys.stderr):
         set_current_user_id,
         update_observation,
     )
-    from storage.tenants import create_tenant, has_any_tenants, resolve_token
+    from storage.auth import (
+        AuthError,
+        is_supabase_auth_enabled,
+        login_user,
+        send_login_otp,
+        verify_access_token,
+        verify_login_otp,
+    )
+    from storage.tenants import create_tenant, list_tenants_for_owner, resolve_token, revoke_tenant
 
 _LOCAL_USER_ID = (os.getenv("JAMES_USER_ID") or "default").strip() or "default"
 set_current_user_id(_LOCAL_USER_ID)
@@ -426,55 +434,296 @@ _SETUP_HTML = """<!doctype html>
   <title>JAMES MCP Setup</title>
   <style>
     body{font-family:system-ui,-apple-system,sans-serif;background:#f4faf6;color:#122b1e;margin:0;padding:32px 16px}
-    .card{max-width:540px;margin:0 auto;background:#fff;border:1px solid #d4e8dc;border-radius:16px;padding:28px;box-shadow:0 10px 28px rgba(15,80,45,.06)}
-    h1{margin:0 0 6px;font-size:1.35rem} p{margin:0 0 18px;color:#4a6658;font-size:.92rem}
+    .card{max-width:580px;margin:0 auto 20px;background:#fff;border:1px solid #d4e8dc;border-radius:16px;padding:28px;box-shadow:0 10px 28px rgba(15,80,45,.06)}
+    h1{margin:0 0 6px;font-size:1.35rem}
+    h2{margin:0 0 10px;font-size:1.05rem}
+    p{margin:0 0 16px;color:#4a6658;font-size:.92rem;line-height:1.45}
     label{display:block;font-weight:600;font-size:.86rem;margin:14px 0 6px}
     input,select{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #c4ddd0;border-radius:10px;font-size:.94rem}
-    button{margin-top:18px;width:100%;padding:11px;border:0;border-radius:10px;background:#0f8a58;color:#fff;font-weight:600;font-size:.96rem;cursor:pointer}
+    button{margin-top:16px;width:100%;padding:11px;border:0;border-radius:10px;background:#0f8a58;color:#fff;font-weight:600;font-size:.95rem;cursor:pointer}
     button:hover{background:#0b7349}
-    .box{margin-top:18px;padding:14px;border-radius:10px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.86rem;word-break:break-all;display:none}
+    button:disabled{opacity:.6;cursor:not-allowed}
+    .btn-secondary{background:#eef6f1;color:#12442c;border:1px solid #c4ddd0}
+    .btn-secondary:hover{background:#dff0e6}
+    .btn-danger{width:auto;margin-top:0;padding:6px 12px;font-size:.8rem;background:#fef2f2;color:#b91c1c;border:1px solid #fecaca}
+    .btn-danger:hover{background:#fee2e2}
+    .tabs{display:flex;gap:8px;margin-bottom:14px}
+    .tab{margin-top:0;flex:1;padding:9px;background:#eef6f1;color:#355947;border:1px solid #d4e8dc}
+    .tab.active{background:#0f8a58;color:#fff;border-color:#0f8a58}
+    .topbar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid #e5f0ea}
+    .badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.82rem;color:#0f6c45;font-weight:600}
+    .btn-link{width:auto;margin-top:0;padding:6px 12px;font-size:.84rem;background:#f4faf6;color:#355947;border:1px solid #c4ddd0}
+    .btn-link:hover{background:#e6f2eb}
+    .box{margin-top:16px;padding:14px;border-radius:10px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.86rem;word-break:break-all;display:none}
+    .ok{margin-top:12px;padding:10px;border-radius:8px;background:#eef8f2;border:1px solid #bfe3cd;color:#0f6c45;font-size:.86rem;display:none}
     .err{margin-top:12px;padding:10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:.86rem;display:none}
+    .warn{padding:14px;border-radius:10px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:.88rem;line-height:1.45}
+    .token-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid #e1efe7;border-radius:10px;margin-top:10px;font-size:.86rem}
+    .muted{color:#5e796b;font-size:.82rem}
     code{background:#e5f2ea;padding:2px 6px;border-radius:5px}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>JAMES Persistent Memory — Setup</h1>
-    <p>Create an isolated MCP endpoint for Gemini, ChatGPT, or shared cross-model memory.</p>
-    <label>Profile / Assistant Label</label>
-    <input id="label" placeholder="e.g. gemini, chatgpt, or my-shared-brain" value="gemini" />
-    <label>Where should your memories be stored?</label>
-    <select id="mode" onchange="document.getElementById('dbWrap').style.display=this.value==='postgres'?'block':'none'">
-      <option value="local">Private isolated store on JAMES server (Zero setup)</option>
-      <option value="postgres">My own PostgreSQL + pgvector (Supabase / Neon)</option>
-    </select>
-    <div id="dbWrap" style="display:none">
-      <label>Your PostgreSQL Connection String (DATABASE_URL)</label>
-      <input id="dburl" type="password" placeholder="postgresql://postgres:...@.../postgres?sslmode=require" />
+    <p>Invite-only access. Sign in with an approved account to generate or revoke your isolated MCP URLs.</p>
+
+    <div id="unconfigured" class="warn" style="display:none">
+      <b>Authentication is not configured yet.</b><br/>
+      The server admin must set <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> (from the Auth-only Supabase project) in the environment and restart <code>james-mcp</code>.
     </div>
-    <button onclick="createTenant()">Generate My MCP URL &amp; Token</button>
-    <div id="err" class="err"></div>
-    <div id="out" class="box"></div>
+
+    <div id="authGate" style="display:none">
+      <div class="tabs">
+        <button id="tabPass" type="button" class="tab active" onclick="switchAuthTab('password')">Email &amp; Password</button>
+        <button id="tabOtp" type="button" class="tab" onclick="switchAuthTab('otp')">Email Code / Link</button>
+      </div>
+
+      <div id="passPanel">
+        <label>Email</label>
+        <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="email" />
+        <label>Password</label>
+        <input id="loginPassword" type="password" placeholder="••••••••" autocomplete="current-password" />
+        <button type="button" onclick="signInPassword()">Sign In</button>
+      </div>
+
+      <div id="otpPanel" style="display:none">
+        <label>Email</label>
+        <input id="otpEmail" type="email" placeholder="you@example.com" autocomplete="email" />
+        <button type="button" class="btn-secondary" onclick="sendOtp()">Send Sign-In Code / Magic Link</button>
+        <div id="otpCodeWrap" style="display:none">
+          <label>6-Digit Verification Code</label>
+          <input id="otpCode" placeholder="123456" inputmode="numeric" />
+          <button type="button" onclick="verifyOtp()">Verify Code &amp; Sign In</button>
+        </div>
+      </div>
+
+      <div id="authOk" class="ok"></div>
+      <div id="authErr" class="err"></div>
+    </div>
+
+    <div id="appPanel" style="display:none">
+      <div class="topbar">
+        <span class="badge" id="userBadge">Signed in</span>
+        <button type="button" class="btn-link" onclick="signOut()">Sign Out</button>
+      </div>
+
+      <label>Profile / Assistant Label</label>
+      <input id="label" placeholder="e.g. gemini, chatgpt, or my-shared-brain" value="gemini" />
+      <label>Where should your memories be stored?</label>
+      <select id="mode" onchange="document.getElementById('dbWrap').style.display=this.value==='postgres'?'block':'none'">
+        <option value="local">Private isolated store on JAMES server (Zero setup)</option>
+        <option value="postgres">My own PostgreSQL + pgvector (Supabase / Neon)</option>
+      </select>
+      <div id="dbWrap" style="display:none">
+        <label>Your Memory PostgreSQL Connection String (DATABASE_URL)</label>
+        <input id="dburl" type="password" placeholder="postgresql://postgres:...@.../postgres?sslmode=require" />
+      </div>
+      <button type="button" onclick="createTenant()">Generate My MCP URL &amp; Token</button>
+      <div id="err" class="err"></div>
+      <div id="out" class="box"></div>
+    </div>
   </div>
+
+  <div id="tokensCard" class="card" style="display:none">
+    <h2>My MCP Endpoints</h2>
+    <p class="muted">Revoking a token immediately disconnects that assistant URL.</p>
+    <div id="tokensList"></div>
+  </div>
+
   <script>
-    async function createTenant(){
-      const err=document.getElementById('err'), out=document.getElementById('out');
-      err.style.display='none'; out.style.display='none';
-      const body={
-        label:document.getElementById('label').value,
-        storage_mode:document.getElementById('mode').value,
-        database_url:document.getElementById('dburl').value
-      };
-      const res=await fetch('/api/tenants/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const data=await res.json().catch(()=>({}));
-      if(!res.ok){err.textContent=data.error||'Failed to create profile';err.style.display='block';return;}
-      const base=window.location.origin;
-      out.innerHTML=`<strong>Ready!</strong><br/><br/>
-        <b>MCP URL (with token):</b><br/><code>${base}/mcp?token=${data.token}</code><br/><br/>
-        <b>Or Base URL + Bearer Token:</b><br/>URL: <code>${base}/mcp</code><br/>Token: <code>${data.token}</code><br/><br/>
-        <b>User ID:</b> <code>${data.user_id}</code> (${data.storage_mode})`;
-      out.style.display='block';
+    const TOKEN_KEY = 'james_sb_access_token';
+    let authToken = sessionStorage.getItem(TOKEN_KEY) || '';
+
+    function showMsg(id, text) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.style.display = text ? 'block' : 'none';
     }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function switchAuthTab(mode) {
+      document.getElementById('passPanel').style.display = mode === 'password' ? 'block' : 'none';
+      document.getElementById('otpPanel').style.display = mode === 'otp' ? 'block' : 'none';
+      document.getElementById('tabPass').classList.toggle('active', mode === 'password');
+      document.getElementById('tabOtp').classList.toggle('active', mode === 'otp');
+      showMsg('authErr', '');
+      showMsg('authOk', '');
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const headers = Object.assign({'Content-Type': 'application/json'}, opts.headers || {});
+      if (authToken) headers['Authorization'] = 'Bearer ' + authToken;
+      const res = await fetch(url, Object.assign({}, opts, {headers}));
+      const data = await res.json().catch(() => ({}));
+      return {res, data};
+    }
+
+    async function boot() {
+      if (window.location.hash && window.location.hash.includes('access_token=')) {
+        const params = new URLSearchParams(window.location.hash.slice(1));
+        const magicTok = params.get('access_token');
+        if (magicTok) {
+          authToken = magicTok;
+          sessionStorage.setItem(TOKEN_KEY, authToken);
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+        }
+      }
+
+      const {data: cfg} = await apiFetch('/api/auth/config', {method: 'GET'});
+      if (!cfg.auth_configured) {
+        document.getElementById('unconfigured').style.display = 'block';
+        return;
+      }
+
+      if (authToken) {
+        const {res, data} = await apiFetch('/api/auth/me', {method: 'GET'});
+        if (res.ok && data.user) {
+          enterApp(data.user);
+          return;
+        }
+        sessionStorage.removeItem(TOKEN_KEY);
+        authToken = '';
+      }
+      document.getElementById('authGate').style.display = 'block';
+    }
+
+    function enterApp(user) {
+      document.getElementById('authGate').style.display = 'none';
+      document.getElementById('appPanel').style.display = 'block';
+      document.getElementById('tokensCard').style.display = 'block';
+      document.getElementById('userBadge').textContent = user.email || user.user_id;
+      loadTokens();
+    }
+
+    function signOut() {
+      sessionStorage.removeItem(TOKEN_KEY);
+      authToken = '';
+      document.getElementById('appPanel').style.display = 'none';
+      document.getElementById('tokensCard').style.display = 'none';
+      document.getElementById('out').style.display = 'none';
+      document.getElementById('authGate').style.display = 'block';
+      showMsg('authErr', '');
+      showMsg('authOk', '');
+    }
+
+    async function signInPassword() {
+      showMsg('authErr', '');
+      showMsg('authOk', '');
+      const email = document.getElementById('loginEmail').value;
+      const password = document.getElementById('loginPassword').value;
+      const {res, data} = await apiFetch('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({email, password}),
+      });
+      if (!res.ok) {
+        showMsg('authErr', data.error || 'Sign-in failed.');
+        return;
+      }
+      authToken = data.token;
+      sessionStorage.setItem(TOKEN_KEY, authToken);
+      enterApp(data.user);
+    }
+
+    async function sendOtp() {
+      showMsg('authErr', '');
+      showMsg('authOk', '');
+      const email = document.getElementById('otpEmail').value;
+      const {res, data} = await apiFetch('/api/auth/otp/send', {
+        method: 'POST',
+        body: JSON.stringify({email, redirect_to: window.location.origin + '/'}),
+      });
+      if (!res.ok) {
+        showMsg('authErr', data.error || 'Could not send verification code.');
+        return;
+      }
+      document.getElementById('otpCodeWrap').style.display = 'block';
+      showMsg('authOk', data.message || 'Check your email for the code or link.');
+    }
+
+    async function verifyOtp() {
+      showMsg('authErr', '');
+      showMsg('authOk', '');
+      const email = document.getElementById('otpEmail').value;
+      const code = document.getElementById('otpCode').value;
+      const {res, data} = await apiFetch('/api/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({email, code}),
+      });
+      if (!res.ok) {
+        showMsg('authErr', data.error || 'Verification failed.');
+        return;
+      }
+      authToken = data.token;
+      sessionStorage.setItem(TOKEN_KEY, authToken);
+      enterApp(data.user);
+    }
+
+    async function loadTokens() {
+      const listEl = document.getElementById('tokensList');
+      const {res, data} = await apiFetch('/api/tenants', {method: 'GET'});
+      if (res.status === 401) { signOut(); return; }
+      const items = data.tenants || [];
+      if (!items.length) {
+        listEl.innerHTML = '<p class="muted">No MCP tokens generated yet for this account.</p>';
+        return;
+      }
+      listEl.innerHTML = items.map(t => `
+        <div class="token-row">
+          <div>
+            <b>${escapeHtml(t.label)}</b> &middot; <code>${escapeHtml(t.token_preview)}</code>
+            <div class="muted">${escapeHtml(t.user_id)} &middot; ${escapeHtml(t.storage_mode)}${t.revoked ? ' &middot; <b>REVOKED</b>' : ''}</div>
+          </div>
+          ${t.revoked ? '' : `<button type="button" class="btn-danger" onclick="revokeToken('${escapeHtml(t.token_id)}')">Revoke</button>`}
+        </div>
+      `).join('');
+    }
+
+    async function revokeToken(tokenId) {
+      const {res, data} = await apiFetch('/api/tenants/revoke', {
+        method: 'POST',
+        body: JSON.stringify({token_id: tokenId}),
+      });
+      if (res.status === 401) { signOut(); return; }
+      if (!res.ok) {
+        showMsg('err', data.error || 'Could not revoke token');
+        return;
+      }
+      loadTokens();
+    }
+
+    async function createTenant() {
+      showMsg('err', '');
+      document.getElementById('out').style.display = 'none';
+      const body = {
+        label: document.getElementById('label').value,
+        storage_mode: document.getElementById('mode').value,
+        database_url: document.getElementById('dburl').value,
+      };
+      const {res, data} = await apiFetch('/api/tenants/create', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) { signOut(); return; }
+      if (!res.ok) {
+        showMsg('err', data.error || 'Failed to create profile');
+        return;
+      }
+      const base = window.location.origin;
+      const out = document.getElementById('out');
+      out.innerHTML = `<strong>Ready! Copy this URL now (shown once):</strong><br/><br/>
+        <b>MCP URL (with token):</b><br/><code>${escapeHtml(base)}/mcp?token=${escapeHtml(data.token)}</code><br/><br/>
+        <b>Or Base URL + Bearer Token:</b><br/>URL: <code>${escapeHtml(base)}/mcp</code><br/>Token: <code>${escapeHtml(data.token)}</code><br/><br/>
+        <b>User ID:</b> <code>${escapeHtml(data.user_id)}</code> (${escapeHtml(data.storage_mode)})`;
+      out.style.display = 'block';
+      document.getElementById('dburl').value = '';
+      loadTokens();
+    }
+
+    boot();
   </script>
 </body>
 </html>"""
@@ -513,14 +762,17 @@ class _MultiTenantAuthMiddleware:
             token = (qs.get("token") or [""])[0].strip()
 
         tenant = resolve_token(token)
-        if has_any_tenants() and tenant is None:
-            logging.warning("Rejected unauthenticated /mcp request from %s", (scope.get("client") or ["unknown"])[0])
-            await self._send_json(send, 401, {"error": "Unauthorized: invalid or missing token"})
-            return
+        if tenant is None:
+            if os.getenv("JAMES_ALLOW_UNAUTHENTICATED_HTTP") == "1":
+                tenant = {"user_id": _LOCAL_USER_ID, "storage_mode": "local", "database_url": ""}
+            else:
+                logging.warning("Rejected unauthenticated /mcp request from %s", (scope.get("client") or ["unknown"])[0])
+                await self._send_json(send, 401, {"error": "Unauthorized: invalid or missing token"})
+                return
 
-        uid = tenant["user_id"] if tenant else _LOCAL_USER_ID
-        db_url = tenant["database_url"] if tenant else ""
-        logging.info("MCP %s -> tenant=%s mode=%s", scope.get("method"), uid, tenant["storage_mode"] if tenant else "default")
+        uid = tenant["user_id"]
+        db_url = tenant["database_url"]
+        logging.info("MCP %s -> tenant=%s mode=%s", scope.get("method"), uid, tenant.get("storage_mode", "default"))
 
         t_uid = set_current_user_id(uid)
         t_db = set_current_database_url(db_url)
@@ -529,6 +781,21 @@ class _MultiTenantAuthMiddleware:
         finally:
             reset_current_database_url(t_db)
             reset_current_user_id(t_uid)
+
+
+def _get_authenticated_user(request):
+    from starlette.responses import JSONResponse
+    if not is_supabase_auth_enabled():
+        return None, JSONResponse(
+            {"error": "Supabase Auth is not configured on this server (set SUPABASE_URL and SUPABASE_ANON_KEY)."},
+            status_code=503,
+        )
+    auth_header = (request.headers.get("authorization") or "").strip()
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    user = verify_access_token(token)
+    if not user:
+        return None, JSONResponse({"error": "Unauthorized: sign in with an approved account first."}, status_code=401)
+    return user, None
 
 
 async def _handle_setup_page(request):
@@ -547,6 +814,7 @@ async def _handle_health(request):
         {
             "status": "ok" if writable else "degraded",
             "service": "JAMES MCP",
+            "auth_configured": is_supabase_auth_enabled(),
             "memory_dir_writable": writable,
             "latency_ms": latency_ms,
         },
@@ -554,19 +822,101 @@ async def _handle_health(request):
     )
 
 
+async def _handle_auth_config(request):
+    from starlette.responses import JSONResponse
+    return JSONResponse({
+        "auth_configured": is_supabase_auth_enabled(),
+        "mode": "supabase_invite_only",
+    })
+
+
+async def _handle_auth_login(request):
+    from starlette.responses import JSONResponse
+    try:
+        data = await request.json()
+        return JSONResponse(login_user(data.get("email", ""), data.get("password", "")))
+    except AuthError as ae:
+        return JSONResponse({"error": str(ae)}, status_code=ae.status_code)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+async def _handle_auth_otp_send(request):
+    from starlette.responses import JSONResponse
+    try:
+        data = await request.json()
+        return JSONResponse(send_login_otp(data.get("email", ""), redirect_to=data.get("redirect_to")))
+    except AuthError as ae:
+        return JSONResponse({"error": str(ae)}, status_code=ae.status_code)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+async def _handle_auth_otp_verify(request):
+    from starlette.responses import JSONResponse
+    try:
+        data = await request.json()
+        return JSONResponse(verify_login_otp(data.get("email", ""), data.get("code", "")))
+    except AuthError as ae:
+        return JSONResponse({"error": str(ae)}, status_code=ae.status_code)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+async def _handle_auth_me(request):
+    from starlette.responses import JSONResponse
+    user, err = _get_authenticated_user(request)
+    if err is not None:
+        return err
+    return JSONResponse({"user": user})
+
+
+async def _handle_list_tenants(request):
+    from starlette.responses import JSONResponse
+    user, err = _get_authenticated_user(request)
+    if err is not None:
+        return err
+    return JSONResponse({"tenants": list_tenants_for_owner(user["user_id"])})
+
+
 async def _handle_create_tenant(request):
     from starlette.responses import JSONResponse
+    user, err = _get_authenticated_user(request)
+    if err is not None:
+        return err
     try:
         data = await request.json()
         created = create_tenant(
             user_label=data.get("label", "user"),
             storage_mode=data.get("storage_mode", "local"),
             database_url=data.get("database_url", ""),
+            owner_auth_id=user["user_id"],
+            owner_email=user["email"],
         )
-        logging.info("Created tenant user_id=%s mode=%s", created["user_id"], created["storage_mode"])
+        logging.info(
+            "Created tenant user_id=%s mode=%s owner=%s",
+            created["user_id"],
+            created["storage_mode"],
+            user["user_id"],
+        )
         return JSONResponse(created)
     except Exception as e:
         logging.warning("Tenant creation failed: %s", e)
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+async def _handle_revoke_tenant(request):
+    from starlette.responses import JSONResponse
+    user, err = _get_authenticated_user(request)
+    if err is not None:
+        return err
+    try:
+        data = await request.json()
+        ok = revoke_tenant(data.get("token_id", ""), owner_auth_id=user["user_id"])
+        if not ok:
+            return JSONResponse({"error": "Token not found for your account."}, status_code=404)
+        return JSONResponse({"status": "revoked", "token_id": data.get("token_id", "")})
+    except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=400)
 
 
@@ -574,7 +924,14 @@ def build_http_app():
     starlette_app = mcp.streamable_http_app()
     starlette_app.add_route("/", _handle_setup_page, methods=["GET"])
     starlette_app.add_route("/health", _handle_health, methods=["GET"])
+    starlette_app.add_route("/api/auth/config", _handle_auth_config, methods=["GET"])
+    starlette_app.add_route("/api/auth/login", _handle_auth_login, methods=["POST"])
+    starlette_app.add_route("/api/auth/otp/send", _handle_auth_otp_send, methods=["POST"])
+    starlette_app.add_route("/api/auth/otp/verify", _handle_auth_otp_verify, methods=["POST"])
+    starlette_app.add_route("/api/auth/me", _handle_auth_me, methods=["GET"])
+    starlette_app.add_route("/api/tenants", _handle_list_tenants, methods=["GET"])
     starlette_app.add_route("/api/tenants/create", _handle_create_tenant, methods=["POST"])
+    starlette_app.add_route("/api/tenants/revoke", _handle_revoke_tenant, methods=["POST"])
     starlette_app.add_middleware(_MultiTenantAuthMiddleware)
     return starlette_app
 

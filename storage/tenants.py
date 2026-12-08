@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import secrets
+import threading
 from datetime import datetime, timezone
 
 from config import MEMORY_PATH
@@ -26,6 +27,7 @@ from storage.db import (
 
 _TENANTS_FILE = os.path.join(MEMORY_PATH, "_tenants.json")
 _SECRET_FILE = os.path.join(MEMORY_PATH, ".oracle_secret")
+_TENANTS_LOCK = threading.RLock()
 
 
 def _get_machine_secret() -> bytes:
@@ -95,13 +97,17 @@ def has_any_tenants() -> bool:
         return True
     if (os.getenv("JAMES_MCP_TOKEN") or "").strip():
         return True
-    return bool(_load_tenants())
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        return any(not rec.get("revoked") for rec in tenants.values())
 
 
 def create_tenant(
     user_label: str,
     storage_mode: str = "local",
     database_url: str = "",
+    owner_auth_id: str = "",
+    owner_email: str = "",
 ) -> dict:
     """Create a personal API token mapped to an isolated user_id and storage backend."""
     clean_label = (user_label or "user").strip()[:48] or "user"
@@ -123,23 +129,84 @@ def create_tenant(
     user_id = f"{base_uid}_{secrets.token_hex(4)}"
     raw_token = f"jm_{secrets.token_urlsafe(24)}"
     tok_hash = _hash_token(raw_token)
+    token_id = tok_hash[:12]
+    token_preview = f"{raw_token[:7]}...{raw_token[-4:]}"
+    created_at = datetime.now(timezone.utc).isoformat()
 
-    tenants = _load_tenants()
-    tenants[tok_hash] = {
-        "user_id": user_id,
-        "label": clean_label,
-        "storage_mode": mode,
-        "database_url_enc": _encrypt_str(clean_db) if mode == "postgres" else "",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-    _save_tenants(tenants)
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        tenants[tok_hash] = {
+            "token_id": token_id,
+            "user_id": user_id,
+            "label": clean_label,
+            "storage_mode": mode,
+            "database_url_enc": _encrypt_str(clean_db) if mode == "postgres" else "",
+            "token_preview": token_preview,
+            "owner_auth_id": (owner_auth_id or "").strip(),
+            "owner_email": (owner_email or "").strip().lower(),
+            "revoked": False,
+            "created_at": created_at,
+        }
+        _save_tenants(tenants)
 
     return {
         "token": raw_token,
+        "token_id": token_id,
+        "token_preview": token_preview,
         "user_id": user_id,
         "label": clean_label,
         "storage_mode": mode,
+        "created_at": created_at,
     }
+
+
+def list_tenants_for_owner(owner_auth_id: str) -> list[dict]:
+    """Return masked tenant token metadata owned by the given authenticated Supabase user."""
+    owner = (owner_auth_id or "").strip()
+    if not owner:
+        return []
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+
+    items = []
+    for tok_hash, rec in tenants.items():
+        if not isinstance(rec, dict):
+            continue
+        if (rec.get("owner_auth_id") or "") != owner:
+            continue
+        items.append(
+            {
+                "token_id": rec.get("token_id") or tok_hash[:12],
+                "user_id": rec.get("user_id", ""),
+                "label": rec.get("label", "user"),
+                "storage_mode": rec.get("storage_mode", "local"),
+                "token_preview": rec.get("token_preview") or "jm_...",
+                "created_at": rec.get("created_at", ""),
+                "revoked": bool(rec.get("revoked", False)),
+            }
+        )
+    items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return items
+
+
+def revoke_tenant(token_id: str, owner_auth_id: str) -> bool:
+    """Revoke a tenant MCP token owned by the given authenticated Supabase user."""
+    clean_tid = (token_id or "").strip()
+    owner = (owner_auth_id or "").strip()
+    if not clean_tid or not owner:
+        return False
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        for tok_hash, rec in tenants.items():
+            if not isinstance(rec, dict):
+                continue
+            rec_tid = rec.get("token_id") or tok_hash[:12]
+            if rec_tid == clean_tid and (rec.get("owner_auth_id") or "") == owner:
+                rec["revoked"] = True
+                rec["revoked_at"] = datetime.now(timezone.utc).isoformat()
+                _save_tenants(tenants)
+                return True
+    return False
 
 
 def resolve_token(raw_token: str | None) -> dict | None:
@@ -168,9 +235,10 @@ def resolve_token(raw_token: str | None) -> dict | None:
         return {"user_id": uid, "storage_mode": "local", "database_url": ""}
 
     # 3. Registered tenants in _tenants.json
-    tenants = _load_tenants()
-    rec = tenants.get(_hash_token(tok))
-    if not rec:
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        rec = tenants.get(_hash_token(tok))
+    if not rec or rec.get("revoked"):
         return None
     db_url = _decrypt_str(rec.get("database_url_enc", "")) if rec.get("storage_mode") == "postgres" else ""
     return {
