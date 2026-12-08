@@ -1,10 +1,15 @@
 .env
+.env.*
 
 # Python cache
 __pycache__/
 *.py[cod]
 
-# Local database
+# Local database, tenant stores, vectors, and machine secrets
 memory/*.json
+memory/*.npz
+memory/*.tmp*
+memory/users/
+memory/.*secret*
 
 node_modules

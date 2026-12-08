@@ -514,11 +514,13 @@ class _MultiTenantAuthMiddleware:
 
         tenant = resolve_token(token)
         if has_any_tenants() and tenant is None:
+            logging.warning("Rejected unauthenticated /mcp request from %s", (scope.get("client") or ["unknown"])[0])
             await self._send_json(send, 401, {"error": "Unauthorized: invalid or missing token"})
             return
 
         uid = tenant["user_id"] if tenant else _LOCAL_USER_ID
         db_url = tenant["database_url"] if tenant else ""
+        logging.info("MCP %s -> tenant=%s mode=%s", scope.get("method"), uid, tenant["storage_mode"] if tenant else "default")
 
         t_uid = set_current_user_id(uid)
         t_db = set_current_database_url(db_url)
@@ -536,7 +538,20 @@ async def _handle_setup_page(request):
 
 async def _handle_health(request):
     from starlette.responses import JSONResponse
-    return JSONResponse({"status": "ok", "service": "JAMES MCP"})
+    t0 = time.perf_counter()
+    mem_dir = os.path.abspath(MEMORY_PATH)
+    os.makedirs(mem_dir, exist_ok=True)
+    writable = os.access(mem_dir, os.W_OK)
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return JSONResponse(
+        {
+            "status": "ok" if writable else "degraded",
+            "service": "JAMES MCP",
+            "memory_dir_writable": writable,
+            "latency_ms": latency_ms,
+        },
+        status_code=200 if writable else 503,
+    )
 
 
 async def _handle_create_tenant(request):
@@ -548,8 +563,10 @@ async def _handle_create_tenant(request):
             storage_mode=data.get("storage_mode", "local"),
             database_url=data.get("database_url", ""),
         )
+        logging.info("Created tenant user_id=%s mode=%s", created["user_id"], created["storage_mode"])
         return JSONResponse(created)
     except Exception as e:
+        logging.warning("Tenant creation failed: %s", e)
         return JSONResponse({"error": str(e)}, status_code=400)
 
 

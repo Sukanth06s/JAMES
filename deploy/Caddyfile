@@ -1,3 +1,8 @@
-140.245.203.217.sslip.io {
-    reverse_proxy 127.0.0.1:8001
+34.58.153.90.sslip.io {
+    encode gzip
+
+    reverse_proxy 127.0.0.1:8001 {
+        # Disable response buffering so Streamable HTTP MCP responses stream cleanly
+        flush_interval -1
+    }
 }

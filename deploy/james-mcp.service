@@ -1,15 +1,31 @@
 [Unit]
 Description=JAMES Multi-Tenant Persistent Memory MCP Server
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=opc
+User=james
+Group=james
 WorkingDirectory=/opt/james
+Environment=PYTHONUNBUFFERED=1
 Environment=JAMES_MEMORY_PATH=/opt/james/memory
+Environment=FASTEMBED_CACHE_PATH=/opt/james/.cache/fastembed
+Environment=HF_HOME=/opt/james/.cache/huggingface
+EnvironmentFile=-/opt/james/.env
 ExecStart=/opt/james/.venv/bin/python /opt/james/mcp_server.py --transport http --host 127.0.0.1 --port 8001
 Restart=always
 RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=james-mcp
+
+# Systemd hardening (dedicated non-root service user)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/james/memory /opt/james/.cache
 
 [Install]
 WantedBy=multi-user.target
