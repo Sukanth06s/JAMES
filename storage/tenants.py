@@ -10,10 +10,13 @@ Each token maps to an isolated (user_id, storage_mode, database_url) profile:
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
 from datetime import datetime, timezone
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from config import MEMORY_PATH
 from storage.db import (
@@ -28,9 +31,11 @@ from storage.db import (
 _TENANTS_FILE = os.path.join(MEMORY_PATH, "_tenants.json")
 _SECRET_FILE = os.path.join(MEMORY_PATH, ".oracle_secret")
 _TENANTS_LOCK = threading.RLock()
+_WARNED_SECRET_FILE = False
 
 
 def _get_machine_secret() -> bytes:
+    global _WARNED_SECRET_FILE
     env_sec = (os.getenv("JAMES_SERVER_SECRET") or "").strip()
     if env_sec:
         return hashlib.sha256(env_sec.encode("utf-8")).digest()
@@ -39,11 +44,26 @@ def _get_machine_secret() -> bytes:
         with open(_SECRET_FILE, "r", encoding="utf-8") as f:
             raw = f.read().strip()
         if raw:
+            if not _WARNED_SECRET_FILE:
+                logging.warning("Using on-disk .oracle_secret; set JAMES_SERVER_SECRET in env to separate key from data.")
+                _WARNED_SECRET_FILE = True
             return hashlib.sha256(raw.encode("utf-8")).digest()
     raw = secrets.token_hex(32)
     with open(_SECRET_FILE, "w", encoding="utf-8") as f:
         f.write(raw)
+    try:
+        os.chmod(_SECRET_FILE, 0o600)
+    except Exception:
+        pass
+    if not _WARNED_SECRET_FILE:
+        logging.warning("Generated on-disk .oracle_secret; set JAMES_SERVER_SECRET in env to separate key from data.")
+        _WARNED_SECRET_FILE = True
     return hashlib.sha256(raw.encode("utf-8")).digest()
+
+
+def _get_fernet() -> Fernet:
+    key_b64 = base64.urlsafe_b64encode(_get_machine_secret())
+    return Fernet(key_b64)
 
 
 def _xor_crypt(data: bytes, key: bytes) -> bytes:
@@ -58,13 +78,19 @@ def _xor_crypt(data: bytes, key: bytes) -> bytes:
 def _encrypt_str(plain: str) -> str:
     if not plain:
         return ""
-    ct = _xor_crypt(plain.encode("utf-8"), _get_machine_secret())
-    return base64.urlsafe_b64encode(ct).decode("ascii")
+    token = _get_fernet().encrypt(plain.encode("utf-8")).decode("ascii")
+    return f"fernet:{token}"
 
 
 def _decrypt_str(token: str) -> str:
     if not token:
         return ""
+    if token.startswith("fernet:"):
+        raw_tok = token[len("fernet:") :].encode("ascii")
+        try:
+            return _get_fernet().decrypt(raw_tok).decode("utf-8")
+        except InvalidToken as exc:
+            raise ValueError("Failed to decrypt tenant database credential with active server secret.") from exc
     ct = base64.urlsafe_b64decode(token.encode("ascii"))
     return _xor_crypt(ct, _get_machine_secret()).decode("utf-8")
 

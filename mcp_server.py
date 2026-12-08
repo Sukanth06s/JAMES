@@ -50,6 +50,7 @@ with contextlib.redirect_stdout(sys.stderr):
     from core.embeddings import remove_observation_vector, store_observation_vector
     from core.processor import confirm_ambiguous_match, ingest_observation
     from core.retrieval import format_retrieved_context_for_prompt, retrieve_context
+    from core.security import has_sensitive_data
     from storage.db import (
         delete_observation,
         get_current_user_id,
@@ -61,6 +62,7 @@ with contextlib.redirect_stdout(sys.stderr):
         reset_current_user_id,
         set_current_database_url,
         set_current_user_id,
+        tenant_lock,
         update_observation,
     )
     from storage.auth import (
@@ -76,15 +78,22 @@ with contextlib.redirect_stdout(sys.stderr):
 _LOCAL_USER_ID = (os.getenv("JAMES_USER_ID") or "default").strip() or "default"
 set_current_user_id(_LOCAL_USER_ID)
 
-_REMOVAL_CUE_RE = re.compile(
-    r"\b(remov(e|ed|ing)|left|no longer (on|in|with|part of)|replac(e|ed|ing)|switch(ed|ing)? out|dropped|quit|resign(ed)?)\b",
-    re.IGNORECASE,
+_ACTIVE_TRANSPORT = "mcp-stdio"
+
+_PARTICIPANT_REMOVAL_RE = re.compile(
+    r"("
+    r"\b(?:left\s+(?:the\s+|our\s+)?(?:team|project|group|company|org|[A-Z][a-zA-Z0-9_-]+)|was\s+removed|is\s+removed|removed\s+from|no\s+longer\s+(?:on|in|with|part\s+of)|dropped\s+out|quit|resign(?:ed)?)\b"
+    r"|\b(?:[A-Z][a-z]{1,24}\s+left)\b"
+    r"|\breplac(?:e|ed|ing)\s+(?:[A-Z][a-z]{1,24}|him|her|them|someone|teammate|member|participant|owner|lead)\s+(?:with|by)\b"
+    r"|\bswitch(?:ed|ing)?\s+out\s+[A-Z][a-z]{1,24}\b"
+    r")"
 )
 
-# Server-side exclusion guard for secrets, API keys, and sensitive IDs
-_SENSITIVE_RE = re.compile(
-    r"(\bsk-[a-zA-Z0-9_-]{20,}\b|\bghp_[a-zA-Z0-9_]{20,}\b|\bAIza[0-9A-Za-z\-_]{20,}\b|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]*?){13,16}\b)"
-)
+
+def _has_participant_removal_cue(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_PARTICIPANT_REMOVAL_RE.search(str(text)))
 
 _SERVER_INSTRUCTIONS = (
     "JAMES is the user's persistent long-term memory across conversations.\n"
@@ -165,6 +174,10 @@ def james_remember(
     added_entities: list[str] | None = None,
     removed_entities: list[str] | None = None,
     entity_types: dict[str, str] | None = None,
+    valid_until: str | None = None,
+    eligible: bool | None = None,
+    idempotency_key: str = "",
+    confidence: float = 1.0,
 ) -> dict:
     """Save durable user memory (projects, teammates, decisions, deadlines, preferences, team changes).
 
@@ -195,8 +208,12 @@ def james_remember(
         added_entities: Optional structured list of newly added entities (merged with entities).
         removed_entities: Optional structured alias for remove_entities (merged with remove_entities).
         entity_types: Optional map of entity name -> type ("person" | "project" | "topic").
+        valid_until: Optional ISO expiry timestamp (e.g. "2026-12-31") for time-scoped facts.
+        eligible: Set False for uncertain/traceability-only notes excluded from normal recall.
+        idempotency_key: Optional client deduplication key to avoid duplicate writes on retries.
+        confidence: Confidence score in [0.0, 1.0].
     """
-    if _SENSITIVE_RE.search(text or ""):
+    if has_sensitive_data(text):
         return {
             "status": "rejected",
             "obs_id": None,
@@ -208,7 +225,7 @@ def james_remember(
     merged_removals = _merge_unique(remove_entities, removed_entities)
 
     warnings: list[str] = []
-    if _REMOVAL_CUE_RE.search(text or "") and not merged_removals:
+    if _has_participant_removal_cue(text) and not merged_removals:
         warnings.append(
             "The text mentions a removal/replacement/departure, but remove_entities is empty. "
             "Re-call james_remember with remove_entities=[...] so past_participants updates properly."
@@ -227,6 +244,12 @@ def james_remember(
             attribute=attribute,
             source=source,
             entity_types=entity_types,
+            eligible=eligible,
+            valid_until=valid_until,
+            client="mcp-host-llm",
+            surface=_ACTIVE_TRANSPORT,
+            idempotency_key=idempotency_key,
+            confidence=confidence,
         )
 
     obs = result.get("observation") or {}
@@ -265,6 +288,10 @@ def james_remember(
             next_step = f"Ambiguous match for {obs.get('id')}. Use james_confirm_episode to resolve."
     elif status == "candidate":
         next_step = f"Stored in candidate '{cand.get('title')}' ({cand.get('candidate_id')})."
+    elif status == "recorded_ineligible":
+        next_step = f"Recorded {obs.get('id')} with eligible=False (excluded from recall/promotion)."
+    elif status == "idempotent_duplicate":
+        next_step = f"Matched duplicate of existing observation {obs.get('id')} (confirmations incremented)."
     else:
         next_step = "No durable observation was stored (status='skipped')."
 
@@ -319,31 +346,32 @@ def james_edit(
 
     When to call: Call to fix a typo, re-tag topics/entities, or correct an existing observation in place.
     """
-    if text and _SENSITIVE_RE.search(text):
+    if text and has_sensitive_data(text):
         return {"status": "rejected", "obs_id": obs_id, "error": "Sensitive content is not allowed."}
 
     with contextlib.redirect_stdout(sys.stderr):
-        observations = load_all_observations()
-        obs = next((o for o in observations if o.get("id") == obs_id), None)
-        if obs is None:
-            return {"status": "not_found", "obs_id": obs_id}
+        with tenant_lock():
+            observations = load_all_observations()
+            obs = next((o for o in observations if o.get("id") == obs_id), None)
+            if obs is None:
+                return {"status": "not_found", "obs_id": obs_id}
 
-        if text is not None:
-            obs["text"] = text.strip()
-        if topics is not None:
-            obs["topics"] = [str(t).strip() for t in topics if str(t).strip()]
-        if entities is not None:
-            obs["entities"] = [str(e).strip() for e in entities if str(e).strip()]
-        if attribute is not None:
-            obs.setdefault("metadata", {})["attribute"] = attribute.strip().lower()
+            if text is not None:
+                obs["text"] = text.strip()
+            if topics is not None:
+                obs["topics"] = [str(t).strip() for t in topics if str(t).strip()]
+            if entities is not None:
+                obs["entities"] = [str(e).strip() for e in entities if str(e).strip()]
+            if attribute is not None:
+                obs.setdefault("metadata", {})["attribute"] = attribute.strip().lower()
 
-        update_observation(obs)
-        store_observation_vector(
-            obs_id=obs["id"],
-            text=obs.get("text", ""),
-            topics=obs.get("topics", []),
-            entities=obs.get("entities", []),
-        )
+            update_observation(obs)
+            store_observation_vector(
+                obs_id=obs["id"],
+                text=obs.get("text", ""),
+                topics=obs.get("topics", []),
+                entities=obs.get("entities", []),
+            )
 
     return {"status": "updated", "observation": obs}
 
@@ -921,6 +949,8 @@ async def _handle_revoke_tenant(request):
 
 
 def build_http_app():
+    global _ACTIVE_TRANSPORT
+    _ACTIVE_TRANSPORT = "mcp-http"
     starlette_app = mcp.streamable_http_app()
     starlette_app.add_route("/", _handle_setup_page, methods=["GET"])
     starlette_app.add_route("/health", _handle_health, methods=["GET"])

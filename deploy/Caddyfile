@@ -1,6 +1,20 @@
 34.58.153.90.sslip.io {
     encode gzip
 
+    log {
+        output stderr
+        format filter {
+            wrap json
+            fields {
+                request>uri query {
+                    replace token REDACTED
+                    replace access_token REDACTED
+                }
+                request>headers>Authorization delete
+            }
+        }
+    }
+
     reverse_proxy 127.0.0.1:8001 {
         # Disable response buffering so Streamable HTTP MCP responses stream cleanly
         flush_interval -1

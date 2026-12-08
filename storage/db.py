@@ -13,6 +13,8 @@ Supports two storage modes automatically:
 import json
 import os
 import re
+import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 import numpy as np
 from dotenv import load_dotenv
@@ -32,6 +34,9 @@ load_dotenv()
 
 _CURRENT_USER_ID: ContextVar[str] = ContextVar("james_user_id", default="default")
 _CURRENT_DATABASE_URL: ContextVar[str | None] = ContextVar("james_database_url", default=None)
+_LOCK_MAP_MUTEX = threading.Lock()
+_TENANT_LOCKS: dict[str, threading.RLock] = {}
+_TENANT_REVISIONS: dict[str, int] = {}
 
 
 def sanitize_user_id(raw_id: str | None) -> str:
@@ -69,6 +74,40 @@ def get_vector_cache_key() -> str:
     if not db_url:
         return f"local:{uid}"
     return f"pg:{hashlib.sha256(db_url.encode()).hexdigest()[:12]}:{uid}"
+
+
+def _get_lock_for_key(key: str) -> threading.RLock:
+    with _LOCK_MAP_MUTEX:
+        lock = _TENANT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _TENANT_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def tenant_lock():
+    """Re-entrant per-tenant lock protecting ID counters, JSON/NPZ updates, and write cycles."""
+    lock = _get_lock_for_key(get_vector_cache_key())
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def get_tenant_revision(cache_key: str | None = None) -> int:
+    key = cache_key or get_vector_cache_key()
+    with _LOCK_MAP_MUTEX:
+        return _TENANT_REVISIONS.get(key, 0)
+
+
+def bump_tenant_revision(cache_key: str | None = None) -> int:
+    key = cache_key or get_vector_cache_key()
+    with _LOCK_MAP_MUTEX:
+        nxt = _TENANT_REVISIONS.get(key, 0) + 1
+        _TENANT_REVISIONS[key] = nxt
+        return nxt
 
 
 def _get_database_url() -> str:
@@ -228,25 +267,27 @@ def load_json(path: str, default):
 
 
 def save_json(path: str, data):
-    resolved = _user_local_path(path)
-    os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
-    tmp_path = resolved + ".tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4)
-        os.replace(tmp_path, resolved)
-    except Exception as e:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise e
+    with tenant_lock():
+        resolved = _user_local_path(path)
+        os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
+        tmp_path = resolved + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+            os.replace(tmp_path, resolved)
+        except Exception as e:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise e
 
 
 def append_json(path: str, item: dict):
-    existing = load_json(path, default=[])
-    if isinstance(existing, dict):
-        existing = [existing]
-    existing.append(item)
-    save_json(path, existing)
+    with tenant_lock():
+        existing = load_json(path, default=[])
+        if isinstance(existing, dict):
+            existing = [existing]
+        existing.append(item)
+        save_json(path, existing)
 
 
 # ── User profile helpers ─────────────────────────────────────────────────────
@@ -313,12 +354,13 @@ def save_user_profile(profile: dict):
 
 def generate_id(prefix: str) -> str:
     if not is_postgres_enabled():
-        counters = load_json(ID_COUNTERS_FILE, default={})
-        current = counters.get(prefix, 0)
-        new_count = current + 1
-        counters[prefix] = new_count
-        save_json(ID_COUNTERS_FILE, counters)
-        return f"{prefix}_{str(new_count).zfill(3)}"
+        with tenant_lock():
+            counters = load_json(ID_COUNTERS_FILE, default={})
+            current = counters.get(prefix, 0)
+            new_count = current + 1
+            counters[prefix] = new_count
+            save_json(ID_COUNTERS_FILE, counters)
+            return f"{prefix}_{str(new_count).zfill(3)}"
 
     uid = get_current_user_id()
     with _get_pg_conn() as conn:
@@ -657,43 +699,48 @@ def save_all_vectors(vectors_dict: dict):
     if not vectors_dict:
         return
 
-    if not is_postgres_enabled():
-        vec_path = _user_local_path(VECTORS_FILE)
-        os.makedirs(os.path.dirname(os.path.abspath(vec_path)), exist_ok=True)
-        tmp_path = vec_path + ".tmp.npz"
-        try:
-            np.savez_compressed(tmp_path, **vectors_dict)
-            os.replace(tmp_path, vec_path)
-        except Exception as e:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-            print(f"[db] ERROR: failed to save vectors: {e}")
-        return
+    with tenant_lock():
+        if not is_postgres_enabled():
+            vec_path = _user_local_path(VECTORS_FILE)
+            os.makedirs(os.path.dirname(os.path.abspath(vec_path)), exist_ok=True)
+            tmp_path = vec_path + ".tmp.npz"
+            try:
+                np.savez_compressed(tmp_path, **vectors_dict)
+                os.replace(tmp_path, vec_path)
+                bump_tenant_revision()
+            except Exception as e:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                print(f"[db] ERROR: failed to save vectors: {e}")
+            return
 
-    uid = get_current_user_id()
-    with _get_pg_conn() as conn:
-        for obs_id, vec in vectors_dict.items():
-            conn.execute(
-                "UPDATE observations SET embedding = %s::vector "
-                "WHERE user_id = %s AND id = %s",
-                (_vec_to_pg(vec), uid, obs_id),
-            )
+        uid = get_current_user_id()
+        with _get_pg_conn() as conn:
+            for obs_id, vec in vectors_dict.items():
+                conn.execute(
+                    "UPDATE observations SET embedding = %s::vector "
+                    "WHERE user_id = %s AND id = %s",
+                    (_vec_to_pg(vec), uid, obs_id),
+                )
+        bump_tenant_revision()
 
 
 def append_vector(obs_id: str, vector: np.ndarray):
-    if not is_postgres_enabled():
-        vectors = load_all_vectors()
-        vectors[obs_id] = vector
-        save_all_vectors(vectors)
-        return
+    with tenant_lock():
+        if not is_postgres_enabled():
+            vectors = load_all_vectors()
+            vectors[obs_id] = vector
+            save_all_vectors(vectors)
+            return
 
-    uid = get_current_user_id()
-    with _get_pg_conn() as conn:
-        conn.execute(
-            "UPDATE observations SET embedding = %s::vector "
-            "WHERE user_id = %s AND id = %s",
-            (_vec_to_pg(vector), uid, obs_id),
-        )
+        uid = get_current_user_id()
+        with _get_pg_conn() as conn:
+            conn.execute(
+                "UPDATE observations SET embedding = %s::vector "
+                "WHERE user_id = %s AND id = %s",
+                (_vec_to_pg(vector), uid, obs_id),
+            )
+        bump_tenant_revision()
 
 
 def delete_observation(obs_id: str) -> bool:
@@ -701,61 +748,63 @@ def delete_observation(obs_id: str) -> bool:
     if not obs_id:
         return False
 
-    if not is_postgres_enabled():
-        observations = load_all_observations()
-        new_obs = [o for o in observations if o.get("id") != obs_id]
-        existed = len(new_obs) != len(observations)
-        if existed:
-            save_json(OBSERVATIONS_FILE, new_obs)
+    with tenant_lock():
+        if not is_postgres_enabled():
+            observations = load_all_observations()
+            new_obs = [o for o in observations if o.get("id") != obs_id]
+            existed = len(new_obs) != len(observations)
+            if existed:
+                save_json(OBSERVATIONS_FILE, new_obs)
 
-        episodes = load_all_episodes()
-        ep_changed = False
-        for ep in episodes:
-            rel = ep.get("related_observations") or []
-            if obs_id in rel:
-                ep["related_observations"] = [oid for oid in rel if oid != obs_id]
-                ep_changed = True
-        if ep_changed:
-            save_json(EPISODES_FILE, episodes)
+            episodes = load_all_episodes()
+            ep_changed = False
+            for ep in episodes:
+                rel = ep.get("related_observations") or []
+                if obs_id in rel:
+                    ep["related_observations"] = [oid for oid in rel if oid != obs_id]
+                    ep_changed = True
+            if ep_changed:
+                save_json(EPISODES_FILE, episodes)
 
-        candidates = load_all_candidates()
-        cand_changed = False
-        for c in candidates:
-            rel = c.get("related_observations") or []
-            if obs_id in rel:
-                c["related_observations"] = [oid for oid in rel if oid != obs_id]
-                cand_changed = True
-        if cand_changed:
-            save_json(CANDIDATES_FILE, candidates)
+            candidates = load_all_candidates()
+            cand_changed = False
+            for c in candidates:
+                rel = c.get("related_observations") or []
+                if obs_id in rel:
+                    c["related_observations"] = [oid for oid in rel if oid != obs_id]
+                    cand_changed = True
+            if cand_changed:
+                save_json(CANDIDATES_FILE, candidates)
 
-        vectors = load_all_vectors()
-        if obs_id in vectors:
-            vectors.pop(obs_id, None)
-            vec_path = _user_local_path(VECTORS_FILE)
-            if vectors:
-                save_all_vectors(vectors)
-            elif os.path.exists(vec_path):
-                os.remove(vec_path)
+            vectors = load_all_vectors()
+            if obs_id in vectors:
+                vectors.pop(obs_id, None)
+                vec_path = _user_local_path(VECTORS_FILE)
+                if vectors:
+                    save_all_vectors(vectors)
+                elif os.path.exists(vec_path):
+                    os.remove(vec_path)
+            bump_tenant_revision()
+            return existed
 
-        return existed
-
-    uid = get_current_user_id()
-    with _get_pg_conn() as conn:
-        cur = conn.execute(
-            "DELETE FROM observations WHERE user_id = %s AND id = %s",
-            (uid, obs_id),
-        )
-        existed = (cur.rowcount or 0) > 0
-        for ep in load_all_episodes():
-            rel = ep.get("related_observations") or []
-            if obs_id in rel:
-                ep["related_observations"] = [oid for oid in rel if oid != obs_id]
-                update_episode(ep)
-        for c in load_all_candidates():
-            rel = c.get("related_observations") or []
-            if obs_id in rel:
-                c["related_observations"] = [oid for oid in rel if oid != obs_id]
-                update_candidate(c)
+        uid = get_current_user_id()
+        with _get_pg_conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM observations WHERE user_id = %s AND id = %s",
+                (uid, obs_id),
+            )
+            existed = (cur.rowcount or 0) > 0
+            for ep in load_all_episodes():
+                rel = ep.get("related_observations") or []
+                if obs_id in rel:
+                    ep["related_observations"] = [oid for oid in rel if oid != obs_id]
+                    update_episode(ep)
+            for c in load_all_candidates():
+                rel = c.get("related_observations") or []
+                if obs_id in rel:
+                    c["related_observations"] = [oid for oid in rel if oid != obs_id]
+                    update_candidate(c)
+        bump_tenant_revision()
         return existed
 
 
@@ -936,30 +985,33 @@ def clear_query_timings():
 
 
 def clear_all_memory():
-    if not is_postgres_enabled():
-        ensure_memory_dir()
-        save_json(OBSERVATIONS_FILE, [])
-        save_json(CANDIDATES_FILE, [])
-        save_json(EPISODES_FILE, [])
-        save_json(DECISION_LOGBOOK_FILE, [])
-        save_json(USER_PROFILE_FILE, {
-            "name": "",
-            "interests": [],
-            "goals": [],
-            "preferences": [],
-            "important_people": [],
-        })
-        vec_path = _user_local_path(VECTORS_FILE)
-        if os.path.exists(vec_path):
-            os.remove(vec_path)
-        save_json(ID_COUNTERS_FILE, {"obj": 0, "ep": 0, "cand": 0, "log": 0, "time": 0})
-        return
+    with tenant_lock():
+        if not is_postgres_enabled():
+            ensure_memory_dir()
+            save_json(OBSERVATIONS_FILE, [])
+            save_json(CANDIDATES_FILE, [])
+            save_json(EPISODES_FILE, [])
+            save_json(DECISION_LOGBOOK_FILE, [])
+            save_json(USER_PROFILE_FILE, {
+                "name": "",
+                "interests": [],
+                "goals": [],
+                "preferences": [],
+                "important_people": [],
+            })
+            vec_path = _user_local_path(VECTORS_FILE)
+            if os.path.exists(vec_path):
+                os.remove(vec_path)
+            save_json(ID_COUNTERS_FILE, {"obj": 0, "ep": 0, "cand": 0, "log": 0, "time": 0})
+            bump_tenant_revision()
+            return
 
-    uid = get_current_user_id()
-    with _get_pg_conn() as conn:
-        for table in ("observations", "candidates", "episodes", "decision_logbook", "user_profiles"):
-            conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (uid,))
-        conn.execute(
-            "DELETE FROM id_counters WHERE user_id = %s AND prefix <> 'time'",
-            (uid,),
-        )
+        uid = get_current_user_id()
+        with _get_pg_conn() as conn:
+            for table in ("observations", "candidates", "episodes", "decision_logbook", "user_profiles"):
+                conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (uid,))
+            conn.execute(
+                "DELETE FROM id_counters WHERE user_id = %s AND prefix <> 'time'",
+                (uid,),
+            )
+        bump_tenant_revision()

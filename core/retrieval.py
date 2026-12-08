@@ -112,9 +112,9 @@ def token_jaccard_similarity(
     if ignore_generic_entities:
         filtered_a = tokens_a - _GENERIC_ENTITY_TOKENS
         filtered_b = tokens_b - _GENERIC_ENTITY_TOKENS
-        # Only use filtered sets if both still have at least one specific token
-        if filtered_a and filtered_b:
-            tokens_a, tokens_b = filtered_a, filtered_b
+        if not filtered_a or not filtered_b:
+            return 0.0
+        tokens_a, tokens_b = filtered_a, filtered_b
 
     if not tokens_a or not tokens_b:
         return 0.0
@@ -285,14 +285,19 @@ def retrieve_relevant_observations(
     observations: Optional[List[Dict[str, Any]]] = None,
     top_k: int = 5,
     threshold: float = 0.25,
-    prepared_query: Optional[Dict[str, Any]] = None
+    prepared_query: Optional[Dict[str, Any]] = None,
+    include_ineligible: bool = False,
 ) -> List[Dict[str, Any]]:
+    from core.observation import is_observation_eligible, is_observation_expired
+
     if observations is None:
         observations = load_all_observations()
 
     pq = prepared_query or prepare_query(query)
     scored = []
     for obs in observations:
+        if not include_ineligible and (not is_observation_eligible(obs) or is_observation_expired(obs)):
+            continue
         score = score_observation(pq, obs)
         if score >= threshold:
             scored.append({**obs, "_relevance_score": score})
@@ -332,20 +337,29 @@ def retrieve_context(
     query_or_message: str,
     conversation: Optional[List[Dict[str, str]]] = None,
     top_k_episodes: int = 2,
-    top_k_observations: int = 4
+    top_k_observations: int = 4,
+    include_ineligible: bool = False,
 ) -> List[Dict[str, Any]]:
+    from core.observation import is_observation_eligible, is_observation_expired
+
     episodes = load_all_episodes()
     observations = load_all_observations()
+    active_observations = (
+        observations
+        if include_ineligible
+        else [o for o in observations if is_observation_eligible(o) and not is_observation_expired(o)]
+    )
 
     pq = prepare_query(query_or_message, conversation=conversation)
 
-    # 1. Independent observation search
+    # 1. Independent observation search (excludes ineligible/expired by default; Candidates never queried)
     top_obs = retrieve_relevant_observations(
         query=pq["text"],
-        observations=observations,
+        observations=active_observations,
         top_k=top_k_observations,
         threshold=0.28,
-        prepared_query=pq
+        prepared_query=pq,
+        include_ineligible=include_ineligible,
     )
 
     # 2. Independent episode search

@@ -1,3 +1,5 @@
+import os
+import re
 from datetime import datetime
 from storage.db import (
     load_all_candidates,
@@ -9,6 +11,7 @@ from storage.db import (
     generate_id,
 )
 from core.episode import create_episode, update_episode_with_observation
+from core.observation import is_observation_eligible
 from core.utils import get_current_time
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
 from core.retrieval import (
@@ -23,6 +26,27 @@ SIMILARITY_THRESHOLD = 0.44
 CANDIDATE_LOW_THRESHOLD = 0.35
 CANDIDATE_DISJOINT_CAP = 0.38
 MIN_OBSERVATIONS_FOR_EPISODE = 3
+# Reviewer A & B consensus: keep 1-obs fast promotion DISABLED (shadow telemetry only)
+ENABLE_FAST_EPISODE_PROMOTION = False
+
+_EXPLICIT_REMEMBER_RE = re.compile(r"\b(remember that|always remember|note that|don't forget)\b", re.IGNORECASE)
+
+
+def evaluate_fast_promotion_shadow(observation: dict) -> dict:
+    """Shadow-only check: logs whether an observation would qualify for a fast stable-memory queue
+    without skipping the Candidate layer into an Episode.
+    """
+    text = str(observation.get("text") or "")
+    intent = str(observation.get("intent") or "").strip().lower()
+    eligible = is_observation_eligible(observation)
+    explicit = bool(_EXPLICIT_REMEMBER_RE.search(text))
+    durable_intent = intent in {"decision", "preference", "goal"}
+    would_qualify = bool(eligible and (explicit or durable_intent) and (observation.get("entities") or observation.get("topics")))
+    return {
+        "fast_promotion_enabled": ENABLE_FAST_EPISODE_PROMOTION,
+        "would_queue_stable_shadow": would_qualify,
+        "reason": "explicit_remember" if explicit else ("durable_intent" if durable_intent else "none"),
+    }
 
 
 # Parses a "YYYY-MM-DD HH:MM:SS" timestamp string safely.
@@ -227,7 +251,7 @@ def promote_candidate(candidate):
     candidate_observations = [
         observation
         for observation in observations
-        if observation.get("id") in observation_ids
+        if observation.get("id") in observation_ids and is_observation_eligible(observation)
     ]
     if not candidate_observations:
         return None

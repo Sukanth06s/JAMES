@@ -21,6 +21,7 @@ from core.episode import merge_episodes
 from core.candidate import prune_stale_candidates
 from core.retrieval import retrieve_context, retrieve_relevant_episodes, retrieve_relevant_observations
 from core.embeddings import get_embedding_model, _ensure_vector_store_loaded, reset_in_memory_vectors
+from core.security import has_sensitive_data
 from llm.extractor import MODEL_PRESETS
 from storage.db import (
     load_all_episodes,
@@ -38,9 +39,7 @@ from storage.db import (
 )
 from storage.auth import (
     AuthError,
-    is_public_signup_enabled,
     is_supabase_auth_enabled,
-    register_user,
     login_user,
     send_login_otp,
     verify_login_otp,
@@ -134,16 +133,13 @@ def health_check():
         "groq_configured": bool((os.getenv("GROQ_API_KEY") or "").strip()),
         "auth_mode": "supabase" if is_supabase_auth_enabled() else "local",
         "supabase_auth_configured": is_supabase_auth_enabled(),
-        "public_signup_enabled": is_public_signup_enabled(),
+        "public_signup_enabled": False,
     }
 
 
 @app.post("/auth/register")
 def auth_register(request: AuthRequest):
-    try:
-        return register_user(request.email or request.username or "", request.password)
-    except AuthError as ae:
-        raise HTTPException(status_code=ae.status_code, detail=str(ae))
+    raise HTTPException(status_code=403, detail="Sign-up is disabled. Only pre-approved accounts can sign in.")
 
 
 @app.post("/auth/login")
@@ -187,6 +183,11 @@ def get_models():
 
 @app.post("/chat")
 def chat(request: ChatRequest):
+    if has_sensitive_data(request.message):
+        raise HTTPException(
+            status_code=400,
+            detail="Rejected: message appears to contain sensitive credentials, API keys, or ID/card numbers.",
+        )
     result = process_input(
         request.message,
         conversation=request.conversation,

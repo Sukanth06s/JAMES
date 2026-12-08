@@ -11,7 +11,9 @@ Features:
 4. O(1) instant vector retrieval for stored observations.
 """
 
-from typing import List, Union, Optional, Dict
+from collections import OrderedDict
+import threading
+from typing import List, Optional, Dict, Tuple
 import numpy as np
 from storage.db import (
     load_all_vectors,
@@ -19,53 +21,77 @@ from storage.db import (
     append_vector,
     load_all_observations,
     get_vector_cache_key,
+    get_tenant_revision,
+    tenant_lock,
 )
 
+MAX_CACHED_TENANTS = 64
+MAX_TEXT_CACHE_ENTRIES = 2048
+
 _EMBED_MODEL = None
-_TEXT_VECTOR_CACHE: Dict[str, np.ndarray] = {}
-_OBS_VECTOR_STORES: Dict[str, Dict[str, np.ndarray]] = {}
+_MODEL_LOCK = threading.Lock()
+_CACHE_LOCK = threading.RLock()
+_TEXT_VECTOR_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_OBS_VECTOR_STORES: "OrderedDict[str, Tuple[int, Dict[str, np.ndarray]]]" = OrderedDict()
 
 
 # Lazily loads and caches the fastembed BAAI/bge-small-en-v1.5 embedding model singleton.
 def get_embedding_model():
     """
     Returns the singleton TextEmbedding instance.
-    Loads once on startup.
+    Loads once on startup (thread-safe).
     """
     global _EMBED_MODEL
     if _EMBED_MODEL is None:
-        try:
-            from fastembed import TextEmbedding
-            _EMBED_MODEL = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
-        except Exception as e:
-            print(f"[embeddings] Warning: Could not initialize fastembed: {e}")
-            _EMBED_MODEL = None
+        with _MODEL_LOCK:
+            if _EMBED_MODEL is None:
+                try:
+                    from fastembed import TextEmbedding
+                    _EMBED_MODEL = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+                except Exception as e:
+                    print(f"[embeddings] Warning: Could not initialize fastembed: {e}")
+                    _EMBED_MODEL = None
     return _EMBED_MODEL
 
 
-# Ensures the persisted observation vector dictionary for the active user is loaded once.
+# Ensures the persisted observation vector dictionary for the active user is loaded once,
+# bounded by an LRU cap and kept fresh via the per-tenant revision counter.
 def _ensure_vector_store_loaded() -> Dict[str, np.ndarray]:
     """
     Loads persisted observation vectors for the active user/storage scope into memory.
     """
     key = get_vector_cache_key()
-    if key not in _OBS_VECTOR_STORES:
-        _OBS_VECTOR_STORES[key] = load_all_vectors()
-    return _OBS_VECTOR_STORES[key]
+    rev = get_tenant_revision(key)
+    with _CACHE_LOCK:
+        cached = _OBS_VECTOR_STORES.get(key)
+        if cached is not None and cached[0] == rev:
+            _OBS_VECTOR_STORES.move_to_end(key)
+            return cached[1]
+
+    fresh_rev = get_tenant_revision(key)
+    loaded = load_all_vectors()
+    with _CACHE_LOCK:
+        _OBS_VECTOR_STORES[key] = (fresh_rev, loaded)
+        _OBS_VECTOR_STORES.move_to_end(key)
+        while len(_OBS_VECTOR_STORES) > MAX_CACHED_TENANTS:
+            _OBS_VECTOR_STORES.popitem(last=False)
+        return loaded
 
 
 # Converts a text string into a unit-normalized 384-D dense float32 vector (with in-memory caching).
 def embed_text(text: str) -> Optional[np.ndarray]:
     """
     Generates a normalized 384-dimensional dense vector for a single string.
-    Uses in-memory cache to guarantee sub-millisecond repeated queries.
+    Uses bounded LRU in-memory cache to guarantee sub-millisecond repeated queries.
     """
     if not text or not str(text).strip():
         return None
 
     clean_text = str(text).strip()
-    if clean_text in _TEXT_VECTOR_CACHE:
-        return _TEXT_VECTOR_CACHE[clean_text]
+    with _CACHE_LOCK:
+        if clean_text in _TEXT_VECTOR_CACHE:
+            _TEXT_VECTOR_CACHE.move_to_end(clean_text)
+            return _TEXT_VECTOR_CACHE[clean_text]
 
     model = get_embedding_model()
     if model is None:
@@ -78,7 +104,11 @@ def embed_text(text: str) -> Optional[np.ndarray]:
             norm = np.linalg.norm(vec)
             if norm > 0:
                 vec = vec / norm
-            _TEXT_VECTOR_CACHE[clean_text] = vec
+            with _CACHE_LOCK:
+                _TEXT_VECTOR_CACHE[clean_text] = vec
+                _TEXT_VECTOR_CACHE.move_to_end(clean_text)
+                while len(_TEXT_VECTOR_CACHE) > MAX_TEXT_CACHE_ENTRIES:
+                    _TEXT_VECTOR_CACHE.popitem(last=False)
             return vec
     except Exception as e:
         print(f"[embeddings] Error embedding text '{clean_text[:30]}': {e}")
@@ -99,13 +129,17 @@ def get_observation_vector(obs_id: str) -> Optional[np.ndarray]:
 # Clears the in-memory observation vector cache for the active user (or all if global reset).
 def reset_in_memory_vectors():
     key = get_vector_cache_key()
-    _OBS_VECTOR_STORES.pop(key, None)
+    with _CACHE_LOCK:
+        _OBS_VECTOR_STORES.pop(key, None)
 
 
 def remove_observation_vector(obs_id: str):
     key = get_vector_cache_key()
-    if key in _OBS_VECTOR_STORES:
-        _OBS_VECTOR_STORES[key].pop(obs_id, None)
+    with _CACHE_LOCK:
+        entry = _OBS_VECTOR_STORES.get(key)
+        if entry is not None:
+            entry[1].pop(obs_id, None)
+            _OBS_VECTOR_STORES[key] = (get_tenant_revision(key), entry[1])
 
 
 # Embeds an observation (text + topics + entities) and saves its vector to storage.
@@ -119,15 +153,20 @@ def store_observation_vector(
     Embeds an observation's full representation and persists it to the
     configured vector store (Supabase pgvector or memory/vectors.npz).
     """
-    store = _ensure_vector_store_loaded()
     topics_str = " ".join(topics or [])
     entities_str = " ".join(entities or [])
     rep_text = f"{text} {topics_str} {entities_str}".strip()
 
     vec = embed_text(rep_text)
     if vec is not None:
-        store[obs_id] = vec
-        append_vector(obs_id, vec)
+        key = get_vector_cache_key()
+        with tenant_lock():
+            store = _ensure_vector_store_loaded()
+            append_vector(obs_id, vec)
+            store[obs_id] = vec
+            with _CACHE_LOCK:
+                _OBS_VECTOR_STORES[key] = (get_tenant_revision(key), store)
+                _OBS_VECTOR_STORES.move_to_end(key)
     return vec
 
 
