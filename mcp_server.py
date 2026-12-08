@@ -75,7 +75,7 @@ _REMOVAL_CUE_RE = re.compile(
 
 # Server-side exclusion guard for secrets, API keys, and sensitive IDs
 _SENSITIVE_RE = re.compile(
-    r"(\bsk-[a-zA-Z0-9]{20,}\b|\bghp_[a-zA-Z0-9]{20,}\b|\bAIza[0-9A-Za-z\-_]{20,}\b|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]*?){13,16}\b)"
+    r"(\bsk-[a-zA-Z0-9_-]{20,}\b|\bghp_[a-zA-Z0-9_]{20,}\b|\bAIza[0-9A-Za-z\-_]{20,}\b|\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]*?){13,16}\b)"
 )
 
 _SERVER_INSTRUCTIONS = (
@@ -225,6 +225,7 @@ def james_remember(
     ep = result.get("episode") or {}
     cand = result.get("candidate") or {}
     pending = result.get("pending_episode") or {}
+    pending_cand = result.get("pending_candidate") or {}
     status = result.get("status")
     supersedes = result.get("supersedes") or []
 
@@ -240,11 +241,20 @@ def james_remember(
     if status in ("matched", "promoted"):
         next_step = f"Saved to episode '{ep.get('title')}' ({ep.get('episode_id')})."
     elif status == "ambiguous":
-        next_step = (
-            f"Ambiguous match to '{pending.get('title')}' ({pending.get('episode_id')}). "
-            f"Call james_confirm_episode(obs_id='{obs.get('id')}', episode_id='{pending.get('episode_id')}') to link, "
-            f"or call james_confirm_episode(obs_id='{obs.get('id')}') with no IDs to separate into a new candidate."
-        )
+        if pending:
+            next_step = (
+                f"Ambiguous match to episode '{pending.get('title')}' ({pending.get('episode_id')}). "
+                f"Call james_confirm_episode(obs_id='{obs.get('id')}', episode_id='{pending.get('episode_id')}') to link, "
+                f"or call james_confirm_episode(obs_id='{obs.get('id')}') with no IDs to separate into a new candidate."
+            )
+        elif pending_cand:
+            next_step = (
+                f"Ambiguous match to candidate '{pending_cand.get('title')}' ({pending_cand.get('candidate_id')}). "
+                f"Call james_confirm_episode(obs_id='{obs.get('id')}', candidate_id='{pending_cand.get('candidate_id')}') to link, "
+                f"or call james_confirm_episode(obs_id='{obs.get('id')}') with no IDs to separate into a new candidate."
+            )
+        else:
+            next_step = f"Ambiguous match for {obs.get('id')}. Use james_confirm_episode to resolve."
     elif status == "candidate":
         next_step = f"Stored in candidate '{cand.get('title')}' ({cand.get('candidate_id')})."
     else:
@@ -262,6 +272,8 @@ def james_remember(
         "candidate_title": cand.get("title"),
         "pending_episode_id": pending.get("episode_id"),
         "pending_episode_title": pending.get("title"),
+        "pending_candidate_id": pending_cand.get("candidate_id"),
+        "pending_candidate_title": pending_cand.get("title"),
         "match_score": result.get("match_score", 0.0),
         "match_reasons": result.get("match_reasons") or {},
         "supersedes": supersedes,
@@ -468,11 +480,11 @@ _SETUP_HTML = """<!doctype html>
 </html>"""
 
 
-class _OracleMultiTenantASGI:
-    """Routes /, /health, /api/tenants/create, and token-isolated /mcp over Streamable HTTP."""
+class _MultiTenantAuthMiddleware:
+    """ASGI middleware that isolates /mcp requests by Bearer token or ?token=... query param."""
 
-    def __init__(self, mcp_app):
-        self.mcp_app = mcp_app
+    def __init__(self, app):
+        self.app = app
 
     async def _send_json(self, send, status: int, payload: dict):
         body = json.dumps(payload).encode("utf-8")
@@ -483,51 +495,16 @@ class _OracleMultiTenantASGI:
         })
         await send({"type": "http.response.body", "body": body})
 
-    async def _read_body(self, receive) -> bytes:
-        chunks = []
-        while True:
-            msg = await receive()
-            chunks.append(msg.get("body", b""))
-            if not msg.get("more_body", False):
-                break
-        return b"".join(chunks)
-
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
-            await self.mcp_app(scope, receive, send)
+            await self.app(scope, receive, send)
             return
 
         path = scope.get("path") or "/"
-        method = (scope.get("method") or "GET").upper()
-
-        if path == "/" and method == "GET":
-            await send({
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-type", b"text/html; charset=utf-8")],
-            })
-            await send({"type": "http.response.body", "body": _SETUP_HTML.encode("utf-8")})
+        if not path.startswith("/mcp"):
+            await self.app(scope, receive, send)
             return
 
-        if path == "/health" and method == "GET":
-            await self._send_json(send, 200, {"status": "ok", "service": "JAMES MCP"})
-            return
-
-        if path == "/api/tenants/create" and method == "POST":
-            try:
-                raw = await self._read_body(receive)
-                data = json.loads(raw.decode("utf-8") or "{}")
-                created = create_tenant(
-                    user_label=data.get("label", "user"),
-                    storage_mode=data.get("storage_mode", "local"),
-                    database_url=data.get("database_url", ""),
-                )
-                await self._send_json(send, 200, created)
-            except Exception as e:
-                await self._send_json(send, 400, {"error": str(e)})
-            return
-
-        # Extract Bearer token or ?token=... for /mcp
         headers = dict(scope.get("headers") or [])
         auth_val = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
         token = auth_val[7:].strip() if auth_val.lower().startswith("bearer ") else ""
@@ -546,14 +523,43 @@ class _OracleMultiTenantASGI:
         t_uid = set_current_user_id(uid)
         t_db = set_current_database_url(db_url)
         try:
-            await self.mcp_app(scope, receive, send)
+            await self.app(scope, receive, send)
         finally:
             reset_current_database_url(t_db)
             reset_current_user_id(t_uid)
 
 
+async def _handle_setup_page(request):
+    from starlette.responses import HTMLResponse
+    return HTMLResponse(_SETUP_HTML)
+
+
+async def _handle_health(request):
+    from starlette.responses import JSONResponse
+    return JSONResponse({"status": "ok", "service": "JAMES MCP"})
+
+
+async def _handle_create_tenant(request):
+    from starlette.responses import JSONResponse
+    try:
+        data = await request.json()
+        created = create_tenant(
+            user_label=data.get("label", "user"),
+            storage_mode=data.get("storage_mode", "local"),
+            database_url=data.get("database_url", ""),
+        )
+        return JSONResponse(created)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
 def build_http_app():
-    return _OracleMultiTenantASGI(mcp.streamable_http_app())
+    starlette_app = mcp.streamable_http_app()
+    starlette_app.add_route("/", _handle_setup_page, methods=["GET"])
+    starlette_app.add_route("/health", _handle_health, methods=["GET"])
+    starlette_app.add_route("/api/tenants/create", _handle_create_tenant, methods=["POST"])
+    starlette_app.add_middleware(_MultiTenantAuthMiddleware)
+    return starlette_app
 
 
 if __name__ == "__main__":
