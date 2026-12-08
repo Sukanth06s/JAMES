@@ -61,32 +61,64 @@ from llm.extractor import Extractor
 _extractor = Extractor()
 
 
-# Marks earlier observations in an episode as superseded when their entities are explicitly removed.
-def _mark_superseded_observations(episode: dict, new_obs: dict, remove_entities: list | None) -> int:
-    if not episode or not remove_entities:
-        return 0
-    remove_lower = {str(r).strip().lower() for r in remove_entities if r is not None and str(r).strip()}
-    if not remove_lower:
-        return 0
+# Marks earlier active observations in an episode or candidate as superseded when an update,
+# matching attribute key, or entity removal replaces them. Returns list of superseded obs IDs.
+def _supersede_conflicting_observations(
+    container: dict | None,
+    new_obs: dict,
+    remove_entities: list | None = None,
+    attribute: str = "",
+    intent: str = "",
+) -> list[str]:
+    if not container:
+        return []
+    rel_ids = set(container.get("related_observations", [])) - {new_obs.get("id")}
+    if not rel_ids:
+        return []
 
-    ep_obs_ids = set(episode.get("related_observations", [])) - {new_obs.get("id")}
-    if not ep_obs_ids:
-        return 0
+    remove_lower = {
+        str(r).strip().lower()
+        for r in (remove_entities or [])
+        if r is not None and str(r).strip()
+    }
+    attr_norm = (attribute or "").strip().lower()
+    intent_norm = (intent or new_obs.get("intent") or "").strip().lower()
+    is_update = intent_norm == "update"
+    if not remove_lower and not attr_norm and not is_update:
+        return []
+
+    new_topics = {str(t).strip().lower() for t in (new_obs.get("topics") or []) if str(t).strip()}
+    new_ents = {str(e).strip().lower() for e in (new_obs.get("entities") or []) if str(e).strip()}
 
     all_obs = load_all_observations()
-    updated_count = 0
+    superseded_ids: list[str] = []
     for obs in all_obs:
-        if obs.get("id") not in ep_obs_ids:
+        oid = obs.get("id")
+        if oid not in rel_ids:
             continue
-        obs_ents = {str(e).strip().lower() for e in (obs.get("entities") or []) if e is not None and str(e).strip()}
-        if obs_ents & remove_lower:
-            meta = obs.setdefault("metadata", {})
-            if meta.get("status") != "superseded":
-                meta["status"] = "superseded"
-                meta["superseded_by"] = new_obs.get("id")
-                update_observation(obs)
-                updated_count += 1
-    return updated_count
+        meta = obs.setdefault("metadata", {})
+        if meta.get("status") == "superseded":
+            continue
+
+        obs_ents = {str(e).strip().lower() for e in (obs.get("entities") or []) if str(e).strip()}
+        obs_topics = {str(t).strip().lower() for t in (obs.get("topics") or []) if str(t).strip()}
+        obs_attr = str(meta.get("attribute") or "").strip().lower()
+
+        should_supersede = False
+        if remove_lower and (obs_ents & remove_lower):
+            should_supersede = True
+        elif attr_norm and obs_attr and attr_norm == obs_attr:
+            should_supersede = True
+        elif is_update and ((obs_ents & new_ents) or (obs_topics & new_topics)):
+            should_supersede = True
+
+        if should_supersede:
+            meta["status"] = "superseded"
+            meta["superseded_by"] = new_obs.get("id")
+            update_observation(obs)
+            superseded_ids.append(oid)
+
+    return superseded_ids
 
 
 # Builds the verified model execution metadata returned to the frontend & stored in timings.
@@ -170,6 +202,9 @@ def process_input(
             "summary": str(pre_extracted.get("summary") or ""),
             "response": str(pre_extracted.get("response") or ""),
             "takeaway": str(pre_extracted.get("takeaway") or ""),
+            "attribute": str(pre_extracted.get("attribute") or ""),
+            "source": str(pre_extracted.get("source") or "user_stated"),
+            "entity_types": pre_extracted.get("entity_types") or {},
         }
         llm_extraction_ms = 0.0
         host_name = str(pre_extracted.get("source_model") or "host-llm")
@@ -261,6 +296,12 @@ def process_input(
         observation["metadata"]["summary"] = extracted["summary"]
     if extracted.get("remove_entities"):
         observation["metadata"]["remove_entities"] = extracted["remove_entities"]
+    if extracted.get("attribute"):
+        observation["metadata"]["attribute"] = str(extracted["attribute"]).strip().lower()
+    if extracted.get("source"):
+        observation["metadata"]["source"] = str(extracted["source"]).strip()
+    if extracted.get("entity_types"):
+        observation["metadata"]["entity_types"] = extracted["entity_types"]
     print(f"[processor] Built observation: {observation['id']}")
 
     # ── Step 3: Persist observation ───────────────────────────────────────
@@ -286,6 +327,8 @@ def process_input(
     match_score = 0.0
     decision_log = None
     status = "error"
+    superseded_ids: list[str] = []
+    match_reasons: dict = {}
 
     try:
         episodes = load_all_episodes()
@@ -296,6 +339,8 @@ def process_input(
         )
         decision = match_eval["decision"]
         match_score = match_eval["score"]
+        if match_eval.get("evaluations"):
+            match_reasons = match_eval["evaluations"][0].get("match_reasons") or {}
 
         if decision == "matched":
             matched = update_episode_with_observation(
@@ -304,7 +349,13 @@ def process_input(
                 extracted=extracted,
             )
             update_episode(matched)
-            _mark_superseded_observations(matched, observation, extracted.get("remove_entities"))
+            superseded_ids = _supersede_conflicting_observations(
+                matched,
+                observation,
+                remove_entities=extracted.get("remove_entities"),
+                attribute=extracted.get("attribute", ""),
+                intent=intent_norm,
+            )
             matched_or_new_episode = matched
             status = "matched"
             top_metrics = (match_eval["evaluations"][0]["metrics"] if match_eval.get("evaluations") else {})
@@ -364,6 +415,13 @@ def process_input(
                 status = cand_result["status"]  # "candidate" or "promoted"
                 candidate_obj = cand_result.get("candidate")
                 matched_or_new_episode = cand_result.get("episode")
+                superseded_ids = _supersede_conflicting_observations(
+                    matched_or_new_episode or candidate_obj,
+                    observation,
+                    remove_entities=extracted.get("remove_entities"),
+                    attribute=extracted.get("attribute", ""),
+                    intent=intent_norm,
+                )
                 if status == "promoted":
                     reason = (
                         f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
@@ -442,6 +500,8 @@ def process_input(
         "model_info": model_info,
         "extracted": extracted,
         "status": status,
+        "supersedes": superseded_ids,
+        "match_reasons": match_reasons,
         "retrieved": retrieved_context,
     }
 
@@ -465,9 +525,17 @@ def confirm_ambiguous_match(
         ep = next((e for e in episodes if e.get("episode_id") == target_episode_id), None)
         if ep is None:
             raise ValueError(f"Episode '{target_episode_id}' not found")
+        if obs_id in (ep.get("related_observations") or []):
+            return {"status": "matched", "episode": ep, "candidate": None, "decision_log": None, "idempotent": True}
         updated = update_episode_with_observation(ep, obs)
         update_episode(updated)
-        _mark_superseded_observations(updated, obs, (obs.get("metadata") or {}).get("remove_entities"))
+        _supersede_conflicting_observations(
+            updated,
+            obs,
+            remove_entities=(obs.get("metadata") or {}).get("remove_entities"),
+            attribute=(obs.get("metadata") or {}).get("attribute", ""),
+            intent=obs.get("intent", ""),
+        )
         log_entry = {
             "log_id": generate_id("log"),
             "timestamp": get_current_time(),
@@ -558,6 +626,9 @@ def ingest_observation(
     takeaway: str = "",
     conversation: list | None = None,
     source_model: str = "mcp-host",
+    attribute: str = "",
+    source: str = "user_stated",
+    entity_types: dict | None = None,
 ) -> dict:
     """Ingest pre-extracted signals from a host LLM (Claude/Gemini/ChatGPT) through JAMES."""
     pre_extracted = {
@@ -569,6 +640,9 @@ def ingest_observation(
         "response": "",
         "takeaway": takeaway or "",
         "source_model": source_model,
+        "attribute": attribute or "",
+        "source": source or "user_stated",
+        "entity_types": entity_types or {},
     }
     return process_input(
         user_message=text,

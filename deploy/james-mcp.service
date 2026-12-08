@@ -1,0 +1,15 @@
+[Unit]
+Description=JAMES Multi-Tenant Persistent Memory MCP Server
+After=network.target
+
+[Service]
+Type=simple
+User=opc
+WorkingDirectory=/opt/james
+Environment=JAMES_MEMORY_PATH=/opt/james/memory
+ExecStart=/opt/james/.venv/bin/python /opt/james/mcp_server.py --transport http --host 127.0.0.1 --port 8001
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

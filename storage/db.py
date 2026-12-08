@@ -31,6 +31,7 @@ from config import (
 load_dotenv()
 
 _CURRENT_USER_ID: ContextVar[str] = ContextVar("james_user_id", default="default")
+_CURRENT_DATABASE_URL: ContextVar[str | None] = ContextVar("james_database_url", default=None)
 
 
 def sanitize_user_id(raw_id: str | None) -> str:
@@ -52,7 +53,28 @@ def get_current_user_id() -> str:
     return _CURRENT_USER_ID.get()
 
 
+def set_current_database_url(db_url: str | None):
+    val = None if db_url is None else str(db_url).strip()
+    return _CURRENT_DATABASE_URL.set(val)
+
+
+def reset_current_database_url(token) -> None:
+    _CURRENT_DATABASE_URL.reset(token)
+
+
+def get_vector_cache_key() -> str:
+    import hashlib
+    uid = get_current_user_id()
+    db_url = _get_database_url()
+    if not db_url:
+        return f"local:{uid}"
+    return f"pg:{hashlib.sha256(db_url.encode()).hexdigest()[:12]}:{uid}"
+
+
 def _get_database_url() -> str:
+    override = _CURRENT_DATABASE_URL.get()
+    if override is not None:
+        return override
     return (os.getenv("DATABASE_URL") or "").strip()
 
 
@@ -672,6 +694,69 @@ def append_vector(obs_id: str, vector: np.ndarray):
             "WHERE user_id = %s AND id = %s",
             (_vec_to_pg(vector), uid, obs_id),
         )
+
+
+def delete_observation(obs_id: str) -> bool:
+    """Delete an observation, its vector, and any references inside episodes/candidates."""
+    if not obs_id:
+        return False
+
+    if not is_postgres_enabled():
+        observations = load_all_observations()
+        new_obs = [o for o in observations if o.get("id") != obs_id]
+        existed = len(new_obs) != len(observations)
+        if existed:
+            save_json(OBSERVATIONS_FILE, new_obs)
+
+        episodes = load_all_episodes()
+        ep_changed = False
+        for ep in episodes:
+            rel = ep.get("related_observations") or []
+            if obs_id in rel:
+                ep["related_observations"] = [oid for oid in rel if oid != obs_id]
+                ep_changed = True
+        if ep_changed:
+            save_json(EPISODES_FILE, episodes)
+
+        candidates = load_all_candidates()
+        cand_changed = False
+        for c in candidates:
+            rel = c.get("related_observations") or []
+            if obs_id in rel:
+                c["related_observations"] = [oid for oid in rel if oid != obs_id]
+                cand_changed = True
+        if cand_changed:
+            save_json(CANDIDATES_FILE, candidates)
+
+        vectors = load_all_vectors()
+        if obs_id in vectors:
+            vectors.pop(obs_id, None)
+            vec_path = _user_local_path(VECTORS_FILE)
+            if vectors:
+                save_all_vectors(vectors)
+            elif os.path.exists(vec_path):
+                os.remove(vec_path)
+
+        return existed
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM observations WHERE user_id = %s AND id = %s",
+            (uid, obs_id),
+        )
+        existed = (cur.rowcount or 0) > 0
+        for ep in load_all_episodes():
+            rel = ep.get("related_observations") or []
+            if obs_id in rel:
+                ep["related_observations"] = [oid for oid in rel if oid != obs_id]
+                update_episode(ep)
+        for c in load_all_candidates():
+            rel = c.get("related_observations") or []
+            if obs_id in rel:
+                c["related_observations"] = [oid for oid in rel if oid != obs_id]
+                update_candidate(c)
+        return existed
 
 
 # ── Permanent Decision Logbook ───────────────────────────────────────────────

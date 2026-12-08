@@ -80,11 +80,15 @@ def _evolve_episode_metadata(
         if not prev_summary:
             meta["summary"] = _truncate_word_safe(new_summary, 280)
         elif new_summary.lower() not in prev_summary.lower():
-            # Preserve the founding project context + active participants + latest update
-            raw_origin = prev_summary.split(" | Active: ")[0].split(" | Latest: ")[0].rstrip(".")
-            origin = _truncate_word_safe(raw_origin, 240)
             active_part = f" | Active: {active_entities}" if active_entities else ""
-            meta["summary"] = f"{origin}.{active_part} | Latest: {_truncate_word_safe(new_summary, 200)}"
+            obs_intent = (observation.get("intent") or "").strip().lower()
+            if obs_intent == "update" or obs_meta.get("attribute"):
+                # Lead with the current authoritative state rather than stale superseded wording
+                meta["summary"] = f"{_truncate_word_safe(new_summary, 220)}{active_part}"
+            else:
+                raw_origin = prev_summary.split(" | Active: ")[0].split(" | Latest: ")[0].rstrip(".")
+                origin = _truncate_word_safe(raw_origin, 240)
+                meta["summary"] = f"{origin}.{active_part} | Latest: {_truncate_word_safe(new_summary, 200)}"
 
     # 3. Track current active state separately from historical topics
     meta["current_state"] = {
@@ -316,10 +320,23 @@ def evaluate_episode_match(
         if obs_topics and ep_topics and topic_jaccard == 0.0 and dense_sim < 0.55:
             score = min(score, 0.44)
 
+        # Require at least one shared entity or shared topic before auto-matching
+        # (prevents boilerplate prefix similarity from merging unrelated projects)
+        if entity_jaccard == 0.0 and topic_jaccard == 0.0:
+            score = min(score, 0.44)
+
+        shared_topics = sorted({t.lower() for t in obs_topics} & {t.lower() for t in ep_topics})
+        shared_entities = sorted({e.lower() for e in obs_entities} & {e.lower() for e in ep_participants})
+
         evaluations.append({
             "episode_id": episode.get("episode_id"),
             "title": ep_title,
             "final_score": round(score, 4),
+            "match_reasons": {
+                "shared_topics": shared_topics,
+                "shared_entities": shared_entities,
+                "dense_sim": round(dense_sim, 4),
+            },
             "metrics": {
                 "meta_dense_sim": round(meta_dense_sim, 4),
                 "summary_dense_sim": round(summary_dense_sim, 4),

@@ -480,7 +480,10 @@ def retrieve_context(
 
 
 # Formats retrieved episodes and observations into a readable text block for injection into the LLM prompt.
-def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]]) -> str:
+def format_retrieved_context_for_prompt(
+    retrieved_context: List[Dict[str, Any]],
+    include_history: bool = False,
+) -> str:
     if not retrieved_context:
         return "None"
 
@@ -505,20 +508,32 @@ def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]])
             ep.get("observations", []),
             key=lambda o: o.get("timestamp") or ""
         )
-        if obs_list:
-            lines.append("  Related Observations (chronological):")
-            for obs in obs_list:
+        active_obs = [o for o in obs_list if o.get("status") != "superseded"]
+        superseded_obs = [o for o in obs_list if o.get("status") == "superseded"]
+
+        if active_obs:
+            lines.append("  Current Observations (chronological):")
+            for obs in active_obs:
                 obs_id = obs.get("id", "")
                 ts = obs.get("timestamp", "")
                 ts_str = f" | {ts}" if ts else ""
                 text = obs.get("text", "").strip()
                 intent = obs.get("intent", "")
                 intent_str = f" [intent: {intent}]" if intent else ""
-                sup_flag = ""
-                if obs.get("status") == "superseded":
-                    by_id = obs.get("superseded_by")
-                    sup_flag = f" [SUPERSEDED by {by_id}]" if by_id else " [SUPERSEDED]"
-                lines.append(f"    - [{obs_id}{ts_str}]{intent_str}{sup_flag} \"{text}\"")
+                lines.append(f"    - [{obs_id}{ts_str}]{intent_str} \"{text}\"")
+
+        if include_history and superseded_obs:
+            lines.append("  Superseded History (outdated):")
+            for obs in superseded_obs:
+                obs_id = obs.get("id", "")
+                ts = obs.get("timestamp", "")
+                ts_str = f" | {ts}" if ts else ""
+                text = obs.get("text", "").strip()
+                by_id = obs.get("superseded_by")
+                sup_flag = f" [SUPERSEDED by {by_id}]" if by_id else " [SUPERSEDED]"
+                lines.append(f"    - [{obs_id}{ts_str}]{sup_flag} \"{text}\"")
+        elif superseded_obs:
+            lines.append(f"  Superseded History: {len(superseded_obs)} outdated observation(s) hidden (pass include_history=True to view).")
         lines.append("")
 
     return "\n".join(lines).strip()

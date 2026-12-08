@@ -18,7 +18,7 @@ from storage.db import (
     save_all_vectors,
     append_vector,
     load_all_observations,
-    get_current_user_id,
+    get_vector_cache_key,
 )
 
 _EMBED_MODEL = None
@@ -46,12 +46,12 @@ def get_embedding_model():
 # Ensures the persisted observation vector dictionary for the active user is loaded once.
 def _ensure_vector_store_loaded() -> Dict[str, np.ndarray]:
     """
-    Loads persisted observation vectors for the active user into memory.
+    Loads persisted observation vectors for the active user/storage scope into memory.
     """
-    uid = get_current_user_id()
-    if uid not in _OBS_VECTOR_STORES:
-        _OBS_VECTOR_STORES[uid] = load_all_vectors()
-    return _OBS_VECTOR_STORES[uid]
+    key = get_vector_cache_key()
+    if key not in _OBS_VECTOR_STORES:
+        _OBS_VECTOR_STORES[key] = load_all_vectors()
+    return _OBS_VECTOR_STORES[key]
 
 
 # Converts a text string into a unit-normalized 384-D dense float32 vector (with in-memory caching).
@@ -98,8 +98,14 @@ def get_observation_vector(obs_id: str) -> Optional[np.ndarray]:
 
 # Clears the in-memory observation vector cache for the active user (or all if global reset).
 def reset_in_memory_vectors():
-    uid = get_current_user_id()
-    _OBS_VECTOR_STORES.pop(uid, None)
+    key = get_vector_cache_key()
+    _OBS_VECTOR_STORES.pop(key, None)
+
+
+def remove_observation_vector(obs_id: str):
+    key = get_vector_cache_key()
+    if key in _OBS_VECTOR_STORES:
+        _OBS_VECTOR_STORES[key].pop(obs_id, None)
 
 
 # Embeds an observation (text + topics + entities) and saves its vector to storage.
