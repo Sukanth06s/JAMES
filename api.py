@@ -1,6 +1,10 @@
+import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Optional
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Ensure Windows consoles running under cp1252 never crash on Unicode LLM output
 for _stream in (sys.stdout, sys.stderr):
@@ -9,15 +13,25 @@ for _stream in (sys.stdout, sys.stderr):
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-from fastapi import FastAPI, HTTPException
+import asyncio
+import json
+import struct
+import time
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from core.processor import process_input, confirm_ambiguous_match
 from core.episode import merge_episodes
 from core.candidate import prune_stale_candidates
-from core.retrieval import retrieve_context, retrieve_relevant_episodes, retrieve_relevant_observations
+from core.retrieval import (
+    retrieve_context,
+    format_retrieved_context_for_prompt,
+    retrieve_relevant_episodes,
+    retrieve_relevant_observations,
+)
 from core.embeddings import get_embedding_model, _ensure_vector_store_loaded, reset_in_memory_vectors
+from llm.client import groq_client
 from llm.extractor import MODEL_PRESETS
 from storage.db import (
     load_all_episodes,
@@ -27,6 +41,16 @@ from storage.db import (
     load_query_timings,
     clear_all_memory,
     clear_query_timings,
+)
+from voice import (
+    VoiceConfig,
+    DeepgramLiveClient,
+    SentenceChunker,
+    stream_deepgram_tts_pcm,
+    clean_spoken_chunk,
+    extract_wake_command,
+    is_hallucination,
+    is_echo_bleed,
 )
 
 @asynccontextmanager
@@ -211,3 +235,499 @@ def clear_memory_endpoint():
     clear_all_memory()
     reset_in_memory_vectors()
     return {"status": "cleared", "message": "All memory layers and ID counters reset to zero."}
+
+_VOICE_SYSTEM_PROMPT = (
+    "You are JAMES, a helpful voice-interactive AI assistant. "
+    "Reply in concise, natural spoken sentences suitable for text-to-speech. "
+    "Do not use Markdown, code blocks, bullet lists, or emojis."
+)
+
+
+class VoiceSession:
+    def __init__(self, websocket: WebSocket, cfg: VoiceConfig):
+        self.ws = websocket
+        self.cfg = cfg
+        self.event_queue: asyncio.Queue = asyncio.Queue()
+        self.outbound_queue: asyncio.Queue = asyncio.Queue()
+        self.dg_client = DeepgramLiveClient(self.event_queue, cfg)
+
+        self.state: str = "wake_listening"
+        self.turn_id: int = 0
+        self.conversation_history: list = []
+        self.model_tier: str = "balanced"
+        self.current_spoken_text: str = ""
+
+        self._turn_buffer: list[str] = []
+        self._last_confidence: float = 1.0
+        self._commit_hold_task: asyncio.Task | None = None
+        self._wait_timeout_task: asyncio.Task | None = None
+        self._llm_task: asyncio.Task | None = None
+        self._tts_task: asyncio.Task | None = None
+        self._sentence_queue: asyncio.Queue = asyncio.Queue(maxsize=3)
+        self._closed: bool = False
+
+    def _emit_json(self, payload: dict) -> None:
+        if not self._closed:
+            self.outbound_queue.put_nowait(("text", json.dumps(payload)))
+
+    def _emit_audio(self, turn_id: int, sentence_idx: int, pcm_bytes: bytes) -> None:
+        if not self._closed and pcm_bytes:
+            header = struct.pack("<II", turn_id, sentence_idx)
+            self.outbound_queue.put_nowait(("bytes", header + pcm_bytes))
+
+    def _set_state(self, new_state: str) -> None:
+        if self.state != new_state:
+            print(f"[voice] State: {self.state} -> {new_state} (turn={self.turn_id})")
+        self.state = new_state
+        self._emit_json({"type": "state", "state": new_state, "turn_id": self.turn_id})
+
+    def _cancel_timer(self, task: asyncio.Task | None) -> None:
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _cancel_turn_tasks(self) -> None:
+        self._cancel_timer(self._commit_hold_task)
+        self._commit_hold_task = None
+        self._cancel_timer(self._wait_timeout_task)
+        self._wait_timeout_task = None
+
+        for task in (self._llm_task, self._tts_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        self._llm_task = None
+        self._tts_task = None
+        self._sentence_queue = asyncio.Queue(maxsize=3)
+
+    def _schedule_wait_timeout(self, delay_s: float) -> None:
+        self._cancel_timer(self._wait_timeout_task)
+        expected_turn = self.turn_id
+
+        async def _timeout():
+            try:
+                await asyncio.sleep(delay_s)
+                await self.event_queue.put({
+                    "type": "wait_timeout",
+                    "turn_id": expected_turn,
+                })
+            except asyncio.CancelledError:
+                pass
+
+        self._wait_timeout_task = asyncio.create_task(_timeout())
+
+    def _schedule_commit_hold(self, text: str) -> None:
+        self._cancel_timer(self._commit_hold_task)
+        trimmed = text.rstrip().lower()
+        needs_extend = (
+            trimmed.endswith(",")
+            or any(trimmed.endswith(f" {w}") or trimmed == w for w in ("and", "but", "so", "um", "uh"))
+        )
+        hold_ms = self.cfg.commit_hold_extend_ms if needs_extend else self.cfg.commit_hold_ms
+        expected_turn = self.turn_id
+
+        async def _hold():
+            try:
+                await asyncio.sleep(hold_ms / 1000.0)
+                await self.event_queue.put({
+                    "type": "commit_hold_expired",
+                    "turn_id": expected_turn,
+                })
+            except asyncio.CancelledError:
+                pass
+
+        self._commit_hold_task = asyncio.create_task(_hold())
+
+    async def run(self) -> None:
+        await self.dg_client.start()
+        self._emit_json({
+            "type": "tts_format",
+            "encoding": self.cfg.tts_encoding,
+            "sample_rate": self.cfg.tts_sample_rate,
+            "channels": 1,
+        })
+        if not os.getenv("DEEPGRAM_API_KEY") and not os.getenv("GROQ_API_KEY"):
+            self._emit_json({
+                "type": "error",
+                "message": "Missing DEEPGRAM_API_KEY and GROQ_API_KEY in .env.",
+            })
+        self._emit_json({"type": "state", "state": self.state, "turn_id": self.turn_id})
+
+        writer = asyncio.create_task(self._ws_writer())
+        receiver = asyncio.create_task(self._ws_receiver())
+        manager = asyncio.create_task(self._turn_manager())
+
+        done, pending = await asyncio.wait(
+            {writer, receiver, manager},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        self._closed = True
+        for task in pending:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        await self._cancel_turn_tasks()
+        await self.dg_client.stop()
+
+    async def _ws_writer(self) -> None:
+        while True:
+            kind, data = await self.outbound_queue.get()
+            try:
+                if kind == "text":
+                    await self.ws.send_text(data)
+                else:
+                    await self.ws.send_bytes(data)
+            except (WebSocketDisconnect, RuntimeError):
+                break
+
+    async def _ws_receiver(self) -> None:
+        try:
+            while True:
+                message = await self.ws.receive()
+                if message.get("type") == "websocket.disconnect":
+                    break
+                if message.get("text") is not None:
+                    try:
+                        data = json.loads(message["text"])
+                        await self.event_queue.put(data)
+                    except json.JSONDecodeError:
+                        continue
+                elif message.get("bytes"):
+                    self.dg_client.send_pcm(message["bytes"])
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await self.event_queue.put({"type": "ws_closed"})
+
+    async def _turn_manager(self) -> None:
+        while True:
+            ev = await self.event_queue.get()
+            ev_type = ev.get("type")
+
+            if ev_type == "ws_closed":
+                break
+
+            if ev_type == "dg_error":
+                self._emit_json({"type": "error", "message": ev.get("message", "Deepgram error")})
+                continue
+
+            if ev_type == "config":
+                if isinstance(ev.get("conversation"), list):
+                    self.conversation_history = ev["conversation"]
+                if isinstance(ev.get("model_tier"), str):
+                    self.model_tier = ev["model_tier"]
+                req_mode = ev.get("mode")
+                if req_mode == "active":
+                    await self._cancel_turn_tasks()
+                    self.turn_id += 1
+                    self.current_spoken_text = ""
+                    self._turn_buffer.clear()
+                    self._emit_json({
+                        "type": "tts_format",
+                        "encoding": self.cfg.tts_encoding,
+                        "sample_rate": self.cfg.tts_sample_rate,
+                        "channels": 1,
+                    })
+                    self._set_state("listening")
+                    self._schedule_wait_timeout(self.cfg.followup_wait_s)
+                elif req_mode == "wake":
+                    await self._cancel_turn_tasks()
+                    self.turn_id += 1
+                    self.current_spoken_text = ""
+                    self._turn_buffer.clear()
+                    self._emit_json({
+                        "type": "tts_format",
+                        "encoding": self.cfg.tts_encoding,
+                        "sample_rate": self.cfg.tts_sample_rate,
+                        "channels": 1,
+                    })
+                    self._set_state("wake_listening")
+                continue
+
+            if ev_type in ("activate", "start_active"):
+                await self._cancel_turn_tasks()
+                self.turn_id += 1
+                self._turn_buffer.clear()
+                self._set_state("listening")
+                self._schedule_wait_timeout(self.cfg.followup_wait_s)
+                continue
+
+            if ev_type in ("start", "cancel_to_wake", "stop"):
+                await self._cancel_turn_tasks()
+                self.turn_id += 1
+                self.current_spoken_text = ""
+                self._turn_buffer.clear()
+                self._set_state("wake_listening")
+                continue
+
+            if ev_type == "playback_ended":
+                if ev.get("turn_id") != self.turn_id:
+                    continue
+                if self.state == "speaking":
+                    self.current_spoken_text = ""
+                    self._turn_buffer.clear()
+                    self._set_state("listening")
+                    self._schedule_wait_timeout(self.cfg.followup_wait_s)
+                continue
+
+            if ev_type == "wait_timeout":
+                if ev.get("turn_id") != self.turn_id:
+                    continue
+                if self.state == "listening" and not self._turn_buffer:
+                    self._set_state("wake_listening")
+                continue
+
+            if ev_type == "dg_interim":
+                text = ev.get("text", "")
+                if self.state == "speaking":
+                    if not is_echo_bleed(text, self.current_spoken_text):
+                        await self._trigger_barge_in(seed_final=None)
+                        self._emit_json({
+                            "type": "partial_transcript",
+                            "text": text,
+                            "turn_id": self.turn_id,
+                        })
+                elif self.state in ("wake_listening", "listening"):
+                    self._cancel_timer(self._wait_timeout_task)
+                    preview = " ".join(self._turn_buffer + [text]).strip()
+                    if preview:
+                        self._emit_json({
+                            "type": "partial_transcript",
+                            "text": preview,
+                            "turn_id": self.turn_id,
+                        })
+                continue
+
+            if ev_type == "dg_final":
+                text = ev.get("text", "")
+                conf = float(ev.get("confidence", 1.0))
+                speech_final = bool(ev.get("speech_final"))
+
+                if self.state == "speaking":
+                    if text and not is_echo_bleed(text, self.current_spoken_text):
+                        await self._trigger_barge_in(seed_final=text)
+                        self._last_confidence = conf
+                        if speech_final:
+                            self._schedule_commit_hold(" ".join(self._turn_buffer))
+                    continue
+
+                if self.state in ("wake_listening", "listening"):
+                    self._cancel_timer(self._wait_timeout_task)
+                    self._cancel_timer(self._commit_hold_task)
+                    if text:
+                        self._turn_buffer.append(text)
+                        self._last_confidence = conf
+                        self._emit_json({
+                            "type": "partial_transcript",
+                            "text": " ".join(self._turn_buffer),
+                            "turn_id": self.turn_id,
+                        })
+
+                    if self.state == "wake_listening" and self._turn_buffer:
+                        buf_text = " ".join(self._turn_buffer).strip()
+                        matched, has_cmd, _ = extract_wake_command(buf_text, confidence=conf)
+                        if matched and not has_cmd:
+                            print(f'[voice.wake] raw="{buf_text}" conf={conf:.2f} matched=True (early wake -> listening)')
+                            self._turn_buffer.clear()
+                            self.turn_id += 1
+                            self._set_state("listening")
+                            self._schedule_wait_timeout(self.cfg.wake_initial_speech_wait_s)
+                            continue
+                        if speech_final:
+                            if not matched:
+                                print(f'[voice.wake] raw="{buf_text}" conf={conf:.2f} matched=False (buffer cleared)')
+                                self._turn_buffer.clear()
+                                continue
+                            self._schedule_commit_hold(buf_text)
+                            continue
+
+                    if speech_final and self._turn_buffer:
+                        self._schedule_commit_hold(" ".join(self._turn_buffer))
+                continue
+
+            if ev_type in ("dg_utterance_end", "commit_hold_expired"):
+                if ev_type == "commit_hold_expired" and ev.get("turn_id") != self.turn_id:
+                    continue
+                if self.state in ("wake_listening", "listening") and self._turn_buffer:
+                    await self._commit_buffered_utterance()
+                continue
+
+    async def _trigger_barge_in(self, seed_final: str | None) -> None:
+        print(f"[voice] Barge-in detected on turn={self.turn_id}")
+        self._emit_json({"type": "turn_cancelled", "turn_id": self.turn_id})
+        await self._cancel_turn_tasks()
+        self.turn_id += 1
+        self.current_spoken_text = ""
+        self._turn_buffer = [seed_final] if seed_final else []
+        self._set_state("listening")
+
+    async def _commit_buffered_utterance(self) -> None:
+        self._cancel_timer(self._commit_hold_task)
+        self._commit_hold_task = None
+        full_text = " ".join(self._turn_buffer).strip()
+        self._turn_buffer.clear()
+        conf = self._last_confidence
+
+        in_followup = self.state == "listening"
+        if is_hallucination(full_text, confidence=conf, in_followup=in_followup):
+            if in_followup:
+                self._schedule_wait_timeout(self.cfg.followup_wait_s)
+            return
+
+        if self.state == "wake_listening":
+            matched, has_cmd, cmd = extract_wake_command(full_text, confidence=conf)
+            print(f'[voice.wake] raw="{full_text}" conf={conf:.2f} matched={matched}')
+            if not matched:
+                return
+            if not has_cmd:
+                self.turn_id += 1
+                self._set_state("listening")
+                self._schedule_wait_timeout(self.cfg.wake_initial_speech_wait_s)
+                return
+            command = cmd
+        else:
+            command = full_text
+
+        if len(command) < self.cfg.min_command_chars:
+            return
+
+        self.turn_id += 1
+        tid = self.turn_id
+        self._emit_json({"type": "transcript", "text": command, "turn_id": tid})
+        self._set_state("thinking")
+        self.current_spoken_text = ""
+        self._sentence_queue = asyncio.Queue(maxsize=3)
+        self._llm_task = asyncio.create_task(self._run_llm_turn(tid, command))
+        self._tts_task = asyncio.create_task(self._run_tts_turn(tid, self._sentence_queue))
+
+    async def _run_llm_turn(self, tid: int, command: str) -> None:
+        full_reply = ""
+        try:
+            retrieved = await asyncio.to_thread(
+                retrieve_context,
+                command,
+                conversation=self.conversation_history,
+            )
+            formatted_retrieval = format_retrieved_context_for_prompt(retrieved)
+            preset = MODEL_PRESETS.get(self.model_tier, MODEL_PRESETS["balanced"])
+            model_name = preset["model"]
+
+            context_block = f"Memory context:\n{formatted_retrieval}\n\n" if formatted_retrieval else ""
+            messages = [{"role": "system", "content": _VOICE_SYSTEM_PROMPT}]
+            for turn in self.conversation_history[-6:]:
+                if isinstance(turn, dict) and turn.get("role") in ("user", "assistant"):
+                    messages.append({"role": turn["role"], "content": str(turn.get("content", ""))})
+            messages.append({"role": "user", "content": f"{context_block}User: {command}"})
+
+            loop = asyncio.get_running_loop()
+            token_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+            def _stream_groq():
+                try:
+                    stream = groq_client.chat.completions.create(
+                        model=model_name,
+                        messages=messages,
+                        temperature=0.3,
+                        stream=True,
+                    )
+                    for chunk in stream:
+                        delta = chunk.choices[0].delta.content if chunk.choices else None
+                        if delta:
+                            loop.call_soon_threadsafe(token_queue.put_nowait, delta)
+                finally:
+                    loop.call_soon_threadsafe(token_queue.put_nowait, None)
+
+            groq_future = asyncio.to_thread(_stream_groq)
+            stream_task = asyncio.create_task(groq_future)
+            chunker = SentenceChunker()
+
+            while True:
+                token = await token_queue.get()
+                if token is None:
+                    break
+                full_reply += token
+                for sentence in chunker.feed(token):
+                    self.current_spoken_text = (self.current_spoken_text + " " + sentence).strip()
+                    if self.state == "thinking" and tid == self.turn_id:
+                        self._set_state("speaking")
+                    await self._sentence_queue.put(sentence)
+
+            remainder = chunker.flush()
+            if remainder:
+                self.current_spoken_text = (self.current_spoken_text + " " + remainder).strip()
+                if self.state == "thinking" and tid == self.turn_id:
+                    self._set_state("speaking")
+                await self._sentence_queue.put(remainder)
+
+            await stream_task
+            await self._sentence_queue.put(None)
+
+            if tid == self.turn_id:
+                final_text = full_reply.strip() or "I'm ready."
+                self.conversation_history = self.conversation_history + [
+                    {"role": "user", "content": command},
+                    {"role": "assistant", "content": final_text},
+                ]
+                self._emit_json({
+                    "type": "response",
+                    "turn_id": tid,
+                    "text": final_text,
+                    "spoken_text": clean_spoken_chunk(final_text),
+                })
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[voice.llm] Error on turn={tid}: {exc}")
+            self._emit_json({"type": "error", "message": f"LLM failed: {exc}"})
+            await self._sentence_queue.put(None)
+        finally:
+            if command:
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        process_input,
+                        command,
+                        conversation=list(self.conversation_history[:-2]),
+                        model_tier=self.model_tier,
+                    )
+                )
+
+    async def _run_tts_turn(self, tid: int, queue: asyncio.Queue) -> None:
+        sentence_idx = 0
+        try:
+            while True:
+                sentence = await queue.get()
+                if sentence is None:
+                    break
+                async for pcm_chunk in stream_deepgram_tts_pcm(sentence, self.cfg):
+                    if tid != self.turn_id:
+                        return
+                    self._emit_audio(tid, sentence_idx, pcm_chunk)
+                sentence_idx += 1
+
+            if tid == self.turn_id:
+                self._emit_json({"type": "tts_done", "turn_id": tid})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[voice.tts] Streaming error on turn={tid}: {exc}")
+            if tid == self.turn_id:
+                self._emit_json({"type": "tts_done", "turn_id": tid})
+
+
+@app.websocket("/ws/voice")
+async def voice_websocket(websocket: WebSocket):
+    await websocket.accept()
+    session = VoiceSession(websocket, VoiceConfig())
+    try:
+        await session.run()
+    except WebSocketDisconnect:
+        pass

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { sendMessage, confirmEpisodeMatch, getAvailableModels } from "../services/api";
 import FormattedMessage from "./FormattedMessage";
+import { useVoiceChat } from "../hooks/useVoiceChat";
 
 const DEFAULT_MODEL_TIERS = [
     { tier: "fast", label: "Fast", reasoning_level: "Low", model: "openai/gpt-oss-20b", description: "Fastest response (20B, low reasoning)" },
@@ -22,6 +23,38 @@ function Chat({
     const [pendingAmbiguity, setPendingAmbiguity] = useState(null);
     const [confirming, setConfirming] = useState(false);
     const messagesEndRef = useRef(null);
+
+        const {
+        voiceActive,
+        voiceState,
+        voiceError,
+        liveTranscript,
+        toggleVoice,
+    } = useVoiceChat({
+        conversation,
+        modelTier,
+        onTranscript: (spokenCommand) => {
+            setConversation((previous) => [
+                ...previous,
+                { role: "user", content: spokenCommand },
+            ]);
+        },
+        onResponse: (payload) => {
+            const result = payload.result || {};
+            setConversation((previous) => [
+                ...previous,
+                {
+                    role: "assistant",
+                    content: payload.text || "JAMES processed the message.",
+                    modelInfo: result.model_info || null,
+                    latencyMs: result.timings?.total_ms ?? null,
+                },
+            ]);
+            if (payload.result) {
+                onProcessed(payload.result);
+            }
+        },
+    });
 
     useEffect(() => {
         getAvailableModels()
@@ -317,6 +350,19 @@ function Chat({
                     <span>{error}</span>
                 </div>
             )}
+            {voiceError && (
+                <div className="chat-error">
+                    <strong>Voice Error:</strong>
+                    <span>{voiceError}</span>
+                </div>
+            )}
+
+            {voiceActive && liveTranscript && (
+                <div className="live-transcript-preview" aria-live="polite">
+                    <span className="live-transcript-badge">LIVE</span>
+                    <span>{liveTranscript}</span>
+                </div>
+            )}
 
 
             <div className="chat-input-section">
@@ -335,18 +381,57 @@ function Chat({
                 <div className="input-footer">
 
                     <span className="input-hint">
-                        Enter to send · Shift + Enter for new line
+                        {voiceActive
+                            ? voiceState === "wake_listening"
+                                ? "Voice: wake listening (say 'Hey James' or click mic)"
+                                : `Voice: ${voiceState.replace("_", " ")}`
+                            : "Enter to send · Shift + Enter for new line"}
                     </span>
 
-                    <button
-                        className="send-button"
-                        onClick={handleSend}
-                        disabled={
-                            loading || !message.trim()
-                        }
-                    >
-                        {loading ? "Processing..." : "Send"}
-                    </button>
+                    <div className="input-actions">
+                        <button
+                            type="button"
+                            className={`voice-icon-btn state-${voiceActive ? voiceState : "idle"}`}
+                            onClick={toggleVoice}
+                            disabled={loading}
+                            aria-label={
+                                voiceActive && voiceState !== "wake_listening" && voiceState !== "idle"
+                                    ? `Stop active reply and return to wake listening (${voiceState.replace("_", " ")})`
+                                    : "Start active voice conversation"
+                            }
+                            title={
+                                voiceActive
+                                    ? voiceState === "wake_listening"
+                                        ? "Ready for 'Hey James' — click to speak immediately"
+                                        : `Voice active: ${voiceState.replace("_", " ")} (click to stop & return to wake listening)`
+                                    : "Voice muted — click to start active voice"
+                            }
+                        >
+                            {voiceActive && voiceState !== "idle" ? (
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                    <line x1="12" x2="12" y1="19" y2="22" />
+                                </svg>
+                            ) : (
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                    <line x1="12" x2="12" y1="19" y2="22" />
+                                </svg>
+                            )}
+                        </button>
+
+                        <button
+                            className="send-button"
+                            onClick={handleSend}
+                            disabled={
+                                loading || !message.trim()
+                            }
+                        >
+                            {loading ? "Processing..." : "Send"}
+                        </button>
+                    </div>
 
                 </div>
 
