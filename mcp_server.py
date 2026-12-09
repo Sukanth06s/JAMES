@@ -47,7 +47,11 @@ from mcp.server.transport_security import TransportSecuritySettings  # noqa: E40
 
 with contextlib.redirect_stdout(sys.stderr):
     from config import MEMORY_PATH
-    from core.embeddings import remove_observation_vector, store_observation_vector
+    from core.embeddings import (
+        remove_observation_vector,
+        reset_in_memory_vectors,
+        store_observation_vector,
+    )
     from core.episode import merge_episodes, move_observation_to_episode, split_episode
     from core.processor import confirm_ambiguous_match, ingest_observation
     from core.registry import register_alias
@@ -62,6 +66,7 @@ with contextlib.redirect_stdout(sys.stderr):
         retrieve_stable_memory,
     )
     from storage.db import (
+        clear_all_memory,
         delete_observation,
         get_current_user_id,
         is_postgres_enabled,
@@ -518,6 +523,43 @@ def james_stable_memory(
             aliases = register_alias(alias=alias_from, canonical=alias_to)
             return {"status": "alias_saved", "aliases": aliases}
     return {"status": "error", "error": f"Unknown action '{action}'. Use list, pin, forget, or alias."}
+
+
+@mcp.tool()
+def james_reset_memory(confirm: str = "") -> dict:
+    """Erase ALL stored memories (episodes, candidates, observations, vectors, and stable memory) for the active user only.
+
+    WARNING: Destructive! Call ONLY when the user explicitly asks to wipe/reset all JAMES memory.
+    Never call without user intent. Requires exact confirmation string confirm='RESET ALL MEMORY'.
+    """
+    if (confirm or "").strip().upper() != "RESET ALL MEMORY":
+        return {
+            "status": "confirmation_required",
+            "user_id": get_current_user_id(),
+            "message": (
+                "Refused to wipe memory without explicit confirmation. "
+                "Ask the user to confirm erasing ALL JAMES memory, then re-call with confirm='RESET ALL MEMORY'."
+            ),
+        }
+
+    with contextlib.redirect_stdout(sys.stderr):
+        with tenant_lock():
+            clear_all_memory()
+            reset_in_memory_vectors()
+            eps = load_all_episodes()
+            cands = load_all_candidates()
+            obs = load_all_observations()
+
+    return {
+        "status": "reset",
+        "user_id": get_current_user_id(),
+        "counts": {
+            "episodes": len(eps),
+            "candidates": len(cands),
+            "observations": len(obs),
+        },
+        "message": "All memory for this user profile has been cleared. Your MCP URL and token remain active.",
+    }
 
 
 @mcp.tool()

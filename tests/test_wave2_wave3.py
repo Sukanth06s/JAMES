@@ -34,6 +34,7 @@ from storage.db import (  # noqa: E402
     append_observation,
     load_all_candidates,
     load_all_episodes,
+    load_all_observations,
     load_user_profile,
     reset_current_user_id,
     set_current_user_id,
@@ -232,6 +233,31 @@ def _run_wave23_tests():
         active_sm = list_stable_memory()
         assert any("May 5" in i["text"] for i in active_sm)
         assert not any("April 1" in i["text"] for i in active_sm)
+
+        # 5. Tenant-scoped james_reset_memory safety & cross-tenant isolation
+        other_tok = set_current_user_id("wave3_other_tenant")
+        try:
+            mcp_server.james_remember(text="Other user keeps this secret note.", topics=["other"], entities=["KeepMe"])
+            assert len(load_all_observations()) == 1
+        finally:
+            reset_current_user_id(other_tok)
+
+        refused = mcp_server.james_reset_memory()
+        assert refused["status"] == "confirmation_required"
+        assert len(load_all_observations()) > 0
+
+        wiped = mcp_server.james_reset_memory(confirm="RESET ALL MEMORY")
+        assert wiped["status"] == "reset"
+        assert len(load_all_observations()) == 0
+        assert len(load_all_episodes()) == 0
+        assert len(load_all_candidates()) == 0
+        assert len(list_stable_memory()) == 0
+
+        other_tok2 = set_current_user_id("wave3_other_tenant")
+        try:
+            assert len(load_all_observations()) == 1
+        finally:
+            reset_current_user_id(other_tok2)
 
     finally:
         reset_current_user_id(t_w3)
