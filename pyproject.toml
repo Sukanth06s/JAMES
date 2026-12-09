@@ -1,6 +1,6 @@
 [project]
 name = "james-memory"
-version = "1.0.7"
+version = "1.0.8"
 description = "100% local persistent adaptive memory MCP server for Claude Desktop, Claude Code, and Gemini."
 requires-python = ">=3.10,<3.14"
 dependencies = [

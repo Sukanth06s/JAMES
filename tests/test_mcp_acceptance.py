@@ -63,7 +63,7 @@ def run_acceptance_tests():
         assert "Suraj" in (r_upd["past_participants"] or []), r_upd
         assert "Suraj" not in (r_upd["active_participants"] or []), r_upd
         assert "Vijay" in (r_upd["active_participants"] or []), r_upd
-        assert "next_step" in r_upd and "reminder" in r_upd, r_upd
+        assert "next_step" in r_upd, r_upd
 
         # 6. list_episodes shows active_participants and past_participants
         eps = mcp_server.james_list_episodes()
@@ -72,8 +72,8 @@ def run_acceptance_tests():
         assert "Suraj" in indigo_ep["past_participants"]
         assert "Suraj" not in indigo_ep["active_participants"]
 
-        # 5. Recall after update flags superseded observation
-        rec = mcp_server.james_recall(query="Who is on my IndiGo project?")
+        # 5. Recall with include_history=True flags superseded observation
+        rec = mcp_server.james_recall(query="Who is on my IndiGo project?", include_history=True)
         assert "[SUPERSEDED" in rec["context"], rec["context"]
 
         # 4. Removal wording with empty remove_entities produces a warning

@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "james-memory",
   "display_name": "JAMES Persistent Memory",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "100% local, zero-API-key episodic & semantic memory for Claude Desktop powered by FastEmbed 384-D vectors.",
   "author": {
     "name": "Sukanth Saravanan"
@@ -33,12 +33,40 @@
       "description": "Proactively store durable facts, projects, teammates, deadlines, decisions, and updates in JAMES."
     },
     {
+      "name": "james_forget",
+      "description": "Delete an observation, its vector, episode/candidate links, and derived stable memory."
+    },
+    {
+      "name": "james_edit",
+      "description": "Edit an existing observation's text, topics, entities, or attribute key in place."
+    },
+    {
       "name": "james_confirm_episode",
       "description": "Confirm or separate an ambiguous episode match returned by james_remember."
     },
     {
       "name": "james_list_episodes",
       "description": "List all permanent memory episodes with active_participants and past_participants."
+    },
+    {
+      "name": "james_merge_episodes",
+      "description": "Merge two duplicate or related episodes into one."
+    },
+    {
+      "name": "james_split_episode",
+      "description": "Split misplaced observations out of an episode into a new episode."
+    },
+    {
+      "name": "james_move_observation",
+      "description": "Move an observation to a different episode."
+    },
+    {
+      "name": "james_stable_memory",
+      "description": "Inspect, pin, forget, or register canonical aliases in derived Stable User Memory."
+    },
+    {
+      "name": "james_reset_memory",
+      "description": "Erase all stored local memory for the active profile when confirmed with 'RESET ALL MEMORY'."
     },
     {
       "name": "james_health",

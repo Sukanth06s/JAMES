@@ -21,6 +21,7 @@ from core.episode import merge_episodes
 from core.candidate import prune_stale_candidates
 from core.retrieval import retrieve_context, retrieve_relevant_episodes, retrieve_relevant_observations
 from core.embeddings import get_embedding_model, _ensure_vector_store_loaded, reset_in_memory_vectors
+from core.security import has_sensitive_data
 from llm.extractor import MODEL_PRESETS
 from storage.db import (
     load_all_episodes,
@@ -187,6 +188,11 @@ def get_models():
 
 @app.post("/chat")
 def chat(request: ChatRequest):
+    if has_sensitive_data(request.message):
+        raise HTTPException(
+            status_code=400,
+            detail="Rejected: message appears to contain sensitive credentials, API keys, or ID/card numbers.",
+        )
     result = process_input(
         request.message,
         conversation=request.conversation,

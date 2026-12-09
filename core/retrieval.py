@@ -19,6 +19,7 @@ import re
 from typing import List, Dict, Any, Optional, Set, Iterable
 from storage.db import load_all_episodes, load_all_observations
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
+from core.registry import canonicalize_term, get_active_aliases
 
 
 _STOP_WORDS = {
@@ -57,12 +58,18 @@ def append_unique_ci(target: List[str], items: Optional[Iterable[Any]]) -> None:
             target.append(item)
 
 
-# Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens.
+# Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens,
+# and normalizing common canonical aliases (e.g. k8s -> kubernetes, pg -> postgres).
 def tokenize(text: str) -> Set[str]:
     if not text:
         return set()
+    aliases = get_active_aliases()
     raw = re.findall(r"[a-zA-Z0-9]+", text.lower())
-    return {t for t in raw if len(t) > 1 and not t.isdigit() and t not in _STOP_WORDS}
+    return {
+        canonicalize_term(t, aliases)
+        for t in raw
+        if len(t) > 1 and not t.isdigit() and t not in _STOP_WORDS
+    }
 
 
 # Computes exact Jaccard similarity |A ∩ B| / |A ∪ B| on two collections of strings (case-insensitive).
@@ -112,9 +119,9 @@ def token_jaccard_similarity(
     if ignore_generic_entities:
         filtered_a = tokens_a - _GENERIC_ENTITY_TOKENS
         filtered_b = tokens_b - _GENERIC_ENTITY_TOKENS
-        # Only use filtered sets if both still have at least one specific token
-        if filtered_a and filtered_b:
-            tokens_a, tokens_b = filtered_a, filtered_b
+        if not filtered_a or not filtered_b:
+            return 0.0
+        tokens_a, tokens_b = filtered_a, filtered_b
 
     if not tokens_a or not tokens_b:
         return 0.0
@@ -285,14 +292,19 @@ def retrieve_relevant_observations(
     observations: Optional[List[Dict[str, Any]]] = None,
     top_k: int = 5,
     threshold: float = 0.25,
-    prepared_query: Optional[Dict[str, Any]] = None
+    prepared_query: Optional[Dict[str, Any]] = None,
+    include_ineligible: bool = False,
 ) -> List[Dict[str, Any]]:
+    from core.observation import is_observation_eligible, is_observation_expired
+
     if observations is None:
         observations = load_all_observations()
 
     pq = prepared_query or prepare_query(query)
     scored = []
     for obs in observations:
+        if not include_ineligible and (not is_observation_eligible(obs) or is_observation_expired(obs)):
+            continue
         score = score_observation(pq, obs)
         if score >= threshold:
             scored.append({**obs, "_relevance_score": score})
@@ -332,20 +344,29 @@ def retrieve_context(
     query_or_message: str,
     conversation: Optional[List[Dict[str, str]]] = None,
     top_k_episodes: int = 2,
-    top_k_observations: int = 4
+    top_k_observations: int = 4,
+    include_ineligible: bool = False,
 ) -> List[Dict[str, Any]]:
+    from core.observation import is_observation_eligible, is_observation_expired
+
     episodes = load_all_episodes()
     observations = load_all_observations()
+    active_observations = (
+        observations
+        if include_ineligible
+        else [o for o in observations if is_observation_eligible(o) and not is_observation_expired(o)]
+    )
 
     pq = prepare_query(query_or_message, conversation=conversation)
 
-    # 1. Independent observation search
+    # 1. Independent observation search (excludes ineligible/expired by default; Candidates never queried)
     top_obs = retrieve_relevant_observations(
         query=pq["text"],
-        observations=observations,
+        observations=active_observations,
         top_k=top_k_observations,
         threshold=0.28,
-        prepared_query=pq
+        prepared_query=pq,
+        include_ineligible=include_ineligible,
     )
 
     # 2. Independent episode search
@@ -479,13 +500,27 @@ def retrieve_context(
     return results[:max(top_k_episodes + 1, len(results))]
 
 
-# Formats retrieved episodes and observations into a readable text block for injection into the LLM prompt.
-def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]]) -> str:
-    if not retrieved_context:
+# Formats retrieved stable memory, episodes, and observations into a readable text block.
+def format_retrieved_context_for_prompt(
+    retrieved_context: List[Dict[str, Any]],
+    include_history: bool = False,
+    stable_items: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    if not retrieved_context and not stable_items:
         return "None"
 
     lines = []
-    for ep in retrieved_context:
+    if stable_items:
+        lines.append("Stable User Memory (durable facts & preferences):")
+        for item in stable_items:
+            cat = item.get("category", "fact")
+            txt = str(item.get("text") or "").strip()
+            sid = item.get("id", "")
+            pin_tag = " [pinned]" if item.get("pinned") else ""
+            lines.append(f"  - [{sid} | {cat}{pin_tag}] \"{txt}\"")
+        lines.append("")
+
+    for ep in (retrieved_context or []):
         title = ep.get("title", "Untitled Context")
         ep_id = ep.get("episode_id", "")
         topics = ", ".join(ep.get("topics", [])) or "None"
@@ -505,20 +540,32 @@ def format_retrieved_context_for_prompt(retrieved_context: List[Dict[str, Any]])
             ep.get("observations", []),
             key=lambda o: o.get("timestamp") or ""
         )
-        if obs_list:
-            lines.append("  Related Observations (chronological):")
-            for obs in obs_list:
+        active_obs = [o for o in obs_list if o.get("status") != "superseded"]
+        superseded_obs = [o for o in obs_list if o.get("status") == "superseded"]
+
+        if active_obs:
+            lines.append("  Current Observations (chronological):")
+            for obs in active_obs:
                 obs_id = obs.get("id", "")
                 ts = obs.get("timestamp", "")
                 ts_str = f" | {ts}" if ts else ""
                 text = obs.get("text", "").strip()
                 intent = obs.get("intent", "")
                 intent_str = f" [intent: {intent}]" if intent else ""
-                sup_flag = ""
-                if obs.get("status") == "superseded":
-                    by_id = obs.get("superseded_by")
-                    sup_flag = f" [SUPERSEDED by {by_id}]" if by_id else " [SUPERSEDED]"
-                lines.append(f"    - [{obs_id}{ts_str}]{intent_str}{sup_flag} \"{text}\"")
+                lines.append(f"    - [{obs_id}{ts_str}]{intent_str} \"{text}\"")
+
+        if include_history and superseded_obs:
+            lines.append("  Superseded History (outdated):")
+            for obs in superseded_obs:
+                obs_id = obs.get("id", "")
+                ts = obs.get("timestamp", "")
+                ts_str = f" | {ts}" if ts else ""
+                text = obs.get("text", "").strip()
+                by_id = obs.get("superseded_by")
+                sup_flag = f" [SUPERSEDED by {by_id}]" if by_id else " [SUPERSEDED]"
+                lines.append(f"    - [{obs_id}{ts_str}]{sup_flag} \"{text}\"")
+        elif superseded_obs:
+            lines.append(f"  Superseded History: {len(superseded_obs)} outdated observation(s) hidden (pass include_history=True to view).")
         lines.append("")
 
     return "\n".join(lines).strip()

@@ -45,6 +45,7 @@ const TOOLS_META = [
         query: { type: "string" },
         top_k_episodes: { type: "integer", default: 3 },
         top_k_observations: { type: "integer", default: 4 },
+        include_history: { type: "boolean", default: false },
       },
       required: ["query"],
     },
@@ -63,11 +64,41 @@ const TOOLS_META = [
         remove_entities: { type: "array", items: { type: "string" } },
         summary: { type: "string", default: "" },
         takeaway: { type: "string", default: "" },
+        attribute: { type: "string", default: "" },
+        source: { type: "string", default: "user_stated" },
         added_entities: { type: "array", items: { type: "string" } },
         removed_entities: { type: "array", items: { type: "string" } },
         entity_types: { type: "object" },
+        valid_until: { type: "string" },
+        eligible: { type: "boolean" },
+        idempotency_key: { type: "string", default: "" },
+        confidence: { type: "number", default: 1.0 },
       },
       required: ["text", "topics"],
+    },
+  },
+  {
+    name: "james_forget",
+    description: "Delete an observation, its vector, episode/candidate links, and derived stable memory.",
+    inputSchema: {
+      type: "object",
+      properties: { obs_id: { type: "string" } },
+      required: ["obs_id"],
+    },
+  },
+  {
+    name: "james_edit",
+    description: "Edit an existing observation's text, topics, entities, or attribute key in place.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        obs_id: { type: "string" },
+        text: { type: "string" },
+        topics: { type: "array", items: { type: "string" } },
+        entities: { type: "array", items: { type: "string" } },
+        attribute: { type: "string" },
+      },
+      required: ["obs_id"],
     },
   },
   {
@@ -89,6 +120,68 @@ const TOOLS_META = [
     description:
       "List all permanent memory episodes with titles, topics, active_participants, and past_participants.",
     inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "james_merge_episodes",
+    description: "Merge two duplicate or related episodes into one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target_episode_id: { type: "string" },
+        source_episode_id: { type: "string" },
+      },
+      required: ["target_episode_id", "source_episode_id"],
+    },
+  },
+  {
+    name: "james_split_episode",
+    description: "Split selected observation IDs out of an episode into a new episode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        episode_id: { type: "string" },
+        obs_ids: { type: "array", items: { type: "string" } },
+        new_title: { type: "string", default: "" },
+      },
+      required: ["episode_id", "obs_ids"],
+    },
+  },
+  {
+    name: "james_move_observation",
+    description: "Move an observation from its current episode/candidate to target_episode_id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        obs_id: { type: "string" },
+        target_episode_id: { type: "string" },
+      },
+      required: ["obs_id", "target_episode_id"],
+    },
+  },
+  {
+    name: "james_stable_memory",
+    description: "Inspect, pin, forget, or register aliases in derived Stable User Memory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", default: "list" },
+        item_id: { type: "string", default: "" },
+        text: { type: "string", default: "" },
+        category: { type: "string", default: "fact" },
+        entities: { type: "array", items: { type: "string" } },
+        attribute: { type: "string", default: "" },
+        alias_from: { type: "string", default: "" },
+        alias_to: { type: "string", default: "" },
+      },
+    },
+  },
+  {
+    name: "james_reset_memory",
+    description: "Erase ALL stored local memory for the active profile when explicitly confirmed with confirm='RESET ALL MEMORY'.",
+    inputSchema: {
+      type: "object",
+      properties: { confirm: { type: "string", default: "" } },
+    },
   },
   {
     name: "james_health",
