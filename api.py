@@ -14,10 +14,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from core.processor import process_input, confirm_ambiguous_match
-from core.episode import merge_episodes
+from core.episode import merge_episodes, move_observation_to_episode, split_episode
 from core.candidate import prune_stale_candidates
+from core.registry import register_alias
 from core.retrieval import retrieve_context, retrieve_relevant_episodes, retrieve_relevant_observations
-from core.embeddings import get_embedding_model, _ensure_vector_store_loaded, reset_in_memory_vectors
+from core.security import has_sensitive_data
+from core.stable_memory import (
+    forget_stable_memory,
+    list_stable_memory,
+    pin_stable_memory,
+    remove_stable_memory_for_obs,
+)
+from core.embeddings import (
+    get_embedding_model,
+    _ensure_vector_store_loaded,
+    remove_observation_vector,
+    reset_in_memory_vectors,
+)
 from llm.extractor import MODEL_PRESETS
 from storage.db import (
     load_all_episodes,
@@ -25,6 +38,7 @@ from storage.db import (
     load_all_candidates,
     load_decision_logbook,
     load_query_timings,
+    delete_observation,
     clear_all_memory,
     clear_query_timings,
 )
@@ -76,6 +90,11 @@ def get_models():
 
 @app.post("/chat")
 def chat(request: ChatRequest):
+    if has_sensitive_data(request.message):
+        raise HTTPException(
+            status_code=400,
+            detail="Rejected: message appears to contain sensitive credentials, API keys, or ID/card numbers.",
+        )
     result = process_input(
         request.message,
         conversation=request.conversation,
@@ -158,6 +177,29 @@ class MergeEpisodesRequest(BaseModel):
     source_episode_id: str
 
 
+class SplitEpisodeRequest(BaseModel):
+    episode_id: str
+    obs_ids: list[str]
+    new_title: str = ""
+
+
+class MoveObservationRequest(BaseModel):
+    obs_id: str
+    target_episode_id: str
+
+
+class PinStableMemoryRequest(BaseModel):
+    text: str
+    category: str = "fact"
+    entities: list[str] = []
+    attribute: str = ""
+
+
+class RegisterAliasRequest(BaseModel):
+    alias: str
+    canonical: str
+
+
 @app.post("/episodes/confirm")
 def confirm_episode(request: ConfirmEpisodeRequest):
     try:
@@ -179,6 +221,67 @@ def merge_episodes_endpoint(request: MergeEpisodesRequest):
             detail="One or both episode IDs were not found or were identical"
         )
     return merged
+
+
+@app.post("/episodes/split")
+def split_episode_endpoint(request: SplitEpisodeRequest):
+    try:
+        return split_episode(request.episode_id, request.obs_ids, new_title=request.new_title)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.post("/episodes/move")
+def move_observation_endpoint(request: MoveObservationRequest):
+    try:
+        return move_observation_to_episode(request.obs_id, request.target_episode_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+
+
+@app.delete("/observations/{obs_id}")
+def delete_observation_endpoint(obs_id: str):
+    deleted = delete_observation(obs_id)
+    remove_stable_memory_for_obs(obs_id)
+    if deleted:
+        remove_observation_vector(obs_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Observation '{obs_id}' not found")
+    return {"status": "deleted", "obs_id": obs_id}
+
+
+@app.get("/stable-memory")
+def get_stable_memory_endpoint():
+    items = list_stable_memory(include_inactive=False)
+    return {"count": len(items), "items": items}
+
+
+@app.post("/stable-memory/pin")
+def pin_stable_memory_endpoint(request: PinStableMemoryRequest):
+    try:
+        return pin_stable_memory(
+            text=request.text,
+            category=request.category,
+            entities=request.entities,
+            attribute=request.attribute,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.delete("/stable-memory/{item_id}")
+def delete_stable_memory_endpoint(item_id: str):
+    if not forget_stable_memory(item_id):
+        raise HTTPException(status_code=404, detail=f"Stable memory item '{item_id}' not found")
+    return {"status": "deleted", "item_id": item_id}
+
+
+@app.post("/aliases")
+def register_alias_endpoint(request: RegisterAliasRequest):
+    try:
+        return {"aliases": register_alias(request.alias, request.canonical)}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @app.post("/candidates/prune")

@@ -14,37 +14,39 @@ MODEL_NAME="qwen3:8b"
 # model is defaulted here
 # change here ->change everywhere
 
+import os
+
 # ── Memory file paths ────────────────────────────────────
-MEMORY_PATH ="./memory/"
+MEMORY_PATH = os.getenv("JAMES_MEMORY_PATH") or "./memory/"
 # Root folder that holds all json memory files
-OBSERVATIONS_FILE="./memory/observations.json"
+OBSERVATIONS_FILE = os.path.join(MEMORY_PATH, "observations.json")
 # every raw observations from user input is appended here
 # format : json array [{...},{...}]
-CANDIDATES_FILE="./memory/candidates.json"
+CANDIDATES_FILE = os.path.join(MEMORY_PATH, "candidates.json")
 #temporary memories built b4 becoming into episode
 #format: json array [{...},{...}]
-EPISODES_FILE="./memory/episodes.json" 
+EPISODES_FILE = os.path.join(MEMORY_PATH, "episodes.json")
 # grouped structured context built from candidate
 #format : json array 
-USER_PROFILE_FILE="./memory/user_profile.json"
+USER_PROFILE_FILE = os.path.join(MEMORY_PATH, "user_profile.json")
 # long term stable user facts
 #format: json object {...}
 
 # ── Dense Vector Sidecar File ────────────────────────────
-VECTORS_FILE="./memory/vectors.npz"
+VECTORS_FILE = os.path.join(MEMORY_PATH, "vectors.npz")
 # stores dense 384-dimensional vector embeddings for observations
 # format: compressed numpy archive mapping obs_id -> vector array
 
 # ── Permanent Decision Logbook ───────────────────────────
-DECISION_LOGBOOK_FILE="./memory/decision_logbook.json"
+DECISION_LOGBOOK_FILE = os.path.join(MEMORY_PATH, "decision_logbook.json")
 # permanent audit log explaining why each observation was matched, held as ambiguous,
 # routed to candidates, or promoted, along with all per-episode scoring metrics
 
 # ── Query Timings Store ──────────────────────────────────
-QUERY_TIMINGS_FILE="./memory/query_timings.json"
+QUERY_TIMINGS_FILE = os.path.join(MEMORY_PATH, "query_timings.json")
 # stores per-query execution time breakdowns across pipeline stages
 
 # ── ID counters file ─────────────────────────────────────
-ID_COUNTERS_FILE="./memory/id_counters.json"
+ID_COUNTERS_FILE = os.path.join(MEMORY_PATH, "id_counters.json")
 # tracks the last numeric suffix of obj_xx and epi_xx ids
 #format : {"obj":0, "epi":0}
