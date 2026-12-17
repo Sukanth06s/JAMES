@@ -1,6 +1,6 @@
-# JAMES Claude — Local `.mcpb` & Stdio MCP (`gemini-and-claude` branch)
+# JAMES Claude — Local `.mcpb` & Stdio MCP (`claude` branch)
 
-> **Branch Role:** `gemini-and-claude` is the 100% local **Claude Desktop** and **Claude Code** MCP extension branch. Unlike `main` (FastAPI REST + voice) and `ORINIGINAL-actual-gemini` (hosted multi-tenant HTTP MCP + Supabase), this branch runs locally over `stdio` with zero cloud servers or external databases.
+> **Branch Role:** `claude` is the 100% local **Claude Desktop** and **Claude Code** MCP extension branch. Unlike `main` (FastAPI REST + voice) and `gemini-and-gpt` (hosted multi-tenant HTTP MCP + Supabase), this branch runs locally over `stdio` with zero cloud servers or external databases.
 
 ---
 
@@ -28,7 +28,7 @@ Exposes the full **13 JAMES MCP tools/resources** over local `stdio` transport:
 
 ---
 
-## 3. Recent Branch Changes (`gemini-and-claude`)
+## 3. Recent Branch Changes (`claude`)
 
 1. **Wave 1–3 Sync & `.mcpb` v1.0.8 (`939c6c6`):** Synced all 13 MCP tools (`james_stable_memory`, `james_split_episode`, `james_move_observation`, `james_reset_memory`, `core/attributes.py`, `core/registry.py`, `core/security.py`), rebuilt `james-memory.mcpb` (`v1.0.8`), and dropped the obsolete Hugging Face `app.py` deployment.
 2. **Offline-First Embedding Cache (synced from `main`):** Updated `core/embeddings.py` to cache `BAAI/bge-small-en-v1.5` in `.cache/fastembed` (or `FASTEMBED_CACHE_PATH`) with `local_files_only=True` first and `_EMBED_INIT_FAILED` guard so Claude Desktop restarts load locally without re-downloading.
