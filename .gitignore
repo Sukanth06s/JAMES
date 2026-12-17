@@ -11,3 +11,9 @@ memory/*.tmp*
 memory/users/
 
 node_modules
+.venv/
+.env
+__pycache__/
+frontend/node_modules/
+frontend/dist/
+.cache/
