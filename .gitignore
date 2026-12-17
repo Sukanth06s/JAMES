@@ -13,3 +13,4 @@ memory/users/
 memory/.*secret*
 
 node_modules
+.cache/

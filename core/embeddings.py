@@ -12,6 +12,7 @@ Features:
 """
 
 from collections import OrderedDict
+import os
 import threading
 from typing import List, Optional, Dict, Tuple
 import numpy as np
@@ -29,28 +30,58 @@ MAX_CACHED_TENANTS = 64
 MAX_TEXT_CACHE_ENTRIES = 2048
 
 _EMBED_MODEL = None
+_EMBED_INIT_FAILED = False
 _MODEL_LOCK = threading.Lock()
 _CACHE_LOCK = threading.RLock()
 _TEXT_VECTOR_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
 _OBS_VECTOR_STORES: "OrderedDict[str, Tuple[int, Dict[str, np.ndarray]]]" = OrderedDict()
 
 
+def _get_embed_cache_dir() -> str:
+    """
+    Returns a persistent local directory for caching fastembed ONNX models.
+    Respects FASTEMBED_CACHE_PATH or JAMES_EMBED_CACHE_DIR if set; otherwise
+    uses <repo_root>/.cache/fastembed.
+    """
+    env_dir = os.getenv("FASTEMBED_CACHE_PATH") or os.getenv("JAMES_EMBED_CACHE_DIR")
+    if env_dir:
+        cache_path = os.path.abspath(env_dir)
+    else:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cache_path = os.path.join(repo_root, ".cache", "fastembed")
+    os.makedirs(cache_path, exist_ok=True)
+    return cache_path
+
+
 # Lazily loads and caches the fastembed BAAI/bge-small-en-v1.5 embedding model singleton.
 def get_embedding_model():
     """
     Returns the singleton TextEmbedding instance.
-    Loads once on startup (thread-safe).
+    Loads once on startup (thread-safe), preferring offline local cache first
+    so restarts do not re-check or re-download from Hugging Face Hub.
     """
-    global _EMBED_MODEL
-    if _EMBED_MODEL is None:
+    global _EMBED_MODEL, _EMBED_INIT_FAILED
+    if _EMBED_MODEL is None and not _EMBED_INIT_FAILED:
         with _MODEL_LOCK:
-            if _EMBED_MODEL is None:
+            if _EMBED_MODEL is None and not _EMBED_INIT_FAILED:
                 try:
                     from fastembed import TextEmbedding
-                    _EMBED_MODEL = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+                    cache_dir = _get_embed_cache_dir()
+                    try:
+                        _EMBED_MODEL = TextEmbedding(
+                            model_name="BAAI/bge-small-en-v1.5",
+                            cache_dir=cache_dir,
+                            local_files_only=True,
+                        )
+                    except Exception:
+                        _EMBED_MODEL = TextEmbedding(
+                            model_name="BAAI/bge-small-en-v1.5",
+                            cache_dir=cache_dir,
+                        )
                 except Exception as e:
                     print(f"[embeddings] Warning: Could not initialize fastembed: {e}")
                     _EMBED_MODEL = None
+                    _EMBED_INIT_FAILED = True
     return _EMBED_MODEL
 
 
