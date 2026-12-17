@@ -1,0 +1,48 @@
+# JAMES Original — Local Web App & Real-Time Voice (`main` branch)
+
+> **Branch Role:** `main` is the standalone local JAMES implementation combining the Wave 1–3 memory engine, a FastAPI REST server, a React web UI, and a full-duplex real-time streaming voice pipeline. Unlike `ORINIGINAL-actual-gemini` and `gemini-and-claude`, `main` does **not** expose an MCP server or Supabase multi-tenant auth.
+
+---
+
+## 1. Why This Implementation Exists
+
+- **Direct Local Control:** Provides an immediate HTTP/REST + browser UI loop for testing memory formation, episode curation, decision logbooks, and query timings locally without external auth or MCP clients.
+- **Real-Time Voice Interaction:** Integrates the `suraj-voice` streaming pipeline directly into `api.py` (`/ws/voice`) and `frontend/` so users can speak naturally with wake-word/VAD detection, barge-in support, and low-latency TTS playback backed by JAMES memory retrieval.
+
+---
+
+## 2. Branch-Specific Components & Endpoints
+
+### 2.1 FastAPI Server ([api.py](api.py))
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST /chat` | Guards input with `has_sensitive_data()`, runs `process_input()`, and returns memory + LLM response |
+| `GET` / `POST /retrieve` | Queries `retrieve_context()` directly for inspection/debugging |
+| `GET /episodes`, `GET /episodes/{id}`, `GET /episodes/{id}/observations` | Inspects episodes and linked observations |
+| `POST /episodes/confirm`, `POST /episodes/merge`, `POST /episodes/split`, `POST /episodes/move` | Full interactive episode curation |
+| `DELETE /observations/{obs_id}` | Deletes an observation, its stable memory links, and its vector entry |
+| `GET /stable-memory`, `POST /stable-memory/pin`, `DELETE /stable-memory/{id}` | Lists, pins, and forgets Stable User Memory items |
+| `POST /aliases` | Registers canonical entity aliases via `register_alias()` |
+| `GET /candidates`, `POST /candidates/prune` | Inspects and prunes stale candidates |
+| `GET /logbook`, `GET /timings`, `POST /timings/clear`, `POST /memory/clear` | Audit logbook, latency breakdowns, and local memory reset |
+| `WS /ws/voice` | Full-duplex streaming voice pipeline (`voice_websocket`) |
+
+### 2.2 Streaming Voice Pipeline (`voice/`)
+- **[voice/config.py](voice/config.py):** `VoiceConfig` dataclass & `.env` loading (`DEEPGRAM_API_KEY`, sample rates, VAD/chunk thresholds).
+- **[voice/stt.py](voice/stt.py):** `DeepgramLiveClient` streaming Speech-to-Text over `websockets`.
+- **[voice/vad.py](voice/vad.py):** Energy/frame-based Voice Activity Detection (`numpy`).
+- **[voice/wake_word.py](voice/wake_word.py) & [voice/speech_format.py](voice/speech_format.py):** Wake-word extraction (`extract_wake_command`) and `sanitize_for_speech()` text cleanup for TTS.
+- **[voice/tts.py](voice/tts.py):** `SentenceChunker`, `clean_spoken_chunk`, and `stream_deepgram_tts_pcm` over `httpx`.
+
+### 2.3 React Frontend (`frontend/`)
+- **[frontend/public/pcm-processor.js](frontend/public/pcm-processor.js):** `AudioWorklet` capturing raw 16-bit PCM mic frames.
+- **[frontend/src/hooks/useVoiceChat.js](frontend/src/hooks/useVoiceChat.js):** WebSocket client hook managing mic streaming, TTS audio queue, and barge-in interruption.
+- **[frontend/src/components/Chat.jsx](frontend/src/components/Chat.jsx) & [frontend/src/App.css](frontend/src/App.css):** Voice toggle/status controls integrated into the chat UI.
+
+---
+
+## 3. Recent Branch Changes (`main`)
+
+1. **Wave 1–3 + Local REST Alignment (`58f68c8`):** Upgraded local `main` to parity with the Wave 1–3 engine (`core/stable_memory.py`, `core/attributes.py`, `core/registry.py`, `core/security.py`), `JAMES_MEMORY_PATH` support in `config.py`, and added REST endpoints for split/move/stable-memory/aliases/delete.
+2. **Voice Pipeline Merge (`4a8f331`):** Merged `suraj-voice` (`c4160f1`) into `main`, resolving `api.py` imports so `/ws/voice` runs alongside all Wave 1–3 REST endpoints.
+3. **Offline-First Local Embedding Cache (`4a8f331`):** Updated `core/embeddings.py` to cache `BAAI/bge-small-en-v1.5` in `.cache/fastembed` with `local_files_only=True` first and an `_EMBED_INIT_FAILED` single-attempt guard so server restarts never re-download or loop on Hub checks.
