@@ -4,7 +4,7 @@ Target VM:
 - **OS:** Ubuntu 24.04 LTS
 - **Specs:** 2 vCPU, 4 GB RAM, 30 GB disk
 - **External IP:** `34.58.153.90`
-- **Branch:** `ORINIGINAL-actual-gemini`
+- **Branch:** `gemini-and-gpt`
 - **HTTPS Domain (zero DNS setup):** `https://34.58.153.90.sslip.io`
 
 ---
@@ -27,7 +27,7 @@ Before Caddy can obtain an automatic Let's Encrypt TLS certificate, ports `80` a
 ## 2. SSH Into the VM & Run Setup
 
 ```bash
-git clone -b ORINIGINAL-actual-gemini https://github.com/Sukanth06s/JAMES.git /tmp/james-src
+git clone -b gemini-and-gpt https://github.com/Sukanth06s/JAMES.git /tmp/james-src
 bash /tmp/james-src/deploy/setup_gce_ubuntu.sh
 ```
 

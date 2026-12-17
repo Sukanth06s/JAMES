@@ -1,6 +1,6 @@
 ﻿# JAMES — Master Architecture & Implementation Overview
 
-> **Scope:** This document describes the shared core JAMES memory engine (`core/`, `storage/db.py`, `config.py`) common to all branches (`main`, `ORINIGINAL-actual-gemini`, and `gemini-and-claude`). For connector-specific details, see the active branch's `james_*.md` file.
+> **Scope:** This document describes the shared core JAMES memory engine (`core/`, `storage/db.py`, `config.py`) common to all branches (`main`, `gemini-and-gpt`, and `claude`). For connector-specific details, see the active branch's `james_*.md` file.
 
 ---
 

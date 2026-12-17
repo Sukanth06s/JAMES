@@ -1,6 +1,6 @@
-# JAMES Gemini & ChatGPT — Remote Multi-Tenant HTTP MCP (`ORINIGINAL-actual-gemini` branch)
+# JAMES Gemini & ChatGPT — Remote Multi-Tenant HTTP MCP (`gemini-and-gpt` branch)
 
-> **Branch Role:** `ORINIGINAL-actual-gemini` is the hosted, multi-tenant **Streamable HTTP MCP** server built for **Gemini** and **ChatGPT** web/desktop apps. Unlike `main` (local REST + voice) and `gemini-and-claude` (local `.mcpb` stdio), this branch runs as a public HTTPS service behind Caddy with invite-only Supabase Auth and per-tenant storage isolation.
+> **Branch Role:** `gemini-and-gpt` is the hosted, multi-tenant **Streamable HTTP MCP** server built for **Gemini** and **ChatGPT** web/desktop apps. Unlike `main` (local REST + voice) and `claude` (local `.mcpb` stdio), this branch runs as a public HTTPS service behind Caddy with invite-only Supabase Auth and per-tenant storage isolation.
 
 ---
 
@@ -98,7 +98,7 @@ FastMCP generates each tool's JSON schema directly from its Python signature and
 
 ---
 
-## 3. Recent Branch Changes (`ORINIGINAL-actual-gemini`)
+## 3. Recent Branch Changes (`gemini-and-gpt`)
 
 1. **Invite-Only Supabase Auth (`a0b0cfb`):** Locked down the setup portal so only invited/approved accounts can mint or revoke `jm_...` MCP URLs.
 2. **Wave 1–3 Engine + Stable Memory (`fa52c8a`, `83df3f1`):** Added `james_stable_memory`, `james_split_episode`, `james_move_observation`, `core/attributes.py`, `core/registry.py`, `core/security.py`, and tenant-isolated vector caches.

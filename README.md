@@ -11,8 +11,8 @@
 - **Curated Memory Controls:** Supports episode merging, splitting, observation moving, entity/alias resolution, sensitive-data filtering (`sk-`, `ghp_`, `AIza`, SSNs, card numbers), decision logbooks, and per-stage latency timings.
 - **Multiple Deployment Modes:**
   - **Local JAMES + Real-Time Voice (`main`):** FastAPI REST server, React UI, and full-duplex Deepgram/Groq `/ws/voice` streaming pipeline.
-  - **Gemini & ChatGPT Remote MCP (`ORINIGINAL-actual-gemini`):** Multi-tenant Streamable HTTP MCP server with invite-only Supabase Auth and optional BYO Supabase `pgvector` storage.
-  - **Claude Desktop / Claude Code (`gemini-and-claude`):** Zero-server local `.mcpb` extension (`stdio` MCP) storing everything privately on your own machine.
+  - **Gemini & ChatGPT Remote MCP (`gemini-and-gpt`):** Multi-tenant Streamable HTTP MCP server with invite-only Supabase Auth and optional BYO Supabase `pgvector` storage.
+  - **Claude Desktop / Claude Code (`claude`):** Zero-server local `.mcpb` extension (`stdio` MCP) storing everything privately on your own machine.
 
 ## Documentation Map
 
