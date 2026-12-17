@@ -9,9 +9,9 @@ Welcome! **JAMES** can be run locally as a full-stack web + voice assistant or c
 | Mode | Branch | Best For | Where Memory Lives |
 | :--- | :--- | :--- | :--- |
 | **Local JAMES + Voice** | `main` | Local web UI, REST API, and real-time voice chat (`/ws/voice`) | `./memory/` on your machine |
-| **Gemini (Web / Desktop)** | `ORINIGINAL-actual-gemini` | Hosted HTTP MCP connector (`https://34.58.153.90.sslip.io`) | JAMES Server (zero setup) **or** your own Supabase DB |
-| **ChatGPT (Web / Desktop)** | `ORINIGINAL-actual-gemini` | Hosted HTTP MCP connector + Custom Instructions | JAMES Server (zero setup) **or** your own Supabase DB |
-| **Claude Desktop / Code** | `gemini-and-claude` | 100% private local `.mcpb` extension (`stdio` MCP) | `~/.james/memory/` on your computer |
+| **Gemini (Web / Desktop)** | `gemini-and-gpt` | Hosted HTTP MCP connector (`https://34.58.153.90.sslip.io`) | JAMES Server (zero setup) **or** your own Supabase DB |
+| **ChatGPT (Web / Desktop)** | `gemini-and-gpt` | Hosted HTTP MCP connector + Custom Instructions | JAMES Server (zero setup) **or** your own Supabase DB |
+| **Claude Desktop / Code** | `claude` | 100% private local `.mcpb` extension (`stdio` MCP) | `~/.james/memory/` on your computer |
 
 > **Shared vs. Isolated Memory (Gemini & ChatGPT):** Generate **two separate tokens** (`gemini`, `chatgpt`) to keep each assistant isolated, or generate **one shared token** and paste the same URL into both apps for cross-app shared memory.
 
@@ -44,7 +44,7 @@ cd frontend && npm run dev
 
 ---
 
-## 3. Gemini & ChatGPT Setup (`ORINIGINAL-actual-gemini` branch)
+## 3. Gemini & ChatGPT Setup (`gemini-and-gpt` branch)
 
 ### Part A (Optional): Set Up Your Own Free Supabase Database
 *Skip to Part B if you want **Zero Setup** (stored privately in an isolated folder on the JAMES server).*
@@ -189,14 +189,14 @@ Use JAMES (`james_*` tools) as my persistent cross-chat memory automatically wit
 
 ---
 
-## 4. Claude Desktop / Claude Code Setup (`gemini-and-claude` branch)
+## 4. Claude Desktop / Claude Code Setup (`claude` branch)
 
 1. Install **`uv`** once:
    - **Windows:** `winget install astral-sh.uv`
    - **macOS:** `brew install uv`
-2. Grab **`james-memory.mcpb`** (`v1.0.8`) from the **`gemini-and-claude`** branch.
+2. Grab **`james-memory.mcpb`** (`v1.0.8`) from the **`claude`** branch.
 3. Open **Claude Desktop → Settings → Extensions → Advanced Settings → Install Extension...** (or drag and drop `james-memory.mcpb`) and toggle **JAMES Persistent Memory** **ON**.
-4. *(Alternative for Claude Code / manual stdio)*: Checkout `gemini-and-claude` and point `.mcp.json` at `python mcp_server.py`.
+4. *(Alternative for Claude Code / manual stdio)*: Checkout `claude` and point `.mcp.json` at `python mcp_server.py`.
    - All memories stay 100% local in `~/.james/memory/` (no cloud server, Supabase, or `GROQ_API_KEY` required).
 
 ---

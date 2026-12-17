@@ -1,6 +1,6 @@
 # JAMES Original — Local Web App & Real-Time Voice (`main` branch)
 
-> **Branch Role:** `main` is the standalone local JAMES implementation combining the Wave 1–3 memory engine, a FastAPI REST server, a React web UI, and a full-duplex real-time streaming voice pipeline. Unlike `ORINIGINAL-actual-gemini` and `gemini-and-claude`, `main` does **not** expose an MCP server or Supabase multi-tenant auth.
+> **Branch Role:** `main` is the standalone local JAMES implementation combining the Wave 1–3 memory engine, a FastAPI REST server, a React web UI, and a full-duplex real-time streaming voice pipeline. Unlike `gemini-and-gpt` and `claude`, `main` does **not** expose an MCP server or Supabase multi-tenant auth.
 
 ---
 
