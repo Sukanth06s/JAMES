@@ -65,14 +65,18 @@ with contextlib.redirect_stdout(sys.stderr):
         remove_stable_memory_for_obs,
         retrieve_stable_memory,
     )
+    from core.utils import get_current_time
     from storage.db import (
+        append_decision_log,
         clear_all_memory,
         delete_observation,
+        generate_id,
         get_current_user_id,
         is_postgres_enabled,
         load_all_candidates,
         load_all_episodes,
         load_all_observations,
+        load_decision_logbook,
         reset_current_database_url,
         reset_current_user_id,
         set_current_database_url,
@@ -143,6 +147,45 @@ def _merge_unique(*lists: list[str] | None) -> list[str]:
     return out
 
 
+def _record_tool_action(
+    decision: str,
+    engine_reason: str,
+    caller_reason: str = "",
+    obs_id: str | None = None,
+    obs_text: str = "",
+    obs_topics: list[str] | None = None,
+    obs_entities: list[str] | None = None,
+    obs_intent: str = "",
+    target_id: str | None = None,
+    target_title: str | None = None,
+    persist: bool = True,
+) -> tuple[str, str]:
+    """Record a mutating MCP tool action in decision_logbook and stderr logs."""
+    caller = (caller_reason or "").strip()
+    full_reason = f"{engine_reason} | Caller reason: {caller}" if caller else engine_reason
+    log_id = generate_id("log") if persist else "reset"
+    if persist:
+        entry = {
+            "log_id": log_id,
+            "timestamp": get_current_time(),
+            "obs_id": obs_id,
+            "obs_text": (obs_text or "")[:300],
+            "obs_topics": obs_topics or [],
+            "obs_entities": obs_entities or [],
+            "obs_intent": obs_intent or "",
+            "decision": decision,
+            "target_id": target_id,
+            "target_title": target_title,
+            "final_score": None,
+            "thresholds": {},
+            "reason": full_reason,
+            "episodes_evaluated": [],
+        }
+        append_decision_log(entry)
+    logging.info("Action=%s target=%s obs=%s reason=%s", decision, target_id, obs_id, full_reason)
+    return log_id, full_reason
+
+
 @mcp.tool()
 def james_recall(
     query: str,
@@ -204,6 +247,7 @@ def james_remember(
     eligible: bool | None = None,
     idempotency_key: str = "",
     confidence: float = 1.0,
+    reason: str = "",
 ) -> dict:
     """Save durable user memory (projects, teammates, decisions, deadlines, preferences, team changes).
 
@@ -322,6 +366,18 @@ def james_remember(
         next_step = "No durable observation was stored (status='skipped')."
 
     ep_meta = (ep.get("metadata") or {}) if ep else {}
+    decision_log = result.get("decision_log") or {}
+    engine_reason = (decision_log.get("reason") or next_step).strip()
+    caller_reason = (reason or "").strip()
+    full_reason = f"{engine_reason} | Caller reason: {caller_reason}" if caller_reason else engine_reason
+    logging.info(
+        "Action=remember(%s) obs=%s ep=%s cand=%s reason=%s",
+        status,
+        obs.get("id"),
+        ep.get("episode_id"),
+        cand.get("candidate_id"),
+        full_reason,
+    )
     return {
         "status": status,
         "obs_id": obs.get("id"),
@@ -338,13 +394,15 @@ def james_remember(
         "match_score": result.get("match_score", 0.0),
         "match_reasons": result.get("match_reasons") or {},
         "supersedes": supersedes,
+        "log_id": decision_log.get("log_id"),
+        "reasoning": full_reason,
         "warnings": warnings,
         "next_step": next_step,
     }
 
 
 @mcp.tool()
-def james_forget(obs_id: str) -> dict:
+def james_forget(obs_id: str, reason: str = "") -> dict:
     """Delete an observation from JAMES memory and remove its vector, episode/candidate links, and derived stable memory.
 
     When to call: Call when the user asks to delete a memory, or to clean up an incorrect entry.
@@ -354,11 +412,25 @@ def james_forget(obs_id: str) -> dict:
         stable_removed = remove_stable_memory_for_obs(obs_id)
         if deleted:
             remove_observation_vector(obs_id)
+        engine_reason = (
+            f"Deleted observation {obs_id}, removed its vector, unlinked from episodes/candidates, "
+            f"and updated stable memory (removed={stable_removed})."
+            if deleted
+            else f"Observation {obs_id} was not found; no changes made."
+        )
+        log_id, full_reason = _record_tool_action(
+            decision="observation_deleted" if deleted else "observation_delete_not_found",
+            engine_reason=engine_reason,
+            caller_reason=reason,
+            obs_id=obs_id,
+        )
 
     return {
         "status": "deleted" if deleted else "not_found",
         "obs_id": obs_id,
         "stable_memory_updated": stable_removed,
+        "log_id": log_id,
+        "reasoning": full_reason,
     }
 
 
@@ -369,6 +441,7 @@ def james_edit(
     topics: list[str] | None = None,
     entities: list[str] | None = None,
     attribute: str | None = None,
+    reason: str = "",
 ) -> dict:
     """Edit an existing observation's text, topics, entities, or attribute key and re-embed its vector.
 
@@ -384,14 +457,19 @@ def james_edit(
             if obs is None:
                 return {"status": "not_found", "obs_id": obs_id}
 
+            changed_fields = []
             if text is not None:
                 obs["text"] = text.strip()
+                changed_fields.append("text")
             if topics is not None:
                 obs["topics"] = [str(t).strip() for t in topics if str(t).strip()]
+                changed_fields.append("topics")
             if entities is not None:
                 obs["entities"] = [str(e).strip() for e in entities if str(e).strip()]
+                changed_fields.append("entities")
             if attribute is not None:
                 obs.setdefault("metadata", {})["attribute"] = attribute.strip().lower()
+                changed_fields.append("attribute")
 
             update_observation(obs)
             store_observation_vector(
@@ -401,8 +479,22 @@ def james_edit(
                 entities=obs.get("entities", []),
             )
             derive_stable_memory_from_observation(obs, routing_status="matched")
+            engine_reason = (
+                f"Edited observation {obs_id} fields ({', '.join(changed_fields) or 'none'}), "
+                f"re-embedded dense vector, and refreshed derived stable memory."
+            )
+            log_id, full_reason = _record_tool_action(
+                decision="observation_edited",
+                engine_reason=engine_reason,
+                caller_reason=reason,
+                obs_id=obs_id,
+                obs_text=obs.get("text", ""),
+                obs_topics=obs.get("topics", []),
+                obs_entities=obs.get("entities", []),
+                obs_intent=obs.get("intent", ""),
+            )
 
-    return {"status": "updated", "observation": obs}
+    return {"status": "updated", "observation": obs, "log_id": log_id, "reasoning": full_reason}
 
 
 @mcp.tool()
@@ -410,6 +502,7 @@ def james_confirm_episode(
     obs_id: str,
     episode_id: str | None = None,
     candidate_id: str | None = None,
+    reason: str = "",
 ) -> dict:
     """Confirm or split an ambiguous episode match returned by james_remember.
 
@@ -419,11 +512,19 @@ def james_confirm_episode(
     - Omit both episode_id and candidate_id to reject the match and start a separate candidate.
     """
     with contextlib.redirect_stdout(sys.stderr):
-        return confirm_ambiguous_match(
+        res = confirm_ambiguous_match(
             obs_id=obs_id,
             target_episode_id=episode_id,
             target_candidate_id=candidate_id,
         )
+    dlog = res.get("decision_log") or {}
+    engine_reason = dlog.get("reason") or f"Confirmed match resolution for {obs_id} (status={res.get('status')})."
+    caller = (reason or "").strip()
+    full_reason = f"{engine_reason} | Caller reason: {caller}" if caller else engine_reason
+    logging.info("Action=confirm_episode obs=%s status=%s reason=%s", obs_id, res.get("status"), full_reason)
+    res["log_id"] = dlog.get("log_id")
+    res["reasoning"] = full_reason
+    return res
 
 
 @mcp.tool()
@@ -451,38 +552,65 @@ def james_list_episodes() -> list[dict]:
 
 
 @mcp.tool()
-def james_merge_episodes(target_episode_id: str, source_episode_id: str) -> dict:
+def james_merge_episodes(target_episode_id: str, source_episode_id: str, reason: str = "") -> dict:
     """Merge two duplicate or closely related episodes into target_episode_id and remove source_episode_id.
 
     When to call: Call when two episodes represent the same project/context and should be combined.
     """
     with contextlib.redirect_stdout(sys.stderr):
         merged = merge_episodes(target_episode_id=target_episode_id, source_episode_id=source_episode_id)
-    if merged is None:
-        return {"status": "error", "error": "Could not merge episodes (check IDs are distinct and exist)."}
-    return {"status": "merged", "episode": merged}
+        if merged is None:
+            return {"status": "error", "error": "Could not merge episodes (check IDs are distinct and exist)."}
+        log_id, full_reason = _record_tool_action(
+            decision="episodes_merged",
+            engine_reason=f"Merged episode {source_episode_id} into {target_episode_id} ('{merged.get('title')}').",
+            caller_reason=reason,
+            target_id=target_episode_id,
+            target_title=merged.get("title"),
+        )
+    return {"status": "merged", "episode": merged, "log_id": log_id, "reasoning": full_reason}
 
 
 @mcp.tool()
-def james_split_episode(episode_id: str, obs_ids: list[str], new_title: str = "") -> dict:
+def james_split_episode(episode_id: str, obs_ids: list[str], new_title: str = "", reason: str = "") -> dict:
     """Split selected observation IDs out of an over-merged episode into a separate new episode.
 
     When to call: Call when unrelated observations were merged into one episode and should be separated.
     """
     with contextlib.redirect_stdout(sys.stderr):
         res = split_episode(episode_id=episode_id, obs_ids=obs_ids, new_title=new_title)
-    return {"status": "split", **res}
+        new_ep = res.get("new_episode") or {}
+        log_id, full_reason = _record_tool_action(
+            decision="episode_split",
+            engine_reason=(
+                f"Split {len(obs_ids)} observation(s) from {episode_id} into new episode "
+                f"{new_ep.get('episode_id')} ('{new_ep.get('title')}')."
+            ),
+            caller_reason=reason,
+            target_id=new_ep.get("episode_id") or episode_id,
+            target_title=new_ep.get("title"),
+        )
+    return {"status": "split", **res, "log_id": log_id, "reasoning": full_reason}
 
 
 @mcp.tool()
-def james_move_observation(obs_id: str, target_episode_id: str) -> dict:
+def james_move_observation(obs_id: str, target_episode_id: str, reason: str = "") -> dict:
     """Move an existing observation from its current episode or candidate into target_episode_id.
 
     When to call: Call to reassign a misplaced observation to the right episode.
     """
     with contextlib.redirect_stdout(sys.stderr):
         res = move_observation_to_episode(obs_id=obs_id, target_episode_id=target_episode_id)
-    return {"status": "moved", **res}
+        ep = res.get("target_episode") or {}
+        log_id, full_reason = _record_tool_action(
+            decision="observation_moved",
+            engine_reason=f"Moved observation {obs_id} into episode {target_episode_id} ('{ep.get('title')}').",
+            caller_reason=reason,
+            obs_id=obs_id,
+            target_id=target_episode_id,
+            target_title=ep.get("title"),
+        )
+    return {"status": "moved", **res, "log_id": log_id, "reasoning": full_reason}
 
 
 @mcp.tool()
@@ -495,6 +623,7 @@ def james_stable_memory(
     attribute: str = "",
     alias_from: str = "",
     alias_to: str = "",
+    reason: str = "",
 ) -> dict:
     """Inspect or curate derived Stable User Memory (durable facts, preferences, goals) and canonical aliases.
 
@@ -507,6 +636,7 @@ def james_stable_memory(
         attribute: Optional attribute key for action="pin".
         alias_from: Shorthand term when action="alias" (e.g. "k8s").
         alias_to: Canonical term when action="alias" (e.g. "kubernetes").
+        reason: Optional explanation for why this stable memory action is being performed.
     """
     act = (action or "list").strip().lower()
     with contextlib.redirect_stdout(sys.stderr):
@@ -515,18 +645,44 @@ def james_stable_memory(
             return {"status": "ok", "count": len(items), "items": items}
         if act == "pin":
             item = pin_stable_memory(text=text, category=category, entities=entities, attribute=attribute)
-            return {"status": "pinned", "item": item}
+            log_id, full_reason = _record_tool_action(
+                decision="stable_memory_pinned",
+                engine_reason=f"Pinned {category} item {item.get('id')} to Stable User Memory.",
+                caller_reason=reason,
+                obs_text=text,
+                obs_entities=entities or [],
+                target_id=item.get("id"),
+                target_title=category,
+            )
+            return {"status": "pinned", "item": item, "log_id": log_id, "reasoning": full_reason}
         if act == "forget":
             ok = forget_stable_memory(item_id=item_id)
-            return {"status": "deleted" if ok else "not_found", "item_id": item_id}
+            log_id, full_reason = _record_tool_action(
+                decision="stable_memory_forgotten" if ok else "stable_memory_not_found",
+                engine_reason=(
+                    f"Removed Stable User Memory item {item_id}."
+                    if ok
+                    else f"Stable User Memory item {item_id} was not found."
+                ),
+                caller_reason=reason,
+                target_id=item_id,
+            )
+            return {"status": "deleted" if ok else "not_found", "item_id": item_id, "log_id": log_id, "reasoning": full_reason}
         if act == "alias":
             aliases = register_alias(alias=alias_from, canonical=alias_to)
-            return {"status": "alias_saved", "aliases": aliases}
+            log_id, full_reason = _record_tool_action(
+                decision="alias_registered",
+                engine_reason=f"Registered canonical alias '{alias_from}' -> '{alias_to}'.",
+                caller_reason=reason,
+                target_id=alias_to,
+                target_title=f"{alias_from} -> {alias_to}",
+            )
+            return {"status": "alias_saved", "aliases": aliases, "log_id": log_id, "reasoning": full_reason}
     return {"status": "error", "error": f"Unknown action '{action}'. Use list, pin, forget, or alias."}
 
 
 @mcp.tool()
-def james_reset_memory(confirm: str = "") -> dict:
+def james_reset_memory(confirm: str = "", reason: str = "") -> dict:
     """Erase ALL stored memories (episodes, candidates, observations, vectors, and stable memory) for the active user only.
 
     WARNING: Destructive! Call ONLY when the user explicitly asks to wipe/reset all JAMES memory.
@@ -549,6 +705,13 @@ def james_reset_memory(confirm: str = "") -> dict:
             eps = load_all_episodes()
             cands = load_all_candidates()
             obs = load_all_observations()
+        _, full_reason = _record_tool_action(
+            decision="memory_reset",
+            engine_reason=f"Cleared all memory layers for user {get_current_user_id()}.",
+            caller_reason=reason,
+            target_id=get_current_user_id(),
+            persist=False,
+        )
 
     return {
         "status": "reset",
@@ -558,6 +721,7 @@ def james_reset_memory(confirm: str = "") -> dict:
             "candidates": len(cands),
             "observations": len(obs),
         },
+        "reasoning": full_reason,
         "message": "All memory for this user profile has been cleared. Your MCP URL and token remain active.",
     }
 
@@ -630,6 +794,14 @@ _SETUP_HTML = """<!doctype html>
     .token-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid #e1efe7;border-radius:10px;margin-top:10px;font-size:.86rem}
     .muted{color:#5e796b;font-size:.82rem}
     code{background:#e5f2ea;padding:2px 6px;border-radius:5px}
+    .row-actions{display:flex;gap:8px;margin-top:10px}
+    .row-actions button{margin-top:0}
+    .stats-row{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+    .stat-pill{padding:5px 10px;border-radius:999px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.8rem;color:#0f6c45;font-weight:600}
+    .mem-item{padding:12px;border:1px solid #e1efe7;border-radius:10px;margin-top:10px;background:#fbfefd;font-size:.86rem}
+    .mem-title{font-weight:600;color:#122b1e;margin-bottom:4px}
+    .mem-reason{margin-top:6px;padding:7px 9px;border-radius:8px;background:#eef8f2;color:#145334;font-size:.81rem}
+    .tag{display:inline-block;padding:2px 7px;margin:4px 4px 0 0;border-radius:999px;background:#e5f2ea;color:#1b4d34;font-size:.76rem}
   </style>
 </head>
 <body>
@@ -700,6 +872,29 @@ _SETUP_HTML = """<!doctype html>
     <div id="tokensList"></div>
   </div>
 
+  <div id="memoryCard" class="card" style="display:none">
+    <h2>Memory Explorer (Secure Key Unlock)</h2>
+    <p class="muted">Paste your personal <code>jm_...</code> token (or full MCP URL) to decrypt and inspect your stored episodes, observations, and decision logs.</p>
+    <label>Your MCP Token / Secure Key</label>
+    <input id="inspectToken" type="password" placeholder="jm_... or https://.../mcp?token=jm_..." autocomplete="off" />
+    <div class="row-actions">
+      <button type="button" onclick="inspectMemory()">Unlock &amp; View Memory</button>
+      <button type="button" class="btn-secondary" style="width:auto;padding:11px 16px" onclick="lockMemory()">Lock</button>
+    </div>
+    <div id="inspectErr" class="err"></div>
+    <div id="memView" style="display:none">
+      <div id="memStats" class="stats-row"></div>
+      <div class="tabs" style="flex-wrap:wrap">
+        <button type="button" class="tab active" data-memtab="episodes" onclick="switchMemTab('episodes')">Episodes</button>
+        <button type="button" class="tab" data-memtab="observations" onclick="switchMemTab('observations')">Observations</button>
+        <button type="button" class="tab" data-memtab="logs" onclick="switchMemTab('logs')">Decision Logs</button>
+        <button type="button" class="tab" data-memtab="stable" onclick="switchMemTab('stable')">Stable Memory</button>
+        <button type="button" class="tab" data-memtab="candidates" onclick="switchMemTab('candidates')">Candidates</button>
+      </div>
+      <div id="memList"></div>
+    </div>
+  </div>
+
   <script>
     const TOKEN_KEY = 'james_sb_access_token';
     let authToken = sessionStorage.getItem(TOKEN_KEY) || '';
@@ -764,6 +959,7 @@ _SETUP_HTML = """<!doctype html>
       document.getElementById('authGate').style.display = 'none';
       document.getElementById('appPanel').style.display = 'block';
       document.getElementById('tokensCard').style.display = 'block';
+      document.getElementById('memoryCard').style.display = 'block';
       document.getElementById('userBadge').textContent = user.email || user.user_id;
       loadTokens();
     }
@@ -771,8 +967,10 @@ _SETUP_HTML = """<!doctype html>
     function signOut() {
       sessionStorage.removeItem(TOKEN_KEY);
       authToken = '';
+      lockMemory();
       document.getElementById('appPanel').style.display = 'none';
       document.getElementById('tokensCard').style.display = 'none';
+      document.getElementById('memoryCard').style.display = 'none';
       document.getElementById('out').style.display = 'none';
       document.getElementById('authGate').style.display = 'block';
       showMsg('authErr', '');
@@ -889,7 +1087,133 @@ _SETUP_HTML = """<!doctype html>
         <b>User ID:</b> <code>${escapeHtml(data.user_id)}</code> (${escapeHtml(data.storage_mode)})`;
       out.style.display = 'block';
       document.getElementById('dburl').value = '';
+      document.getElementById('inspectToken').value = data.token;
       loadTokens();
+    }
+
+    let unlockedMem = null;
+    let activeMemTab = 'episodes';
+
+    function lockMemory() {
+      unlockedMem = null;
+      const inp = document.getElementById('inspectToken');
+      if (inp) inp.value = '';
+      const mv = document.getElementById('memView');
+      if (mv) mv.style.display = 'none';
+      const ml = document.getElementById('memList');
+      if (ml) ml.innerHTML = '';
+      showMsg('inspectErr', '');
+    }
+
+    function switchMemTab(tab) {
+      activeMemTab = tab;
+      document.querySelectorAll('[data-memtab]').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-memtab') === tab);
+      });
+      renderMemTab();
+    }
+
+    async function inspectMemory() {
+      showMsg('inspectErr', '');
+      const tok = (document.getElementById('inspectToken').value || '').trim();
+      if (!tok) {
+        showMsg('inspectErr', 'Paste your jm_... token or full MCP URL first.');
+        return;
+      }
+      const {res, data} = await apiFetch('/api/memory/inspect', {
+        method: 'POST',
+        body: JSON.stringify({mcp_token: tok}),
+      });
+      if (res.status === 401 && !data.inspect_error) { signOut(); return; }
+      if (!res.ok) {
+        showMsg('inspectErr', data.error || 'Could not unlock memory for this key.');
+        return;
+      }
+      unlockedMem = data;
+      const c = data.counts || {};
+      document.getElementById('memStats').innerHTML = `
+        <span class="stat-pill">User: ${escapeHtml(data.user_id)} (${escapeHtml(data.storage_mode)})</span>
+        <span class="stat-pill">Episodes: ${c.episodes || 0}</span>
+        <span class="stat-pill">Observations: ${c.observations || 0}</span>
+        <span class="stat-pill">Logs: ${c.decision_logbook || 0}</span>
+        <span class="stat-pill">Stable: ${c.stable_memory || 0}</span>
+        <span class="stat-pill">Candidates: ${c.candidates || 0}</span>
+      `;
+      document.getElementById('memView').style.display = 'block';
+      renderMemTab();
+    }
+
+    function renderMemTab() {
+      const el = document.getElementById('memList');
+      if (!unlockedMem) { el.innerHTML = ''; return; }
+
+      if (activeMemTab === 'episodes') {
+        const eps = unlockedMem.episodes || [];
+        if (!eps.length) { el.innerHTML = '<p class="muted">No episodes stored yet.</p>'; return; }
+        el.innerHTML = eps.map(ep => {
+          const past = (ep.metadata && ep.metadata.past_participants) || [];
+          const summary = (ep.metadata && ep.metadata.summary) || '';
+          return `<div class="mem-item">
+            <div class="mem-title">${escapeHtml(ep.title || ep.episode_id)} <span class="muted">(${escapeHtml(ep.episode_id)} &middot; ${escapeHtml(ep.status)})</span></div>
+            ${summary ? `<div>${escapeHtml(summary)}</div>` : ''}
+            <div class="muted" style="margin-top:4px">Active: ${escapeHtml((ep.participants || []).join(', ') || 'none')}${past.length ? ' &middot; Past: ' + escapeHtml(past.join(', ')) : ''} &middot; Obs: ${(ep.related_observations || []).length}</div>
+            <div>${(ep.topics || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
+          </div>`;
+        }).join('');
+        return;
+      }
+
+      if (activeMemTab === 'observations') {
+        const obs = unlockedMem.observations || [];
+        if (!obs.length) { el.innerHTML = '<p class="muted">No observations stored yet.</p>'; return; }
+        el.innerHTML = obs.map(o => {
+          const meta = o.metadata || {};
+          const st = meta.status || 'active';
+          return `<div class="mem-item">
+            <div class="mem-title">${escapeHtml(o.id)} <span class="muted">${escapeHtml(o.intent || '')} &middot; ${escapeHtml(st)} &middot; ${escapeHtml(o.timestamp || '')}</span></div>
+            <div>${escapeHtml(o.text)}</div>
+            <div class="muted" style="margin-top:4px">Entities: ${escapeHtml((o.entities || []).join(', ') || 'none')}${meta.attribute ? ' &middot; Attr: ' + escapeHtml(meta.attribute) : ''}</div>
+            <div>${(o.topics || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
+          </div>`;
+        }).join('');
+        return;
+      }
+
+      if (activeMemTab === 'logs') {
+        const logs = unlockedMem.decision_logbook || [];
+        if (!logs.length) { el.innerHTML = '<p class="muted">No action logs recorded yet.</p>'; return; }
+        el.innerHTML = logs.map(l => `
+          <div class="mem-item">
+            <div class="mem-title">${escapeHtml(l.decision)} <span class="muted">${escapeHtml(l.log_id || '')} &middot; ${escapeHtml(l.timestamp || '')}</span></div>
+            <div class="muted">${l.obs_id ? 'Obs: ' + escapeHtml(l.obs_id) + ' ' : ''}${l.target_id ? '&rarr; ' + escapeHtml(l.target_id) + (l.target_title ? ' (' + escapeHtml(l.target_title) + ')' : '') : ''}${l.final_score != null ? ' &middot; Score: ' + Number(l.final_score).toFixed(3) : ''}</div>
+            ${l.reason ? `<div class="mem-reason"><b>Why:</b> ${escapeHtml(l.reason)}</div>` : ''}
+          </div>
+        `).join('');
+        return;
+      }
+
+      if (activeMemTab === 'stable') {
+        const items = unlockedMem.stable_memory || [];
+        if (!items.length) { el.innerHTML = '<p class="muted">No stable memory items stored yet.</p>'; return; }
+        el.innerHTML = items.map(s => `
+          <div class="mem-item">
+            <div class="mem-title">[${escapeHtml(s.category || 'fact')}] ${escapeHtml(s.id)}</div>
+            <div>${escapeHtml(s.text)}</div>
+            <div class="muted" style="margin-top:4px">Confidence: ${escapeHtml(String(s.confidence ?? ''))} &middot; Source: ${escapeHtml(s.source || '')}</div>
+          </div>
+        `).join('');
+        return;
+      }
+
+      const cands = unlockedMem.candidates || [];
+      if (!cands.length) { el.innerHTML = '<p class="muted">No pending candidates.</p>'; return; }
+      el.innerHTML = cands.map(c => `
+        <div class="mem-item">
+          <div class="mem-title">${escapeHtml(c.title || c.candidate_id)} <span class="muted">(${escapeHtml(c.candidate_id)} &middot; Obs: ${(c.related_observations || []).length})</span></div>
+          <div class="muted">Entities: ${escapeHtml((c.participants || []).join(', ') || 'none')}</div>
+          <div>${(c.topics || []).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
+        </div>
+      `).join('');
     }
 
     boot();
@@ -1089,6 +1413,64 @@ async def _handle_revoke_tenant(request):
         return JSONResponse({"error": str(e)}, status_code=400)
 
 
+def _extract_raw_mcp_token(raw: str) -> str:
+    val = (raw or "").strip()
+    if "token=" in val:
+        parsed = parse_qs(val.split("?", 1)[-1])
+        tok = (parsed.get("token") or [""])[0].strip()
+        if tok:
+            return tok
+    return val
+
+
+async def _handle_inspect_memory(request):
+    from starlette.responses import JSONResponse
+    user, err = _get_authenticated_user(request)
+    if err is not None:
+        return err
+    try:
+        data = await request.json()
+        raw_token = _extract_raw_mcp_token(data.get("mcp_token", ""))
+        tenant = resolve_token(raw_token)
+        if not tenant:
+            return JSONResponse({"error": "Invalid or revoked MCP token.", "inspect_error": True}, status_code=401)
+        owner = tenant.get("owner_auth_id") or ""
+        if owner and owner != user["user_id"]:
+            return JSONResponse({"error": "This MCP key belongs to a different account.", "inspect_error": True}, status_code=403)
+
+        t_uid = set_current_user_id(tenant["user_id"])
+        t_db = set_current_database_url(tenant.get("database_url", ""))
+        try:
+            episodes = list(reversed(load_all_episodes()))
+            observations = list(reversed(load_all_observations()))
+            candidates = list(reversed(load_all_candidates()))
+            stable = list(reversed(list_stable_memory(include_inactive=False)))
+            logs = list(reversed(load_decision_logbook()))
+        finally:
+            reset_current_database_url(t_db)
+            reset_current_user_id(t_uid)
+
+        return JSONResponse({
+            "user_id": tenant["user_id"],
+            "storage_mode": tenant.get("storage_mode", "local"),
+            "counts": {
+                "episodes": len(episodes),
+                "observations": len(observations),
+                "candidates": len(candidates),
+                "stable_memory": len(stable),
+                "decision_logbook": len(logs),
+            },
+            "episodes": episodes[:200],
+            "observations": observations[:200],
+            "candidates": candidates[:200],
+            "stable_memory": stable[:200],
+            "decision_logbook": logs[:100],
+        })
+    except Exception as e:
+        logging.warning("Memory inspect failed: %s", e)
+        return JSONResponse({"error": f"Failed to read memory store: {e}", "inspect_error": True}, status_code=400)
+
+
 def _redact_query_tokens_in_msg(msg: str) -> str:
     return re.sub(r"((?:token|access_token)=)[^\s&\"]+", r"\1[REDACTED]", msg, flags=re.IGNORECASE)
 
@@ -1131,6 +1513,7 @@ def build_http_app():
     starlette_app.add_route("/api/tenants", _handle_list_tenants, methods=["GET"])
     starlette_app.add_route("/api/tenants/create", _handle_create_tenant, methods=["POST"])
     starlette_app.add_route("/api/tenants/revoke", _handle_revoke_tenant, methods=["POST"])
+    starlette_app.add_route("/api/memory/inspect", _handle_inspect_memory, methods=["POST"])
     starlette_app.add_middleware(_MultiTenantAuthMiddleware)
     return starlette_app
 

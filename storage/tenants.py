@@ -271,4 +271,5 @@ def resolve_token(raw_token: str | None) -> dict | None:
         "user_id": rec["user_id"],
         "storage_mode": rec.get("storage_mode", "local"),
         "database_url": db_url,
+        "owner_auth_id": rec.get("owner_auth_id", ""),
     }
