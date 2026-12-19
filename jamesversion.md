@@ -39,3 +39,8 @@
    - Added JSON repair (`_parse_json_object`: strips `<think>` tags, code fences, prose, trailing commas), single retry on malformed JSON, normalized output (`_normalize_extracted`), and explicit `extraction_failed` → `status="error"` reporting instead of silent `"skipped"`.
    - Fixed hybrid inquiry filtering so questions with `contains_new_fact`, `attribute`, `valid_until`, or `remove_entities` are preserved instead of falsely dropped as `read_only`.
    - Added extraction-only mode (`include_response=False`) so callers that already streamed a reply (e.g., voice mode) skip duplicate response generation.
+
+8. **Memory-Linking Integrity Fixes (`core/candidate.py`, `core/episode.py`, `core/processor.py`)**
+   - Fixed `process_observation()` and `confirm_ambiguous_match()` returning `status="promoted"` with `episode=None` when `promote_candidate()` deferred promotion (low coherence or `<3` eligible obs), which previously crashed `core/processor.py` with `TypeError`.
+   - Fixed `merge_episodes()` to scrub active `participants` against the **combined** `past_participants` of both `target` and `source` so departed members are never resurrected.
+   - Extracted `_rebuild_episode_from_remaining()` and wired it into `move_observation_to_episode()` (alongside `split_episode()`) so moving an observation out of an episode removes stale topics/participants/summary that would otherwise hijack future linking.

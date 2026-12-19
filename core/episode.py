@@ -467,9 +467,13 @@ def merge_episodes(target_episode_id: str, source_episode_id: str) -> dict | Non
         if s_meta.get("past_participants"):
             past = t_meta.setdefault("past_participants", [])
             append_unique_ci(past, s_meta.get("past_participants"))
-            # Remove any past participant from active participants
-            past_lower = {str(p).strip().lower() for p in past}
-            target["participants"] = [p for p in target["participants"] if str(p).strip().lower() not in past_lower]
+        # Always scrub combined past_participants (from BOTH target and source) out of active participants
+        all_past = t_meta.get("past_participants") or []
+        if all_past:
+            past_lower = {str(p).strip().lower() for p in all_past}
+            target["participants"] = [
+                p for p in target["participants"] if str(p).strip().lower() not in past_lower
+            ]
 
         s_sum = (s_meta.get("summary") or "").strip()
         t_sum = (t_meta.get("summary") or "").strip()
@@ -485,6 +489,30 @@ def merge_episodes(target_episode_id: str, source_episode_id: str) -> dict | Non
         update_episode(target)
         delete_episode(source_episode_id)
         return target
+
+
+def _rebuild_episode_from_remaining(ep: dict, all_obs_by_id: dict) -> None:
+    """Rebuild an episode's topics, participants, title, and summary from its remaining observations."""
+    remaining_ids = ep.get("related_observations") or []
+    rem_obs = [all_obs_by_id[oid] for oid in remaining_ids if oid in all_obs_by_id]
+    if rem_obs:
+        rebuilt_topics: list = []
+        rebuilt_parts: list = []
+        for ro in rem_obs:
+            append_unique_ci(rebuilt_topics, ro.get("topics"))
+            append_unique_ci(rebuilt_parts, ro.get("entities"))
+        past_lower = {
+            str(p).strip().lower()
+            for p in (ep.get("metadata") or {}).get("past_participants", [])
+        }
+        ep["topics"] = rebuilt_topics
+        ep["participants"] = [p for p in rebuilt_parts if p.lower() not in past_lower]
+        ep["title"] = _build_episode_title(ep["topics"], ep["participants"])
+        ep.setdefault("metadata", {})["summary"] = _truncate_word_safe(rem_obs[-1].get("text", ""), 240)
+    else:
+        ep["topics"] = []
+        ep["participants"] = []
+        ep.setdefault("metadata", {})["summary"] = ""
 
 
 def split_episode(episode_id: str, obs_ids: list[str], new_title: str = "") -> dict | None:
@@ -519,20 +547,8 @@ def split_episode(episode_id: str, obs_ids: list[str], new_title: str = "") -> d
         append_episode(new_ep)
 
         # Rebuild source episode topics/participants cleanly from remaining observations
-        remaining_ids = [oid for oid in src_rel if oid not in move_set]
-        src["related_observations"] = remaining_ids
-        rem_obs = [all_obs[oid] for oid in remaining_ids if oid in all_obs]
-        if rem_obs:
-            rebuilt_topics: list = []
-            rebuilt_parts: list = []
-            for ro in rem_obs:
-                append_unique_ci(rebuilt_topics, ro.get("topics"))
-                append_unique_ci(rebuilt_parts, ro.get("entities"))
-            past_lower = {str(p).strip().lower() for p in (src.get("metadata") or {}).get("past_participants", [])}
-            src["topics"] = rebuilt_topics
-            src["participants"] = [p for p in rebuilt_parts if p.lower() not in past_lower]
-            src["title"] = _build_episode_title(src["topics"], src["participants"])
-            src.setdefault("metadata", {})["summary"] = _truncate_word_safe(rem_obs[-1].get("text", ""), 240)
+        src["related_observations"] = [oid for oid in src_rel if oid not in move_set]
+        _rebuild_episode_from_remaining(src, all_obs)
         src["last_updated"] = get_current_time()
         update_episode(src)
         return {"source_episode": src, "new_episode": new_ep}
@@ -541,8 +557,9 @@ def split_episode(episode_id: str, obs_ids: list[str], new_title: str = "") -> d
 def move_observation_to_episode(obs_id: str, target_episode_id: str) -> dict:
     """Move an observation from its current episode or candidate into target_episode_id."""
     with tenant_lock():
-        all_obs = load_all_observations()
-        obs = next((o for o in all_obs if o.get("id") == obs_id), None)
+        all_obs_list = load_all_observations()
+        all_obs = {o["id"]: o for o in all_obs_list if o.get("id")}
+        obs = all_obs.get(obs_id)
         if obs is None:
             raise ValueError(f"Observation '{obs_id}' not found.")
 
@@ -558,6 +575,7 @@ def move_observation_to_episode(obs_id: str, target_episode_id: str) -> dict:
             rel = ep.get("related_observations") or []
             if obs_id in rel:
                 ep["related_observations"] = [oid for oid in rel if oid != obs_id]
+                _rebuild_episode_from_remaining(ep, all_obs)
                 ep["last_updated"] = get_current_time()
                 update_episode(ep)
                 removed_from.append(ep.get("episode_id"))

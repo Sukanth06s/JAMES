@@ -612,17 +612,19 @@ def process_input(
                         attribute=extracted.get("attribute", ""),
                         intent=intent_norm,
                     )
-                    if status == "promoted":
+                    if status == "promoted" and matched_or_new_episode is not None:
                         reason = (
                             f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
                             f"routed to candidate layer and promoted to new episode {matched_or_new_episode['episode_id']}."
                         )
                         print(f"[processor] Candidate promoted to episode: {matched_or_new_episode['episode_id']}")
                     else:
+                        status = "candidate"
+                        cand_id = candidate_obj["candidate_id"] if candidate_obj else "unknown"
+                        cand_count = len(candidate_obj.get("related_observations", [])) if candidate_obj else 0
                         reason = (
                             f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
-                            f"stored in candidate {candidate_obj['candidate_id']} "
-                            f"({len(candidate_obj.get('related_observations', []))}/3 obs)."
+                            f"stored in candidate {cand_id} ({cand_count}/3 obs)."
                         )
                         print(f"[processor] Stored in candidate memory: {candidate_obj['candidate_id']}")
 
@@ -771,8 +773,12 @@ def confirm_ambiguous_match(
             updated_cand = update_candidate_with_observation(cand, obs)
             if len(updated_cand["related_observations"]) >= MIN_OBSERVATIONS_FOR_EPISODE:
                 promoted_ep = promote_candidate(updated_cand)
-                res_status = "promoted"
-                final_cand = None
+                if promoted_ep is not None:
+                    res_status = "promoted"
+                    final_cand = None
+                else:
+                    res_status = "candidate"
+                    final_cand = updated_cand
             else:
                 promoted_ep = None
                 res_status = "candidate"

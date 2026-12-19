@@ -360,10 +360,17 @@ def process_observation(observation, force_new: bool = False):
 
     if len(candidate["related_observations"]) >= MIN_OBSERVATIONS_FOR_EPISODE:
         episode = promote_candidate(candidate)
+        if episode is not None:
+            return {
+                "status": "promoted",
+                "candidate": None,
+                "episode": episode,
+            }
+        # Promotion deferred (low coherence or <3 eligible obs); keep as candidate
         return {
-            "status": "promoted",
-            "candidate": None,
-            "episode": episode,
+            "status": "candidate",
+            "candidate": candidate,
+            "episode": None,
         }
 
     return {
