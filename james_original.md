@@ -46,3 +46,7 @@
 1. **Wave 1–3 + Local REST Alignment (`58f68c8`):** Upgraded local `main` to parity with the Wave 1–3 engine (`core/stable_memory.py`, `core/attributes.py`, `core/registry.py`, `core/security.py`), `JAMES_MEMORY_PATH` support in `config.py`, and added REST endpoints for split/move/stable-memory/aliases/delete.
 2. **Voice Pipeline Merge (`4a8f331`):** Merged `suraj-voice` (`c4160f1`) into `main`, resolving `api.py` imports so `/ws/voice` runs alongside all Wave 1–3 REST endpoints.
 3. **Offline-First Local Embedding Cache (`4a8f331`):** Updated `core/embeddings.py` to cache `BAAI/bge-small-en-v1.5` in `.cache/fastembed` with `local_files_only=True` first and an `_EMBED_INIT_FAILED` single-attempt guard so server restarts never re-download or loop on Hub checks.
+4. **Live Memory Snapshot & Explicit `"Enable Hey JAMES"` Wake-Word UI (`8b1aefd`):**
+   - Updated `/ws/voice` in `api.py` and `useVoiceChat.js` to emit and handle `memory_result` so voice turns update Current Observation, Selected Episode, Retrieved Episodes, Signals, and Timings in real time.
+   - Added the **Live Memory Snapshot** card in `QueryTimingsPanel.jsx` so Current Observation, Routed Episode/Candidate, and Retrieved Episodes appear directly in the Conversation sidebar (plus `entities` and `attribute` in `EpisodePanel.jsx`).
+   - Replaced silent mic auto-start with an opt-in **Enable Hey JAMES** toggle button (`toggleRecognition`) and clear state indicator banner (`wake_listening` → `listening` → `thinking` → `speaking`) in `Chat.jsx`.
