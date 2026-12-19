@@ -232,6 +232,7 @@ def process_input(
     pre_extracted: dict | None = None,
     llm_provider: str = "groq",
     ollama_model: str = "",
+    include_response: bool = True,
 ) -> dict:
     t_total_start = time.perf_counter()
 
@@ -276,6 +277,8 @@ def process_input(
             "entity_types": pre_extracted.get("entity_types") or {},
             "eligible": pre_extracted.get("eligible"),
             "valid_until": pre_extracted.get("valid_until"),
+            "contains_new_fact": bool(pre_extracted.get("contains_new_fact", False)),
+            "extraction_failed": bool(pre_extracted.get("extraction_failed", False)),
             "client": str(pre_extracted.get("client") or pre_extracted.get("source_model") or ""),
             "surface": str(pre_extracted.get("surface") or ""),
             "idempotency_key": str(pre_extracted.get("idempotency_key") or ""),
@@ -296,8 +299,8 @@ def process_input(
             "prompt_tokens": None,
             "completion_tokens": None,
             "total_tokens": None,
-            "verified": True,
-            "error": None,
+            "verified": not bool(pre_extracted.get("extraction_failed", False)),
+            "error": pre_extracted.get("error"),
         }
         _log(f"[processor] Using host-LLM extracted signals ({host_name}): {extracted}")
     else:
@@ -313,6 +316,7 @@ def process_input(
             model_tier=preset["tier"],
             llm_provider=provider_clean,
             ollama_model=ollama_model,
+            include_response=include_response,
         )
         llm_extraction_ms = (time.perf_counter() - t1) * 1000.0
         receipt = extracted.pop("model_receipt", None) or {}
@@ -326,11 +330,45 @@ def process_input(
         _log(f"[processor] Extracted : {extracted}")
 
     # ── Step 2: Check if observation worthy & lock write path per tenant ──
+    if extracted.get("extraction_failed"):
+        print(f"[processor] LLM extraction failed: {model_info.get('error')}")
+        total_ms = (time.perf_counter() - t_total_start) * 1000.0
+        timing_entry = _build_timing_entry(
+            user_message=user_message,
+            obs_id=None,
+            status="llm_error",
+            model_info=model_info,
+            total_ms=total_ms,
+            retrieval_ms=retrieval_ms,
+            llm_extraction_ms=llm_extraction_ms,
+        )
+        append_query_timing(timing_entry)
+        return {
+            "observation": None,
+            "episode": None,
+            "candidate": None,
+            "pending_episode": None,
+            "pending_candidate": None,
+            "match_score": 0.0,
+            "decision_log": None,
+            "timings": timing_entry,
+            "model_info": model_info,
+            "extracted": extracted,
+            "status": "error",
+            "supersedes": [],
+            "match_reasons": {},
+            "retrieved": retrieved_context,
+            "warnings": [f"LLM extraction failed: {model_info.get('error') or 'unknown error'}"],
+        }
+
     intent_norm = (extracted.get("intent") or "").strip().lower()
-    is_read_only_query = (
-        is_inquiry_intent(intent_norm)
-        and not extracted.get("remove_entities")
+    has_durable_payload = bool(
+        extracted.get("remove_entities")
+        or extracted.get("contains_new_fact")
+        or extracted.get("attribute")
+        or extracted.get("valid_until")
     )
+    is_read_only_query = is_inquiry_intent(intent_norm) and not has_durable_payload
     is_empty_extraction = (
         (not extracted.get("topics") and not extracted.get("entities"))
         and intent_norm in {"none", ""}

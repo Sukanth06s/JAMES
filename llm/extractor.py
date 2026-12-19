@@ -150,6 +150,85 @@ MODEL_PRESETS = {
 }
 
 
+def _parse_json_object(raw_content: str) -> dict:
+    """Parse a JSON object from LLM output, stripping think tags, fences, prose, and trailing commas."""
+    text = (raw_content or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"\s*```$", "", text).strip()
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidate = text[start : end + 1]
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                parsed = json.loads(attempt)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+
+    raise json.JSONDecodeError("Could not parse a valid JSON object from LLM output", text, 0)
+
+
+def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
+    """Normalize LLM extraction fields to match core/processor.py contracts."""
+    def _clean_list(val, lowercase: bool = False, limit: int | None = None) -> list[str]:
+        if not isinstance(val, list):
+            return []
+        seen = set()
+        out = []
+        for item in val:
+            s = str(item or "").strip()
+            if lowercase:
+                s = s.lower()
+            key = s.lower()
+            if s and key not in seen:
+                seen.add(key)
+                out.append(s)
+                if limit and len(out) >= limit:
+                    break
+        return out
+
+    intent_raw = str(parsed.get("intent") or "").strip().lower()
+    if "/" in intent_raw:
+        intent_raw = intent_raw.split("/", 1)[0].strip()
+
+    eligible_raw = parsed.get("eligible")
+    eligible = eligible_raw if isinstance(eligible_raw, bool) else None
+
+    valid_until_raw = parsed.get("valid_until")
+    valid_until = str(valid_until_raw).strip() if valid_until_raw else None
+
+    normalized = {
+        "topics": _clean_list(parsed.get("topics"), lowercase=True, limit=5),
+        "entities": _clean_list(parsed.get("entities"), lowercase=False),
+        "remove_entities": _clean_list(parsed.get("remove_entities"), lowercase=False),
+        "intent": intent_raw,
+        "attribute": str(parsed.get("attribute") or "").strip().lower(),
+        "valid_until": valid_until,
+        "eligible": eligible,
+        "contains_new_fact": bool(parsed.get("contains_new_fact", False)),
+        "summary": str(parsed.get("summary") or "").strip(),
+        "takeaway": str(parsed.get("takeaway") or "").strip(),
+        "response": str(parsed.get("response") or "").strip() if include_response else "",
+    }
+    if "confidence" in parsed:
+        try:
+            normalized["confidence"] = max(0.0, min(1.0, float(parsed["confidence"])))
+        except (TypeError, ValueError):
+            pass
+    return normalized
+
+
 class Extractor:
     # Initializes the Extractor with default model names for Groq and local Ollama backends.
     def __init__(self, groq_model="openai/gpt-oss-20b", ollama_model="qwen3:8b"):
@@ -250,8 +329,8 @@ class Extractor:
         return content, receipt
 
     # Sends the built prompt to the configured LLM (Groq or local Ollama) to extract topics, entities,
-    # remove_entities, intent, summary, takeaway, and response, returning a parsed dict
-    # enriched with a verified "model_receipt".
+    # remove_entities, intent, attribute, valid_until, eligible, contains_new_fact, summary, takeaway,
+    # and optional response, with JSON repair + single retry on malformed output.
     def extract(
         self,
         message: str,
@@ -260,11 +339,13 @@ class Extractor:
         model_tier: str = "balanced",
         llm_provider: str = "groq",
         ollama_model: str = "",
+        include_response: bool = True,
     ):
         prompt = build_prompt(
             message=message,
             conversation=conversation,
             retrieved_info=retrieved_info,
+            include_response=include_response,
         )
         provider = (llm_provider or "groq").strip().lower()
         preset = self.resolve_preset(model_tier)
@@ -289,68 +370,65 @@ class Extractor:
             "error": None,
         }
 
-        try:
+        def _invoke(p: str) -> tuple[str, dict]:
             if provider == "ollama":
-                content, receipt = self._call_ollama(prompt, selected_model)
-            elif USE_GROQ == 1:
-                content, receipt = self._call_groq(prompt, selected_model, reasoning_effort)
-            else:
-                content = "{}"
+                return self._call_ollama(p, selected_model)
+            if USE_GROQ == 1:
+                return self._call_groq(p, selected_model, reasoning_effort)
+            return "{}", receipt
 
-            content = (content or "").replace("```json", "").replace("```", "").strip()
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-            parsed = json.loads(content)
-            parsed["model_receipt"] = receipt
-            return parsed
-        except json.JSONDecodeError as e:
-            print("Invalid JSON")
-            receipt["error"] = f"Invalid JSON: {e}"
+        def _error_payload(err_msg: str, fallback_text: str = "") -> dict:
+            receipt["error"] = err_msg
             return {
                 "topics": [],
                 "entities": [],
                 "remove_entities": [],
                 "intent": "",
+                "attribute": "",
+                "valid_until": None,
+                "eligible": None,
+                "contains_new_fact": False,
                 "summary": "",
-                "response": "",
                 "takeaway": "",
+                "response": (
+                    fallback_text
+                    if (include_response and fallback_text)
+                    else (f"Sorry, JAMES hit an LLM error: {err_msg}" if include_response else "")
+                ),
+                "extraction_failed": True,
                 "model_receipt": receipt,
             }
+
+        raw_content = ""
+        try:
+            raw_content, receipt = _invoke(prompt)
+            try:
+                parsed = _parse_json_object(raw_content)
+            except json.JSONDecodeError:
+                # Single targeted repair retry for malformed JSON
+                repair_prompt = (
+                    prompt
+                    + "\n\nIMPORTANT: Your previous response was not valid JSON. "
+                    "Return ONLY a single strictly valid JSON object matching the schema above."
+                )
+                raw_content, receipt = _invoke(repair_prompt)
+                parsed = _parse_json_object(raw_content)
+
+            normalized = _normalize_extracted(parsed, include_response=include_response)
+            normalized["model_receipt"] = receipt
+            return normalized
+        except json.JSONDecodeError as e:
+            print(f"[extractor] Invalid JSON after retry: {e}")
+            cleaned_fallback = re.sub(r"<think>.*?</think>", "", (raw_content or ""), flags=re.DOTALL).strip()
+            if cleaned_fallback.startswith("{"):
+                cleaned_fallback = ""
+            return _error_payload(f"Invalid JSON: {e}", fallback_text=cleaned_fallback)
         except RateLimitError as e:
             print("Groq Rate limit reached.")
-            receipt["error"] = f"RateLimitError: {e}"
-            return {
-                "topics": [],
-                "entities": [],
-                "remove_entities": [],
-                "intent": "",
-                "summary": "",
-                "response": "",
-                "takeaway": "",
-                "model_receipt": receipt,
-            }
+            return _error_payload(f"RateLimitError: {e}")
         except APIError as e:
             print(e)
-            receipt["error"] = f"APIError: {e}"
-            return {
-                "topics": [],
-                "entities": [],
-                "remove_entities": [],
-                "intent": "",
-                "summary": "",
-                "response": "",
-                "takeaway": "",
-                "model_receipt": receipt,
-            }
+            return _error_payload(f"APIError: {e}")
         except Exception as e:
             print(f"Extraction error: {e}")
-            receipt["error"] = str(e)
-            return {
-                "topics": [],
-                "entities": [],
-                "remove_entities": [],
-                "intent": "",
-                "summary": "",
-                "response": "",
-                "takeaway": "",
-                "model_receipt": receipt,
-            }
+            return _error_payload(str(e))

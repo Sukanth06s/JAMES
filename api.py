@@ -900,6 +900,7 @@ class VoiceSession:
                             model_tier=self.model_tier,
                             llm_provider=self.llm_provider,
                             ollama_model=self.ollama_model,
+                            include_response=False,
                         )
                         if res and self.ws:
                             self._emit_json({

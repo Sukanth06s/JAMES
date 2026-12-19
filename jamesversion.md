@@ -33,3 +33,9 @@
 
 6. **Auditability (`core/processor.py`, `storage/db.py`)**
    - Added persistent `decision_logbook` entries recording match scores, thresholds, and reasoning for every ingestion/curation decision, plus per-stage `query_timings`.
+
+7. **LLM-Phase Hardening (`llm/prompts.py`, `llm/extractor.py`, `core/processor.py`)**
+   - Added XML-delimited, length-bounded conversation/retrieval formatting (`max_turns=8`, `max_chars=2400`) and full Wave 1–3 schema (`attribute`, `valid_until`, `eligible`, `contains_new_fact`, `update`), plus generalized non-student system prompt.
+   - Added JSON repair (`_parse_json_object`: strips `<think>` tags, code fences, prose, trailing commas), single retry on malformed JSON, normalized output (`_normalize_extracted`), and explicit `extraction_failed` → `status="error"` reporting instead of silent `"skipped"`.
+   - Fixed hybrid inquiry filtering so questions with `contains_new_fact`, `attribute`, `valid_until`, or `remove_entities` are preserved instead of falsely dropped as `read_only`.
+   - Added extraction-only mode (`include_response=False`) so callers that already streamed a reply (e.g., voice mode) skip duplicate response generation.
