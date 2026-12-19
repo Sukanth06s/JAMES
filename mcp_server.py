@@ -92,7 +92,7 @@ with contextlib.redirect_stdout(sys.stderr):
         verify_access_token,
         verify_login_otp,
     )
-    from storage.tenants import create_tenant, list_tenants_for_owner, resolve_token, revoke_tenant
+    from storage.tenants import create_tenant, list_tenants_for_owner, resolve_token, reveal_tenant_token, revoke_tenant
 
 _LOCAL_USER_ID = (os.getenv("JAMES_USER_ID") or "default").strip() or "default"
 set_current_user_id(_LOCAL_USER_ID)
@@ -772,149 +772,215 @@ _SETUP_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>JAMES MCP Setup</title>
+  <title>JAMES Persistent Memory</title>
   <style>
-    body{font-family:system-ui,-apple-system,sans-serif;background:#f4faf6;color:#122b1e;margin:0;padding:32px 16px}
-    .card{max-width:580px;margin:0 auto 20px;background:#fff;border:1px solid #d4e8dc;border-radius:16px;padding:28px;box-shadow:0 10px 28px rgba(15,80,45,.06)}
-    h1{margin:0 0 6px;font-size:1.35rem}
-    h2{margin:0 0 10px;font-size:1.05rem}
-    p{margin:0 0 16px;color:#4a6658;font-size:.92rem;line-height:1.45}
-    label{display:block;font-weight:600;font-size:.86rem;margin:14px 0 6px}
-    input,select{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #c4ddd0;border-radius:10px;font-size:.94rem}
-    button{margin-top:16px;width:100%;padding:11px;border:0;border-radius:10px;background:#0f8a58;color:#fff;font-weight:600;font-size:.95rem;cursor:pointer}
-    button:hover{background:#0b7349}
-    button:disabled{opacity:.6;cursor:not-allowed}
-    .btn-secondary{background:#eef6f1;color:#12442c;border:1px solid #c4ddd0}
-    .btn-secondary:hover{background:#dff0e6}
-    .btn-danger{width:auto;margin-top:0;padding:6px 12px;font-size:.8rem;background:#fef2f2;color:#b91c1c;border:1px solid #fecaca}
+    :root{--bg:#f2f8f4;--card:#fff;--border:#d7e7dd;--ink:#11261b;--muted:#587264;--accent:#0f8a58;--accent-hover:#0b7047;--soft:#eef7f1;--danger:#b91c1c}
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:linear-gradient(180deg,#ebf5ee 0%,var(--bg) 100%);color:var(--ink);margin:0;padding:28px 16px;min-height:100vh}
+    .shell{max-width:760px;margin:0 auto}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:28px;box-shadow:0 12px 32px rgba(15,80,45,.07);margin-bottom:18px}
+    .brand{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+    .brand-left{display:flex;align-items:center;gap:10px}
+    .logo{width:34px;height:34px;border-radius:10px;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:800;font-size:1rem}
+    h1{margin:0;font-size:1.3rem;letter-spacing:-.01em}
+    h2{margin:0 0 6px;font-size:1.05rem}
+    p{margin:0 0 14px;color:var(--muted);font-size:.9rem;line-height:1.5}
+    .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+    @media (max-width:620px){.grid-2{grid-template-columns:1fr}}
+    label{display:block;font-weight:600;font-size:.83rem;margin:12px 0 6px;color:#274535}
+    input,select{width:100%;padding:10px 12px;border:1px solid #c6dcd0;border-radius:10px;font-size:.92rem;background:#fff;color:var(--ink);outline:none;transition:border-color .15s}
+    input:focus,select:focus{border-color:var(--accent)}
+    button{margin-top:14px;width:100%;padding:10px 14px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-weight:600;font-size:.92rem;cursor:pointer;transition:background .15s}
+    button:hover{background:var(--accent-hover)}
+    .btn-sm{width:auto;margin-top:0;padding:7px 12px;font-size:.82rem;border-radius:8px}
+    .btn-secondary{background:var(--soft);color:#15472e;border:1px solid #c6dcd0}
+    .btn-secondary:hover{background:#dfeee5}
+    .btn-danger{width:auto;margin-top:0;padding:7px 12px;font-size:.82rem;border-radius:8px;background:#fef2f2;color:var(--danger);border:1px solid #fecaca}
     .btn-danger:hover{background:#fee2e2}
-    .tabs{display:flex;gap:8px;margin-bottom:14px}
-    .tab{margin-top:0;flex:1;padding:9px;background:#eef6f1;color:#355947;border:1px solid #d4e8dc}
-    .tab.active{background:#0f8a58;color:#fff;border-color:#0f8a58}
-    .topbar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid #e5f0ea}
-    .badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.82rem;color:#0f6c45;font-weight:600}
-    .btn-link{width:auto;margin-top:0;padding:6px 12px;font-size:.84rem;background:#f4faf6;color:#355947;border:1px solid #c4ddd0}
-    .btn-link:hover{background:#e6f2eb}
-    .box{margin-top:16px;padding:14px;border-radius:10px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.86rem;word-break:break-all;display:none}
-    .ok{margin-top:12px;padding:10px;border-radius:8px;background:#eef8f2;border:1px solid #bfe3cd;color:#0f6c45;font-size:.86rem;display:none}
-    .err{margin-top:12px;padding:10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:.86rem;display:none}
-    .warn{padding:14px;border-radius:10px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:.88rem;line-height:1.45}
-    .token-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid #e1efe7;border-radius:10px;margin-top:10px;font-size:.86rem}
-    .muted{color:#5e796b;font-size:.82rem}
-    code{background:#e5f2ea;padding:2px 6px;border-radius:5px}
-    .row-actions{display:flex;gap:8px;margin-top:10px}
+    .tabs{display:flex;gap:8px;margin-bottom:16px;background:var(--soft);padding:5px;border-radius:12px;border:1px solid var(--border)}
+    .tab{margin-top:0;flex:1;padding:8px 10px;background:transparent;color:#355947;border:0;border-radius:8px;font-size:.86rem}
+    .tab:hover{background:#e2f0e7}
+    .tab.active{background:var(--accent);color:#fff}
+    .badge{display:inline-flex;align-items:center;padding:5px 11px;border-radius:999px;background:var(--soft);border:1px solid #bfe3cd;font-size:.8rem;color:#0f6c45;font-weight:600}
+    .box{margin-top:16px;padding:16px;border-radius:12px;background:#f0f9f4;border:1px solid #bfe3cd;font-size:.86rem;word-break:break-all;display:none}
+    .ok{margin-top:12px;padding:10px 12px;border-radius:9px;background:#eef8f2;border:1px solid #bfe3cd;color:#0f6c45;font-size:.85rem;display:none}
+    .err{margin-top:12px;padding:10px 12px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:var(--danger);font-size:.85rem;display:none}
+    .warn{padding:14px;border-radius:12px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:.88rem;line-height:1.45}
+    .token-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 14px;border:1px solid #e1efe7;border-radius:12px;margin-top:10px;background:#fbfefd}
+    @media (max-width:620px){.token-row{flex-direction:column;align-items:flex-start}}
+    .token-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+    .reveal-box{margin-top:12px;padding:14px;border-radius:12px;background:#f7fbf8;border:1px solid #c6dcd0;display:none}
+    .muted{color:var(--muted);font-size:.81rem}
+    code{background:#e5f2ea;padding:2px 6px;border-radius:5px;font-size:.84em}
+    .row-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
     .row-actions button{margin-top:0}
-    .stats-row{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
-    .stat-pill{padding:5px 10px;border-radius:999px;background:#eef8f2;border:1px solid #bfe3cd;font-size:.8rem;color:#0f6c45;font-weight:600}
-    .mem-item{padding:12px;border:1px solid #e1efe7;border-radius:10px;margin-top:10px;background:#fbfefd;font-size:.86rem}
-    .mem-title{font-weight:600;color:#122b1e;margin-bottom:4px}
-    .mem-reason{margin-top:6px;padding:7px 9px;border-radius:8px;background:#eef8f2;color:#145334;font-size:.81rem}
-    .tag{display:inline-block;padding:2px 7px;margin:4px 4px 0 0;border-radius:999px;background:#e5f2ea;color:#1b4d34;font-size:.76rem}
+    .stats-row{display:flex;flex-wrap:wrap;gap:7px;margin:14px 0}
+    .stat-pill{padding:4px 10px;border-radius:999px;background:var(--soft);border:1px solid #bfe3cd;font-size:.79rem;color:#0f6c45;font-weight:600}
+    .mem-item{padding:12px 14px;border:1px solid #e1efe7;border-radius:11px;margin-top:10px;background:#fbfefd;font-size:.86rem}
+    .mem-title{font-weight:600;color:var(--ink);margin-bottom:4px}
+    .mem-reason{margin-top:6px;padding:7px 10px;border-radius:8px;background:var(--soft);color:#145334;font-size:.81rem}
+    .tag{display:inline-block;padding:2px 8px;margin:5px 4px 0 0;border-radius:999px;background:#e5f2ea;color:#1b4d34;font-size:.75rem}
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>JAMES Persistent Memory — Setup</h1>
-    <p>Invite-only access. Sign in with an approved account to generate or revoke your isolated MCP URLs.</p>
-
-    <div id="unconfigured" class="warn" style="display:none">
-      <b>Authentication is not configured yet.</b><br/>
-      The server admin must set <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> (from the Auth-only Supabase project) in the environment and restart <code>james-mcp</code>.
-    </div>
-
-    <div id="authGate" style="display:none">
-      <div class="tabs">
-        <button id="tabPass" type="button" class="tab active" onclick="switchAuthTab('password')">Email &amp; Password</button>
-        <button id="tabOtp" type="button" class="tab" onclick="switchAuthTab('otp')">Email Code / Link</button>
-      </div>
-
-      <div id="passPanel">
-        <label>Email</label>
-        <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="email" />
-        <label>Password</label>
-        <input id="loginPassword" type="password" placeholder="••••••••" autocomplete="current-password" />
-        <button type="button" onclick="signInPassword()">Sign In</button>
-      </div>
-
-      <div id="otpPanel" style="display:none">
-        <label>Email</label>
-        <input id="otpEmail" type="email" placeholder="you@example.com" autocomplete="email" />
-        <button type="button" class="btn-secondary" onclick="sendOtp()">Send Sign-In Code / Magic Link</button>
-        <div id="otpCodeWrap" style="display:none">
-          <label>6-Digit Verification Code</label>
-          <input id="otpCode" placeholder="123456" inputmode="numeric" />
-          <button type="button" onclick="verifyOtp()">Verify Code &amp; Sign In</button>
+  <div class="shell">
+    <div class="card">
+      <div class="brand">
+        <div class="brand-left">
+          <div class="logo">J</div>
+          <div>
+            <h1>JAMES Persistent Memory</h1>
+            <div class="muted">Cross-chat MCP portal for Gemini &amp; ChatGPT</div>
+          </div>
+        </div>
+        <div id="userControls" style="display:none;align-items:center;gap:8px">
+          <span class="badge" id="userBadge">Signed in</span>
+          <button type="button" class="btn-secondary btn-sm" onclick="signOut()">Sign Out</button>
         </div>
       </div>
 
-      <div id="authOk" class="ok"></div>
-      <div id="authErr" class="err"></div>
-    </div>
-
-    <div id="appPanel" style="display:none">
-      <div class="topbar">
-        <span class="badge" id="userBadge">Signed in</span>
-        <button type="button" class="btn-link" onclick="signOut()">Sign Out</button>
+      <div id="unconfigured" class="warn" style="display:none">
+        <b>Authentication is not configured yet.</b><br/>
+        The server admin must set <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> and restart <code>james-mcp</code>.
       </div>
 
-      <label>Profile / Assistant Label</label>
-      <input id="label" placeholder="e.g. gemini, chatgpt, or my-shared-brain" value="gemini" />
-      <label>Where should your memories be stored?</label>
-      <select id="mode" onchange="document.getElementById('dbWrap').style.display=this.value==='postgres'?'block':'none'">
-        <option value="local">Private isolated store on JAMES server (Zero setup)</option>
-        <option value="postgres">My own PostgreSQL + pgvector (Supabase / Neon)</option>
-      </select>
-      <div id="dbWrap" style="display:none">
-        <label>Your Memory PostgreSQL Connection String (DATABASE_URL)</label>
-        <input id="dburl" type="password" placeholder="postgresql://postgres:...@.../postgres?sslmode=require" />
-      </div>
-      <button type="button" onclick="createTenant()">Generate My MCP URL &amp; Token</button>
-      <div id="err" class="err"></div>
-      <div id="out" class="box"></div>
-    </div>
-  </div>
+      <div id="authGate" style="display:none">
+        <p>Invite-only access. Sign in with your approved account to manage MCP endpoints or unlock your memory explorer.</p>
+        <div class="tabs">
+          <button id="tabPass" type="button" class="tab active" onclick="switchAuthTab('password')">Email &amp; Password</button>
+          <button id="tabOtp" type="button" class="tab" onclick="switchAuthTab('otp')">Email Code / Link</button>
+        </div>
 
-  <div id="tokensCard" class="card" style="display:none">
-    <h2>My MCP Endpoints</h2>
-    <p class="muted">Revoking a token immediately disconnects that assistant URL.</p>
-    <div id="tokensList"></div>
-  </div>
+        <div id="passPanel">
+          <div class="grid-2">
+            <div>
+              <label>Email</label>
+              <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="email" />
+            </div>
+            <div>
+              <label>Password</label>
+              <input id="loginPassword" type="password" placeholder="••••••••" autocomplete="current-password" />
+            </div>
+          </div>
+          <button type="button" onclick="signInPassword()">Sign In</button>
+        </div>
 
-  <div id="memoryCard" class="card" style="display:none">
-    <h2>Memory Explorer (Secure Key Unlock)</h2>
-    <p class="muted">Paste your personal <code>jm_...</code> token (or full MCP URL) to decrypt and inspect your stored episodes, observations, and decision logs.</p>
-    <label>Your MCP Token / Secure Key</label>
-    <input id="inspectToken" type="password" placeholder="jm_... or https://.../mcp?token=jm_..." autocomplete="off" />
-    <div class="row-actions">
-      <button type="button" onclick="inspectMemory()">Unlock &amp; View Memory</button>
-      <button type="button" class="btn-secondary" style="width:auto;padding:11px 16px" onclick="lockMemory()">Lock</button>
-    </div>
-    <div id="inspectErr" class="err"></div>
-    <div id="memView" style="display:none">
-      <div id="memStats" class="stats-row"></div>
-      <div class="tabs" style="flex-wrap:wrap">
-        <button type="button" class="tab active" data-memtab="episodes" onclick="switchMemTab('episodes')">Episodes</button>
-        <button type="button" class="tab" data-memtab="observations" onclick="switchMemTab('observations')">Observations</button>
-        <button type="button" class="tab" data-memtab="logs" onclick="switchMemTab('logs')">Decision Logs</button>
-        <button type="button" class="tab" data-memtab="stable" onclick="switchMemTab('stable')">Stable Memory</button>
-        <button type="button" class="tab" data-memtab="candidates" onclick="switchMemTab('candidates')">Candidates</button>
+        <div id="otpPanel" style="display:none">
+          <label>Email</label>
+          <input id="otpEmail" type="email" placeholder="you@example.com" autocomplete="email" />
+          <button type="button" class="btn-secondary" onclick="sendOtp()">Send Sign-In Code / Magic Link</button>
+          <div id="otpCodeWrap" style="display:none">
+            <label>6-Digit Verification Code</label>
+            <input id="otpCode" placeholder="123456" inputmode="numeric" />
+            <button type="button" onclick="verifyOtp()">Verify Code &amp; Sign In</button>
+          </div>
+        </div>
+
+        <div id="authOk" class="ok"></div>
+        <div id="authErr" class="err"></div>
       </div>
-      <div id="memList"></div>
+
+      <div id="appPanel" style="display:none">
+        <div class="tabs">
+          <button type="button" class="tab active" data-nav="create" onclick="switchNav('create')">Create Endpoint</button>
+          <button type="button" class="tab" data-nav="endpoints" onclick="switchNav('endpoints')">My Endpoints</button>
+          <button type="button" class="tab" data-nav="memory" onclick="switchNav('memory')">Memory Explorer</button>
+        </div>
+
+        <div id="viewCreate">
+          <div class="grid-2">
+            <div>
+              <label>Assistant / Profile Label</label>
+              <input id="label" placeholder="e.g. gemini, chatgpt, shared" value="gemini" />
+            </div>
+            <div>
+              <label>Custom User ID (optional)</label>
+              <input id="customUserId" placeholder="e.g. sukanth-gemini (no random suffix)" />
+            </div>
+          </div>
+          <label>Where should your memories be stored?</label>
+          <select id="mode" onchange="document.getElementById('dbWrap').style.display=this.value==='postgres'?'block':'none'">
+            <option value="local">Private isolated store on JAMES server (Zero setup)</option>
+            <option value="postgres">My own PostgreSQL + pgvector (Supabase / Neon)</option>
+          </select>
+          <div id="dbWrap" style="display:none">
+            <label>Your Memory PostgreSQL Connection String (DATABASE_URL)</label>
+            <input id="dburl" type="password" placeholder="postgresql://postgres:...@.../postgres?sslmode=require" />
+          </div>
+          <button type="button" onclick="createTenant()">Generate MCP URL &amp; Token</button>
+          <div id="err" class="err"></div>
+          <div id="out" class="box"></div>
+        </div>
+
+        <div id="viewEndpoints" style="display:none">
+          <p class="muted">Need to copy an old MCP URL again? Click <b>Reveal &amp; Copy URL</b> and re-enter your account password to unlock it.</p>
+          <div id="revealModal" class="reveal-box">
+            <b id="revealTitle">Verify Password to Reveal MCP URL</b>
+            <label>Account Password</label>
+            <input id="revealPassword" type="password" placeholder="Enter your JAMES login password" />
+            <div class="row-actions">
+              <button type="button" class="btn-sm" onclick="submitReveal()">Verify &amp; Reveal URL</button>
+              <button type="button" class="btn-secondary btn-sm" onclick="closeReveal()">Cancel</button>
+            </div>
+            <div id="revealErr" class="err"></div>
+            <div id="revealOut" class="box"></div>
+          </div>
+          <div id="tokensList"></div>
+        </div>
+
+        <div id="viewMemory" style="display:none">
+          <p class="muted">Paste your personal <code>jm_...</code> token (or full MCP URL), or click <b>Inspect</b> on a revealed endpoint.</p>
+          <label>MCP Token / Secure Key</label>
+          <input id="inspectToken" type="password" placeholder="jm_... or https://.../mcp?token=jm_..." autocomplete="off" />
+          <div class="row-actions">
+            <button type="button" class="btn-sm" onclick="inspectMemory()">Unlock &amp; View Memory</button>
+            <button type="button" class="btn-secondary btn-sm" onclick="lockMemory()">Lock</button>
+          </div>
+          <div id="inspectErr" class="err"></div>
+          <div id="memView" style="display:none">
+            <div id="memStats" class="stats-row"></div>
+            <div class="tabs" style="flex-wrap:wrap">
+              <button type="button" class="tab active" data-memtab="episodes" onclick="switchMemTab('episodes')">Episodes</button>
+              <button type="button" class="tab" data-memtab="observations" onclick="switchMemTab('observations')">Observations</button>
+              <button type="button" class="tab" data-memtab="logs" onclick="switchMemTab('logs')">Decision Logs</button>
+              <button type="button" class="tab" data-memtab="stable" onclick="switchMemTab('stable')">Stable Memory</button>
+              <button type="button" class="tab" data-memtab="candidates" onclick="switchMemTab('candidates')">Candidates</button>
+            </div>
+            <div id="memList"></div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
   <script>
     const TOKEN_KEY = 'james_sb_access_token';
     let authToken = sessionStorage.getItem(TOKEN_KEY) || '';
+    let revealedTokens = {};
+    let pendingRevealId = '';
+    let unlockedMem = null;
+    let activeMemTab = 'episodes';
 
     function showMsg(id, text) {
       const el = document.getElementById(id);
+      if (!el) return;
       el.textContent = text;
       el.style.display = text ? 'block' : 'none';
     }
 
     function escapeHtml(s) {
       return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+        if (btn) {
+          const orig = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        }
+      } catch (_) {}
     }
 
     function switchAuthTab(mode) {
@@ -924,6 +990,16 @@ _SETUP_HTML = """<!doctype html>
       document.getElementById('tabOtp').classList.toggle('active', mode === 'otp');
       showMsg('authErr', '');
       showMsg('authOk', '');
+    }
+
+    function switchNav(tab) {
+      document.getElementById('viewCreate').style.display = tab === 'create' ? 'block' : 'none';
+      document.getElementById('viewEndpoints').style.display = tab === 'endpoints' ? 'block' : 'none';
+      document.getElementById('viewMemory').style.display = tab === 'memory' ? 'block' : 'none';
+      document.querySelectorAll('[data-nav]').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-nav') === tab);
+      });
+      if (tab === 'endpoints') loadTokens();
     }
 
     async function apiFetch(url, opts = {}) {
@@ -966,8 +1042,7 @@ _SETUP_HTML = """<!doctype html>
     function enterApp(user) {
       document.getElementById('authGate').style.display = 'none';
       document.getElementById('appPanel').style.display = 'block';
-      document.getElementById('tokensCard').style.display = 'block';
-      document.getElementById('memoryCard').style.display = 'block';
+      document.getElementById('userControls').style.display = 'flex';
       document.getElementById('userBadge').textContent = user.email || user.user_id;
       loadTokens();
     }
@@ -975,10 +1050,11 @@ _SETUP_HTML = """<!doctype html>
     function signOut() {
       sessionStorage.removeItem(TOKEN_KEY);
       authToken = '';
+      revealedTokens = {};
+      closeReveal();
       lockMemory();
       document.getElementById('appPanel').style.display = 'none';
-      document.getElementById('tokensCard').style.display = 'none';
-      document.getElementById('memoryCard').style.display = 'none';
+      document.getElementById('userControls').style.display = 'none';
       document.getElementById('out').style.display = 'none';
       document.getElementById('authGate').style.display = 'block';
       showMsg('authErr', '');
@@ -1043,18 +1119,81 @@ _SETUP_HTML = """<!doctype html>
       if (res.status === 401) { signOut(); return; }
       const items = data.tenants || [];
       if (!items.length) {
-        listEl.innerHTML = '<p class="muted">No MCP tokens generated yet for this account.</p>';
+        listEl.innerHTML = '<p class="muted">No MCP endpoints created yet.</p>';
         return;
       }
-      listEl.innerHTML = items.map(t => `
+      const base = window.location.origin;
+      listEl.innerHTML = items.map(t => {
+        const revTok = revealedTokens[t.token_id];
+        const fullUrl = revTok ? `${base}/mcp?token=${revTok}` : '';
+        return `
         <div class="token-row">
           <div>
-            <b>${escapeHtml(t.label)}</b> &middot; <code>${escapeHtml(t.token_preview)}</code>
-            <div class="muted">${escapeHtml(t.user_id)} &middot; ${escapeHtml(t.storage_mode)}${t.revoked ? ' &middot; <b>REVOKED</b>' : ''}</div>
+            <b>${escapeHtml(t.label)}</b> &middot; <code>${escapeHtml(t.user_id)}</code>
+            <div class="muted">${escapeHtml(t.token_preview)} &middot; ${escapeHtml(t.storage_mode)}${t.revoked ? ' &middot; <b>REVOKED</b>' : ''}</div>
           </div>
-          ${t.revoked ? '' : `<button type="button" class="btn-danger" onclick="revokeToken('${escapeHtml(t.token_id)}')">Revoke</button>`}
-        </div>
-      `).join('');
+          <div class="token-actions">
+            ${t.revoked ? '' : (revTok
+              ? `<button type="button" class="btn-sm" onclick="copyText('${escapeHtml(fullUrl)}', this)">Copy URL</button>
+                 <button type="button" class="btn-secondary btn-sm" onclick="inspectWithToken('${escapeHtml(revTok)}')">Inspect</button>`
+              : (t.recoverable ? `<button type="button" class="btn-secondary btn-sm" onclick="openReveal('${escapeHtml(t.token_id)}', '${escapeHtml(t.user_id)}')">Reveal &amp; Copy URL</button>` : '<span class="muted">Legacy</span>'))}
+            ${t.revoked ? '' : `<button type="button" class="btn-danger" onclick="revokeToken('${escapeHtml(t.token_id)}')">Revoke</button>`}
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function openReveal(tokenId, userId) {
+      pendingRevealId = tokenId;
+      document.getElementById('revealTitle').textContent = `Enter password to reveal MCP URL for "${userId}"`;
+      document.getElementById('revealPassword').value = '';
+      document.getElementById('revealOut').style.display = 'none';
+      showMsg('revealErr', '');
+      document.getElementById('revealModal').style.display = 'block';
+    }
+
+    function closeReveal() {
+      pendingRevealId = '';
+      const rm = document.getElementById('revealModal');
+      if (rm) rm.style.display = 'none';
+      const rp = document.getElementById('revealPassword');
+      if (rp) rp.value = '';
+      showMsg('revealErr', '');
+    }
+
+    async function submitReveal() {
+      showMsg('revealErr', '');
+      const password = document.getElementById('revealPassword').value;
+      if (!password || !pendingRevealId) {
+        showMsg('revealErr', 'Enter your account password.');
+        return;
+      }
+      const {res, data} = await apiFetch('/api/tenants/reveal', {
+        method: 'POST',
+        body: JSON.stringify({token_id: pendingRevealId, password}),
+      });
+      if (res.status === 401 && !data.reveal_error) { signOut(); return; }
+      if (!res.ok) {
+        showMsg('revealErr', data.error || 'Could not verify password.');
+        return;
+      }
+      revealedTokens[data.token_id] = data.token;
+      const fullUrl = `${window.location.origin}/mcp?token=${data.token}`;
+      const ro = document.getElementById('revealOut');
+      ro.innerHTML = `<b>MCP URL for <code>${escapeHtml(data.user_id)}</code>:</b><br/><code>${escapeHtml(fullUrl)}</code>
+        <div class="row-actions">
+          <button type="button" class="btn-sm" onclick="copyText('${escapeHtml(fullUrl)}', this)">Copy URL</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="inspectWithToken('${escapeHtml(data.token)}')">Inspect Memory</button>
+        </div>`;
+      ro.style.display = 'block';
+      document.getElementById('revealPassword').value = '';
+      loadTokens();
+    }
+
+    function inspectWithToken(tok) {
+      switchNav('memory');
+      document.getElementById('inspectToken').value = tok;
+      inspectMemory();
     }
 
     async function revokeToken(tokenId) {
@@ -1067,6 +1206,7 @@ _SETUP_HTML = """<!doctype html>
         showMsg('err', data.error || 'Could not revoke token');
         return;
       }
+      delete revealedTokens[tokenId];
       loadTokens();
     }
 
@@ -1075,6 +1215,7 @@ _SETUP_HTML = """<!doctype html>
       document.getElementById('out').style.display = 'none';
       const body = {
         label: document.getElementById('label').value,
+        user_id: document.getElementById('customUserId').value,
         storage_mode: document.getElementById('mode').value,
         database_url: document.getElementById('dburl').value,
       };
@@ -1084,23 +1225,26 @@ _SETUP_HTML = """<!doctype html>
       });
       if (res.status === 401) { signOut(); return; }
       if (!res.ok) {
-        showMsg('err', data.error || 'Failed to create profile');
+        showMsg('err', data.error || 'Failed to create endpoint');
         return;
       }
+      revealedTokens[data.token_id] = data.token;
       const base = window.location.origin;
+      const fullUrl = `${base}/mcp?token=${data.token}`;
       const out = document.getElementById('out');
-      out.innerHTML = `<strong>Ready! Copy this URL now (shown once):</strong><br/><br/>
-        <b>MCP URL (with token):</b><br/><code>${escapeHtml(base)}/mcp?token=${escapeHtml(data.token)}</code><br/><br/>
-        <b>Or Base URL + Bearer Token:</b><br/>URL: <code>${escapeHtml(base)}/mcp</code><br/>Token: <code>${escapeHtml(data.token)}</code><br/><br/>
-        <b>User ID:</b> <code>${escapeHtml(data.user_id)}</code> (${escapeHtml(data.storage_mode)})`;
+      out.innerHTML = `<strong>Endpoint Ready!</strong><br/><br/>
+        <b>User ID:</b> <code>${escapeHtml(data.user_id)}</code> (${escapeHtml(data.storage_mode)})<br/><br/>
+        <b>Full MCP URL:</b><br/><code>${escapeHtml(fullUrl)}</code>
+        <div class="row-actions">
+          <button type="button" class="btn-sm" onclick="copyText('${escapeHtml(fullUrl)}', this)">Copy Full URL</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="copyText('${escapeHtml(data.token)}', this)">Copy Token</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="inspectWithToken('${escapeHtml(data.token)}')">Open Memory Explorer</button>
+        </div>`;
       out.style.display = 'block';
       document.getElementById('dburl').value = '';
       document.getElementById('inspectToken').value = data.token;
       loadTokens();
     }
-
-    let unlockedMem = null;
-    let activeMemTab = 'episodes';
 
     function lockMemory() {
       unlockedMem = null;
@@ -1393,6 +1537,7 @@ async def _handle_create_tenant(request):
             database_url=data.get("database_url", ""),
             owner_auth_id=user["user_id"],
             owner_email=user["email"],
+            custom_user_id=data.get("user_id", ""),
         )
         logging.info(
             "Created tenant user_id=%s mode=%s owner=%s",
@@ -1419,6 +1564,31 @@ async def _handle_revoke_tenant(request):
         return JSONResponse({"status": "revoked", "token_id": data.get("token_id", "")})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=400)
+
+
+async def _handle_reveal_tenant(request):
+    from starlette.responses import JSONResponse
+    user, err = _get_authenticated_user(request)
+    if err is not None:
+        return err
+    try:
+        data = await request.json()
+        password = (data.get("password") or "")
+        token_id = (data.get("token_id") or "").strip()
+        if not password or not token_id:
+            return JSONResponse({"error": "Password and token_id are required.", "reveal_error": True}, status_code=400)
+        try:
+            login_user(user["email"], password)
+        except AuthError:
+            return JSONResponse({"error": "Incorrect account password.", "reveal_error": True}, status_code=401)
+        revealed = reveal_tenant_token(token_id, owner_auth_id=user["user_id"])
+        if not revealed:
+            return JSONResponse({"error": "Endpoint not found for your account.", "reveal_error": True}, status_code=404)
+        return JSONResponse(revealed)
+    except ValueError as ve:
+        return JSONResponse({"error": str(ve), "reveal_error": True}, status_code=400)
+    except Exception as e:
+        return JSONResponse({"error": str(e), "reveal_error": True}, status_code=400)
 
 
 def _extract_raw_mcp_token(raw: str) -> str:
@@ -1520,6 +1690,7 @@ def build_http_app():
     starlette_app.add_route("/api/auth/me", _handle_auth_me, methods=["GET"])
     starlette_app.add_route("/api/tenants", _handle_list_tenants, methods=["GET"])
     starlette_app.add_route("/api/tenants/create", _handle_create_tenant, methods=["POST"])
+    starlette_app.add_route("/api/tenants/reveal", _handle_reveal_tenant, methods=["POST"])
     starlette_app.add_route("/api/tenants/revoke", _handle_revoke_tenant, methods=["POST"])
     starlette_app.add_route("/api/memory/inspect", _handle_inspect_memory, methods=["POST"])
     starlette_app.add_middleware(_MultiTenantAuthMiddleware)

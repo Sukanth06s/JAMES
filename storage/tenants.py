@@ -134,6 +134,7 @@ def create_tenant(
     database_url: str = "",
     owner_auth_id: str = "",
     owner_email: str = "",
+    custom_user_id: str = "",
 ) -> dict:
     """Create a personal API token mapped to an isolated user_id and storage backend."""
     clean_label = (user_label or "user").strip()[:48] or "user"
@@ -152,7 +153,9 @@ def create_tenant(
             reset_current_database_url(t_db)
 
     base_uid = sanitize_user_id(clean_label.lower())
-    user_id = f"{base_uid}_{secrets.token_hex(4)}"
+    requested_uid = sanitize_user_id(custom_user_id.strip().lower()) if (custom_user_id or "").strip() else ""
+    owner_clean = (owner_auth_id or "").strip()
+
     raw_token = f"jm_{secrets.token_urlsafe(24)}"
     tok_hash = _hash_token(raw_token)
     token_id = tok_hash[:12]
@@ -161,14 +164,25 @@ def create_tenant(
 
     with _TENANTS_LOCK:
         tenants = _load_tenants()
+        if requested_uid:
+            for rec in tenants.values():
+                if not isinstance(rec, dict):
+                    continue
+                if (rec.get("user_id") or "") == requested_uid and (rec.get("owner_auth_id") or "") != owner_clean:
+                    raise ValueError(f"User ID '{requested_uid}' is already taken. Please choose another ID.")
+            user_id = requested_uid
+        else:
+            user_id = f"{base_uid}_{secrets.token_hex(4)}"
+
         tenants[tok_hash] = {
             "token_id": token_id,
             "user_id": user_id,
             "label": clean_label,
             "storage_mode": mode,
             "database_url_enc": _encrypt_str(clean_db) if mode == "postgres" else "",
+            "token_enc": _encrypt_str(raw_token),
             "token_preview": token_preview,
-            "owner_auth_id": (owner_auth_id or "").strip(),
+            "owner_auth_id": owner_clean,
             "owner_email": (owner_email or "").strip().lower(),
             "revoked": False,
             "created_at": created_at,
@@ -207,12 +221,44 @@ def list_tenants_for_owner(owner_auth_id: str) -> list[dict]:
                 "label": rec.get("label", "user"),
                 "storage_mode": rec.get("storage_mode", "local"),
                 "token_preview": rec.get("token_preview") or "jm_...",
+                "recoverable": bool(rec.get("token_enc")),
                 "created_at": rec.get("created_at", ""),
                 "revoked": bool(rec.get("revoked", False)),
             }
         )
     items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
     return items
+
+
+def reveal_tenant_token(token_id: str, owner_auth_id: str) -> dict | None:
+    """Decrypt and return the raw MCP token for an active endpoint owned by owner_auth_id."""
+    clean_tid = (token_id or "").strip()
+    owner = (owner_auth_id or "").strip()
+    if not clean_tid or not owner:
+        return None
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        for tok_hash, rec in tenants.items():
+            if not isinstance(rec, dict):
+                continue
+            rec_tid = rec.get("token_id") or tok_hash[:12]
+            if rec_tid == clean_tid and (rec.get("owner_auth_id") or "") == owner:
+                if rec.get("revoked"):
+                    raise ValueError("This MCP endpoint has been revoked.")
+                enc = rec.get("token_enc") or ""
+                if not enc:
+                    raise ValueError("This older token was created before URL recovery was enabled.")
+                raw_tok = _decrypt_str(enc)
+                if not raw_tok:
+                    raise ValueError("Could not decrypt token (check JAMES_SERVER_SECRET).")
+                return {
+                    "token_id": rec_tid,
+                    "user_id": rec.get("user_id", ""),
+                    "label": rec.get("label", "user"),
+                    "storage_mode": rec.get("storage_mode", "local"),
+                    "token": raw_tok,
+                }
+    return None
 
 
 def revoke_tenant(token_id: str, owner_auth_id: str) -> bool:
