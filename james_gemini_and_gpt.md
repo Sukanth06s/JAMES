@@ -36,7 +36,7 @@ FastMCP generates each tool's JSON schema directly from its Python signature and
   - *"Deadline moved from Jan 15 to Feb 1"*: `topics=["indigo", "deadline"], entities=["IndiGo"], attribute="deadline", intent="update"`
   - *"Alice and Bob switched between Alpha and Beta projects"* (2 calls): Call 1 (Alpha) `entities=["Alice"], remove_entities=["Bob"], topics=["alpha"], intent="update"`; Call 2 (Beta) `entities=["Bob"], remove_entities=["Alice"], topics=["beta"], intent="update"`
 - **Args:** `text`, `topics` (1–5 lowercase tags), `entities`, `intent` (`"statement" | "preference" | "decision" | "goal" | "update" | "fact"`), `remove_entities`, `summary`, `takeaway`, `attribute`, `source` (`"user_stated" | "model_inferred"`), `added_entities`, `removed_entities`, `entity_types`, `valid_until` (`"YYYY-MM-DD"`), `eligible`, `idempotency_key`, `confidence`, `reason`.
-- **Returns:** `status`, `obs_id`, `episode_id`, `episode_title`, `active_participants`, `past_participants`, `candidate_id`, `pending_episode_id`, `match_score`, `match_reasons`, `supersedes`, `log_id`, `reasoning`, `warnings`, `next_step`.
+- **Returns:** `status`, `obs_id`, `episode_id`, `episode_title`, `active_participants`, `past_participants`, `candidate_id`, `pending_episode_id`, `match_score`, `match_reasons`, `supersedes`, `retrieved_context`, `retrieved_matches`, `log_id`, `reasoning`, `warnings`, `next_step`.
 
 ##### 3. `james_forget(obs_id: str, reason: str = '') -> dict`
 > Delete an observation from JAMES memory and remove its vector, episode/candidate links, and derived stable memory.  

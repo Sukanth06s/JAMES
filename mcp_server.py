@@ -370,6 +370,12 @@ def james_remember(
     engine_reason = (decision_log.get("reason") or next_step).strip()
     caller_reason = (reason or "").strip()
     full_reason = f"{engine_reason} | Caller reason: {caller_reason}" if caller_reason else engine_reason
+    retrieved_matches = result.get("retrieved") or []
+    retrieved_context = (
+        format_retrieved_context_for_prompt(retrieved_matches)
+        if retrieved_matches
+        else ""
+    )
     logging.info(
         "Action=remember(%s) obs=%s ep=%s cand=%s reason=%s",
         status,
@@ -394,6 +400,8 @@ def james_remember(
         "match_score": result.get("match_score", 0.0),
         "match_reasons": result.get("match_reasons") or {},
         "supersedes": supersedes,
+        "retrieved_context": retrieved_context,
+        "retrieved_matches": retrieved_matches,
         "log_id": decision_log.get("log_id"),
         "reasoning": full_reason,
         "warnings": warnings,
