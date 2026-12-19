@@ -100,6 +100,20 @@ function EpisodePanel({ result }) {
                             </strong>
                         </div>
 
+                        <div className="detail-row">
+                            <span>ENTITIES</span>
+                            <strong>
+                                {observation.entities?.join(", ") || "None"}
+                            </strong>
+                        </div>
+
+                        {observation.metadata?.attribute && (
+                            <div className="detail-row">
+                                <span>ATTRIBUTE</span>
+                                <strong>{observation.metadata.attribute}</strong>
+                            </div>
+                        )}
+
                     </div>
                 ) : (
                     <p className="empty-value">

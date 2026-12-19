@@ -72,8 +72,98 @@ function QueryTimingsPanel({ lastResult }) {
             : null
     );
 
+    const latestObs = lastResult?.observation || null;
+    const latestEp = lastResult?.episode || null;
+    const latestCand = lastResult?.candidate || null;
+    const latestPendingEp = lastResult?.pending_episode || null;
+    const latestRetrieved = lastResult?.retrieved || [];
+
     return (
         <aside className="timings-panel">
+            <div className="live-memory-card">
+                <div className="live-memory-header">
+                    <div>
+                        <span className="section-label">LIVE MEMORY SNAPSHOT</span>
+                        <h3>Observation &amp; Retrieval</h3>
+                    </div>
+                    {lastResult?.status && (
+                        <span className="live-status-pill">{lastResult.status}</span>
+                    )}
+                </div>
+
+                {!lastResult ? (
+                    <p className="empty-value">
+                        Send a text or voice message to see the current observation and retrieved episodes.
+                    </p>
+                ) : (
+                    <div className="live-memory-body">
+                        <div className="live-memory-block">
+                            <span className="live-block-label">CURRENT OBSERVATION</span>
+                            {latestObs ? (
+                                <>
+                                    <div className="live-block-main">
+                                        <strong>{latestObs.id}</strong>: {latestObs.text}
+                                    </div>
+                                    <div className="live-block-meta">
+                                        {latestObs.intent || "statement"}
+                                        {latestObs.topics?.length ? ` · ${latestObs.topics.join(", ")}` : ""}
+                                        {latestObs.entities?.length ? ` · [${latestObs.entities.join(", ")}]` : ""}
+                                    </div>
+                                </>
+                            ) : (
+                                <div className="live-block-meta">No observation stored for this turn.</div>
+                            )}
+                        </div>
+
+                        <div className="live-memory-block">
+                            <span className="live-block-label">ROUTED EPISODE / CANDIDATE</span>
+                            {latestEp ? (
+                                <div className="live-block-main">
+                                    <strong>[{latestEp.episode_id}]</strong> {latestEp.title || "Untitled"}
+                                </div>
+                            ) : latestCand ? (
+                                <div className="live-block-main">
+                                    <strong>[{latestCand.candidate_id}]</strong> {latestCand.title || "Candidate"} ({latestCand.related_observations?.length || 1}/3 obs)
+                                </div>
+                            ) : latestPendingEp ? (
+                                <div className="live-block-main">
+                                    Pending confirmation: <strong>[{latestPendingEp.episode_id}]</strong> {latestPendingEp.title}
+                                </div>
+                            ) : (
+                                <div className="live-block-meta">No episode/candidate linked.</div>
+                            )}
+                        </div>
+
+                        <div className="live-memory-block">
+                            <span className="live-block-label">
+                                RETRIEVED EPISODES ({latestRetrieved.length})
+                            </span>
+                            {latestRetrieved.length > 0 ? (
+                                <div className="live-retrieved-list">
+                                    {latestRetrieved.map((item, i) => (
+                                        <div key={i} className="live-retrieved-item">
+                                            <div className="live-retrieved-top">
+                                                <strong>[{item.episode_id}] {item.title}</strong>
+                                                {item.score != null && (
+                                                    <span className="live-score-tag">{(item.score * 100).toFixed(0)}%</span>
+                                                )}
+                                            </div>
+                                            {item.observations?.slice(0, 2).map((o, oi) => (
+                                                <div key={oi} className="live-retrieved-obs">
+                                                    <span>{o.id}:</span> &ldquo;{o.text}&rdquo;
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : (
+                                <div className="live-block-meta">No prior episodes retrieved for this turn.</div>
+                            )}
+                        </div>
+                    </div>
+                )}
+            </div>
+
             <div className="timings-header">
                 <div>
                     <span className="section-label">PERFORMANCE TELEMETRY</span>

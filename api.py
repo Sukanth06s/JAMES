@@ -794,14 +794,26 @@ class VoiceSession:
             await self._sentence_queue.put(None)
         finally:
             if command:
-                asyncio.create_task(
-                    asyncio.to_thread(
-                        process_input,
-                        command,
-                        conversation=list(self.conversation_history[:-2]),
-                        model_tier=self.model_tier,
-                    )
-                )
+                history_snapshot = list(self.conversation_history[:-2])
+
+                async def _ingest_and_emit():
+                    try:
+                        res = await asyncio.to_thread(
+                            process_input,
+                            command,
+                            conversation=history_snapshot,
+                            model_tier=self.model_tier,
+                        )
+                        if res and self.ws:
+                            self._emit_json({
+                                "type": "memory_result",
+                                "turn_id": tid,
+                                "result": res,
+                            })
+                    except Exception as mem_exc:
+                        print(f"[voice.memory] Error processing turn={tid}: {mem_exc}")
+
+                asyncio.create_task(_ingest_and_emit())
 
     async def _run_tts_turn(self, tid: int, queue: asyncio.Queue) -> None:
         sentence_idx = 0

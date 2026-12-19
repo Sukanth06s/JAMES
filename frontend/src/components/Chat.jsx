@@ -29,6 +29,7 @@ function Chat({
         voiceState,
         voiceError,
         liveTranscript,
+        toggleRecognition,
         toggleVoice,
     } = useVoiceChat({
         conversation,
@@ -52,6 +53,11 @@ function Chat({
             ]);
             if (payload.result) {
                 onProcessed(payload.result);
+            }
+        },
+        onMemoryResult: (result) => {
+            if (result) {
+                onProcessed(result);
             }
         },
     });
@@ -217,6 +223,21 @@ function Chat({
                         ))}
                     </div>
 
+                    <button
+                        type="button"
+                        className={`wake-toggle-btn ${voiceActive ? "active" : ""}`}
+                        onClick={toggleRecognition}
+                        disabled={loading}
+                        title={
+                            voiceActive
+                                ? "Turn off JAMES speech recognition"
+                                : "Turn on JAMES speech recognition (say 'Hey JAMES' to speak)"
+                        }
+                    >
+                        <span className={`wake-dot ${voiceActive ? `state-${voiceState}` : ""}`}></span>
+                        {voiceActive ? "Hey JAMES: ON" : "Enable Hey JAMES"}
+                    </button>
+
                     <span className="message-count">
                         {conversation.length}{" "}
                         {conversation.length === 1
@@ -225,6 +246,23 @@ function Chat({
                     </span>
                 </div>
             </div>
+
+            {voiceActive && (
+                <div className={`wake-status-banner state-${voiceState}`} role="status" aria-live="polite">
+                    <span className={`wake-dot state-${voiceState}`}></span>
+                    <span>
+                        {voiceState === "wake_listening"
+                            ? "JAMES Speech Recognition ON — Say \"Hey JAMES\" to wake and record your observation."
+                            : voiceState === "listening"
+                            ? "Hey JAMES activated — Speak now (auto-sends to LLM when you pause)."
+                            : voiceState === "thinking"
+                            ? "Processing prompt & querying JAMES memory..."
+                            : voiceState === "speaking"
+                            ? "JAMES is speaking — speak anytime to interrupt."
+                            : "Voice session active."}
+                    </span>
+                </div>
+            )}
 
 
             <div className="chat-messages">

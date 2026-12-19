@@ -7,6 +7,7 @@ export function useVoiceChat({
   modelTier,
   onTranscript,
   onResponse,
+  onMemoryResult,
 }) {
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceState, setVoiceState] = useState("idle");
@@ -32,13 +33,15 @@ export function useVoiceChat({
   const modelTierRef = useRef(modelTier);
   const onTranscriptRef = useRef(onTranscript);
   const onResponseRef = useRef(onResponse);
+  const onMemoryResultRef = useRef(onMemoryResult);
 
   useEffect(() => {
     conversationRef.current = conversation;
     modelTierRef.current = modelTier;
     onTranscriptRef.current = onTranscript;
     onResponseRef.current = onResponse;
-  }, [conversation, modelTier, onTranscript, onResponse]);
+    onMemoryResultRef.current = onMemoryResult;
+  }, [conversation, modelTier, onTranscript, onResponse, onMemoryResult]);
 
   const notifyPlaybackEnded = useCallback((turnId) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -280,6 +283,8 @@ export function useVoiceChat({
             onTranscriptRef.current?.(msg.text);
           } else if (msg.type === "response") {
             onResponseRef.current?.(msg);
+          } else if (msg.type === "memory_result") {
+            onMemoryResultRef.current?.(msg.result);
           } else if (msg.type === "tts_done") {
             const tid = msg.turn_id;
             ttsDoneTurnRef.current = tid;
@@ -350,38 +355,18 @@ export function useVoiceChat({
   }, [conversation, modelTier]);
 
   useEffect(() => {
-    let cancelled = false;
-    let gestureAttached = false;
-
-    const cleanupGesture = () => {
-      if (gestureAttached) {
-        window.removeEventListener("pointerdown", onFirstGesture);
-        window.removeEventListener("keydown", onFirstGesture);
-        gestureAttached = false;
-      }
-    };
-
-    const onFirstGesture = () => {
-      cleanupGesture();
-      ensurePlaybackContext();
-      if (!cancelled && !voiceActiveRef.current) {
-        startVoice("wake", { silent: true });
-      }
-    };
-
-    startVoice("wake", { silent: true }).then((ok) => {
-      if (!ok && !cancelled && !voiceActiveRef.current) {
-        gestureAttached = true;
-        window.addEventListener("pointerdown", onFirstGesture, { once: true });
-        window.addEventListener("keydown", onFirstGesture, { once: true });
-      }
-    });
-
     return () => {
-      cancelled = true;
-      cleanupGesture();
       stopVoice(true);
     };
+  }, [stopVoice]);
+
+  const toggleRecognition = useCallback(() => {
+    ensurePlaybackContext();
+    if (voiceActiveRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      stopVoice(false);
+      return;
+    }
+    startVoice("wake");
   }, [ensurePlaybackContext, startVoice, stopVoice]);
 
   const toggleVoice = useCallback(() => {
@@ -413,6 +398,7 @@ export function useVoiceChat({
     voiceState,
     voiceError,
     liveTranscript,
+    toggleRecognition,
     toggleVoice,
   };
 }

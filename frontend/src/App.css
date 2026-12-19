@@ -1934,3 +1934,192 @@ textarea {
         gap: 4px;
     }
 }
+
+/* =================================================
+   HEY JAMES WAKE-WORD & LIVE MEMORY SNAPSHOT
+   ================================================= */
+
+.wake-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #334155;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.wake-toggle-btn:hover {
+    background: #f1f5f9;
+}
+
+.wake-toggle-btn.active {
+    background: #ecfdf5;
+    border-color: #6ee7b7;
+    color: #065f46;
+}
+
+.wake-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #94a3b8;
+    display: inline-block;
+    flex-shrink: 0;
+}
+
+.wake-dot.state-wake_listening {
+    background: #10b981;
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.2);
+}
+
+.wake-dot.state-listening {
+    background: #ef4444;
+    box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.22);
+}
+
+.wake-dot.state-thinking,
+.wake-dot.state-speaking {
+    background: #f59e0b;
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+
+.wake-status-banner {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px 14px;
+    font-size: 0.83rem;
+    font-weight: 500;
+    background: #ecfdf5;
+    color: #065f46;
+    border-bottom: 1px solid #a7f3d0;
+}
+
+.wake-status-banner.state-listening {
+    background: #fef2f2;
+    color: #991b1b;
+    border-bottom-color: #fecaca;
+}
+
+.wake-status-banner.state-thinking,
+.wake-status-banner.state-speaking {
+    background: #fffbeb;
+    color: #92400e;
+    border-bottom-color: #fde68a;
+}
+
+.live-memory-card {
+    padding: 16px;
+    border-radius: 12px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    margin-bottom: 16px;
+}
+
+.live-memory-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.live-memory-header h3 {
+    margin: 2px 0 0;
+    font-size: 0.98rem;
+}
+
+.live-status-pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    background: #ecfdf5;
+    color: #065f46;
+    border: 1px solid #a7f3d0;
+}
+
+.live-memory-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.live-memory-block {
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+}
+
+.live-block-label {
+    display: block;
+    font-size: 0.69rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #64748b;
+    margin-bottom: 4px;
+}
+
+.live-block-main {
+    font-size: 0.84rem;
+    color: #0f172a;
+    line-height: 1.4;
+}
+
+.live-block-meta {
+    font-size: 0.77rem;
+    color: #64748b;
+    margin-top: 3px;
+}
+
+.live-retrieved-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 4px;
+}
+
+.live-retrieved-item {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+}
+
+.live-retrieved-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.81rem;
+    color: #0f172a;
+}
+
+.live-score-tag {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #ecfdf5;
+    color: #065f46;
+    font-size: 0.72rem;
+    font-weight: 700;
+}
+
+.live-retrieved-obs {
+    font-size: 0.77rem;
+    color: #475569;
+    margin-top: 4px;
+    line-height: 1.35;
+}
+
+.live-retrieved-obs span {
+    font-weight: 600;
+    color: #0f172a;
+}
