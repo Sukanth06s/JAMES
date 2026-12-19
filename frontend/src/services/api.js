@@ -1,6 +1,12 @@
 const API_BASE_URL="http://127.0.0.1:8000"
 
-export async function sendMessage(message, conversation=[], modelTier="balanced"){
+export async function sendMessage(
+    message,
+    conversation = [],
+    modelTier = "balanced",
+    llmProvider = "groq",
+    ollamaModel = ""
+){
     const response=await fetch(`${API_BASE_URL}/chat`,{
         method:"POST",
         headers:{
@@ -10,13 +16,39 @@ export async function sendMessage(message, conversation=[], modelTier="balanced"
             message,
             conversation,
             model_tier: modelTier,
+            llm_provider: llmProvider,
+            ollama_model: ollamaModel,
         }),
     });
     if(!response.ok)
     {
-        throw new Error(`Chat request failed: ${response.status}`);
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || `Chat request failed: ${response.status}`);
     }
     return response.json();
+}
+
+export async function getOllamaModels() {
+    const response = await fetch(`${API_BASE_URL}/ollama/models`);
+    if (!response.ok) {
+        throw new Error(`Failed to query Ollama models: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function loadOllamaModel(model) {
+    const response = await fetch(`${API_BASE_URL}/ollama/load`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to load Ollama model: ${response.status}`);
+    }
+    return data;
 }
 
 export async function getEpisode(){

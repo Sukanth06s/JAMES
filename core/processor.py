@@ -230,6 +230,8 @@ def process_input(
     conversation: list = None,
     model_tier: str = "balanced",
     pre_extracted: dict | None = None,
+    llm_provider: str = "groq",
+    ollama_model: str = "",
 ) -> dict:
     t_total_start = time.perf_counter()
 
@@ -300,17 +302,22 @@ def process_input(
         _log(f"[processor] Using host-LLM extracted signals ({host_name}): {extracted}")
     else:
         preset = _extractor.resolve_preset(model_tier)
-        _log(f"[processor] Extracting signals with model tier '{preset['tier']}' ({preset['model']})...")
+        provider_clean = (llm_provider or "groq").strip().lower()
+        display_model = (ollama_model or preset["model"]) if provider_clean == "ollama" else preset["model"]
+        _log(f"[processor] Extracting signals with {provider_clean} ({display_model})...")
         t1 = time.perf_counter()
         extracted = _extractor.extract(
             message=user_message,
             conversation=conversation,
             retrieved_info=formatted_retrieval,
             model_tier=preset["tier"],
+            llm_provider=provider_clean,
+            ollama_model=ollama_model,
         )
         llm_extraction_ms = (time.perf_counter() - t1) * 1000.0
         receipt = extracted.pop("model_receipt", None) or {}
         model_info = _build_model_info(preset, receipt)
+        model_info["provider"] = provider_clean
         _log(
             f"[processor] Groq receipt -> tier={model_info['tier']} | "
             f"served={model_info['served_model']} | id={model_info['completion_id']} | "

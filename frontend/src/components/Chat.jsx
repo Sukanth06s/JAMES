@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { sendMessage, confirmEpisodeMatch, getAvailableModels } from "../services/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+    sendMessage,
+    confirmEpisodeMatch,
+    getAvailableModels,
+    getOllamaModels,
+    loadOllamaModel,
+} from "../services/api";
 import FormattedMessage from "./FormattedMessage";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 
@@ -20,9 +26,68 @@ function Chat({
     const [error,setError]=useState("");
     const [modelTier, setModelTier] = useState("balanced");
     const [modelTiers, setModelTiers] = useState(DEFAULT_MODEL_TIERS);
+    const [llmProvider, setLlmProvider] = useState("groq");
+    const [ollamaStatus, setOllamaStatus] = useState({
+        reachable: false,
+        models: [],
+        loaded_models: [],
+        error: null,
+    });
+    const [selectedOllamaModel, setSelectedOllamaModel] = useState("");
+    const [refreshingOllama, setRefreshingOllama] = useState(false);
+    const [loadingOllama, setLoadingOllama] = useState(false);
     const [pendingAmbiguity, setPendingAmbiguity] = useState(null);
     const [confirming, setConfirming] = useState(false);
     const messagesEndRef = useRef(null);
+
+    const selectedOllamaEntry = (ollamaStatus.models || []).find(
+        (m) => m.name === selectedOllamaModel
+    ) || null;
+    const ollamaGpuReady = Boolean(selectedOllamaEntry?.gpu_loaded);
+    const canPrompt = llmProvider === "groq" || ollamaGpuReady;
+
+    const refreshOllama = useCallback(async () => {
+        setRefreshingOllama(true);
+        try {
+            const data = await getOllamaModels();
+            setOllamaStatus(data);
+            const models = data.models || [];
+            setSelectedOllamaModel((prev) => {
+                if (prev && models.some((m) => m.name === prev)) return prev;
+                const gpuFirst = models.find((m) => m.gpu_loaded);
+                return gpuFirst ? gpuFirst.name : (models[0]?.name || "");
+            });
+        } catch (err) {
+            setOllamaStatus({
+                reachable: false,
+                models: [],
+                loaded_models: [],
+                error: err.message,
+            });
+        } finally {
+            setRefreshingOllama(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (llmProvider === "ollama") {
+            refreshOllama();
+        }
+    }, [llmProvider, refreshOllama]);
+
+    async function handleLoadOllamaGpu() {
+        if (!selectedOllamaModel || loadingOllama) return;
+        setLoadingOllama(true);
+        setError("");
+        try {
+            await loadOllamaModel(selectedOllamaModel);
+            await refreshOllama();
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setLoadingOllama(false);
+        }
+    }
 
         const {
         voiceActive,
@@ -34,6 +99,8 @@ function Chat({
     } = useVoiceChat({
         conversation,
         modelTier,
+        llmProvider,
+        ollamaModel: selectedOllamaModel,
         onTranscript: (spokenCommand) => {
             setConversation((previous) => [
                 ...previous,
@@ -77,7 +144,7 @@ function Chat({
     }, [conversation]);
 
     async function handleSend(){
-        if(!message.trim()|| loading){
+        if(!message.trim()|| loading || !canPrompt){
             return;
         }
         const userMessage=message.trim();
@@ -90,7 +157,9 @@ function Chat({
             const result=await sendMessage(
                 userMessage,
                 apiConversation,
-                modelTier
+                modelTier,
+                llmProvider,
+                selectedOllamaModel
             );
 
             setConversation((previous)=>[
@@ -207,29 +276,54 @@ function Chat({
                 </div>
 
                 <div className="chat-header-controls">
-                    <div className="model-tier-switch" role="group" aria-label="Model reasoning tier">
-                        {modelTiers.map((m) => (
-                            <button
-                                key={m.tier}
-                                type="button"
-                                className={`model-tier-btn ${modelTier === m.tier ? "active" : ""}`}
-                                onClick={() => setModelTier(m.tier)}
-                                title={`${m.description} (${m.model})`}
-                                disabled={loading}
-                            >
-                                {m.label}
-                                <span className="model-tier-level">{m.reasoning_level}</span>
-                            </button>
-                        ))}
+                    <div className="provider-switch" role="group" aria-label="LLM Mode">
+                        <button
+                            type="button"
+                            className={`provider-btn ${llmProvider === "groq" ? "active" : ""}`}
+                            onClick={() => setLlmProvider("groq")}
+                            disabled={loading}
+                            title="Online mode using Groq Cloud API"
+                        >
+                            Online (Groq)
+                        </button>
+                        <button
+                            type="button"
+                            className={`provider-btn ${llmProvider === "ollama" ? "active" : ""}`}
+                            onClick={() => setLlmProvider("ollama")}
+                            disabled={loading}
+                            title="Full offline mode using local Ollama GPU models"
+                        >
+                            Offline (Ollama)
+                        </button>
                     </div>
+
+                    {llmProvider === "groq" && (
+                        <div className="model-tier-switch" role="group" aria-label="Model reasoning tier">
+                            {modelTiers.map((m) => (
+                                <button
+                                    key={m.tier}
+                                    type="button"
+                                    className={`model-tier-btn ${modelTier === m.tier ? "active" : ""}`}
+                                    onClick={() => setModelTier(m.tier)}
+                                    title={`${m.description} (${m.model})`}
+                                    disabled={loading}
+                                >
+                                    {m.label}
+                                    <span className="model-tier-level">{m.reasoning_level}</span>
+                                </button>
+                            ))}
+                        </div>
+                    )}
 
                     <button
                         type="button"
                         className={`wake-toggle-btn ${voiceActive ? "active" : ""}`}
                         onClick={toggleRecognition}
-                        disabled={loading}
+                        disabled={loading || !canPrompt}
                         title={
-                            voiceActive
+                            !canPrompt
+                                ? "Load a local Ollama model into GPU first"
+                                : voiceActive
                                 ? "Turn off JAMES speech recognition"
                                 : "Turn on JAMES speech recognition (say 'Hey JAMES' to speak)"
                         }
@@ -246,6 +340,56 @@ function Chat({
                     </span>
                 </div>
             </div>
+
+            {llmProvider === "ollama" && (
+                <div className="ollama-bar">
+                    <div className="ollama-bar-left">
+                        <span className="ollama-label">Local Model:</span>
+                        <select
+                            className="ollama-select"
+                            value={selectedOllamaModel}
+                            onChange={(e) => setSelectedOllamaModel(e.target.value)}
+                            disabled={!ollamaStatus.reachable || (ollamaStatus.models || []).length === 0 || loadingOllama}
+                        >
+                            {!ollamaStatus.reachable ? (
+                                <option value="">Ollama offline (start Ollama)</option>
+                            ) : (ollamaStatus.models || []).length === 0 ? (
+                                <option value="">No local models installed</option>
+                            ) : (
+                                (ollamaStatus.models || []).map((m) => (
+                                    <option key={m.name} value={m.name}>
+                                        {m.name} {m.parameter_size ? `(${m.parameter_size})` : ""} {m.gpu_loaded ? "— GPU Ready" : ""}
+                                    </option>
+                                ))
+                            )}
+                        </select>
+                        <button
+                            type="button"
+                            className="ollama-load-btn"
+                            onClick={handleLoadOllamaGpu}
+                            disabled={!ollamaStatus.reachable || !selectedOllamaModel || loadingOllama || ollamaGpuReady}
+                        >
+                            {loadingOllama ? "Loading GPU..." : ollamaGpuReady ? "Loaded in GPU" : "Load into GPU"}
+                        </button>
+                        <button
+                            type="button"
+                            className="ollama-refresh-btn"
+                            onClick={refreshOllama}
+                            disabled={refreshingOllama || loadingOllama}
+                            title="Refresh installed Ollama models and GPU status"
+                        >
+                            {refreshingOllama ? "..." : "Refresh"}
+                        </button>
+                    </div>
+                    <span className={`gpu-status-pill ${ollamaGpuReady ? "ready" : "not-ready"}`}>
+                        {ollamaGpuReady
+                            ? `GPU Ready (${(selectedOllamaEntry.size_vram / (1024 ** 3)).toFixed(2)} GB VRAM)`
+                            : ollamaStatus.reachable
+                            ? "Not loaded in GPU — prompting locked"
+                            : "Ollama offline — prompting locked"}
+                    </span>
+                </div>
+            )}
 
             {voiceActive && (
                 <div className={`wake-status-banner state-${voiceState}`} role="status" aria-live="polite">
@@ -411,15 +555,21 @@ function Chat({
                         setMessage(event.target.value)
                     }
                     onKeyDown={handleKeyDown}
-                    placeholder="Enter a message for JAMES..."
+                    placeholder={
+                        canPrompt
+                            ? "Enter a message for JAMES..."
+                            : "Load a local Ollama model into GPU above before prompting..."
+                    }
                     rows={3}
-                    disabled={loading}
+                    disabled={loading || !canPrompt}
                 />
 
                 <div className="input-footer">
 
                     <span className="input-hint">
-                        {voiceActive
+                        {!canPrompt
+                            ? "Offline mode locked: select an Ollama model and click 'Load into GPU'."
+                            : voiceActive
                             ? voiceState === "wake_listening"
                                 ? "Voice: wake listening (say 'Hey James' or click mic)"
                                 : `Voice: ${voiceState.replace("_", " ")}`
@@ -431,7 +581,7 @@ function Chat({
                             type="button"
                             className={`voice-icon-btn state-${voiceActive ? voiceState : "idle"}`}
                             onClick={toggleVoice}
-                            disabled={loading}
+                            disabled={loading || !canPrompt}
                             aria-label={
                                 voiceActive && voiceState !== "wake_listening" && voiceState !== "idle"
                                     ? `Stop active reply and return to wake listening (${voiceState.replace("_", " ")})`
@@ -464,7 +614,7 @@ function Chat({
                             className="send-button"
                             onClick={handleSend}
                             disabled={
-                                loading || !message.trim()
+                                loading || !message.trim() || !canPrompt
                             }
                         >
                             {loading ? "Processing..." : "Send"}

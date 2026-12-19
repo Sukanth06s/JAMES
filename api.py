@@ -17,6 +17,7 @@ import asyncio
 import json
 import struct
 import time
+import httpx
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -45,7 +46,13 @@ from core.embeddings import (
     reset_in_memory_vectors,
 )
 from llm.client import groq_client
-from llm.extractor import MODEL_PRESETS
+from llm.extractor import (
+    MODEL_PRESETS,
+    OLLAMA_HOST,
+    is_ollama_model_loaded_in_gpu,
+    list_ollama_models,
+    load_ollama_model_to_gpu,
+)
 from storage.db import (
     load_all_episodes,
     load_all_observations,
@@ -93,6 +100,12 @@ class ChatRequest(BaseModel):
     message: str
     conversation: list = []
     model_tier: str = "balanced"
+    llm_provider: str = "groq"
+    ollama_model: str = ""
+
+
+class LoadOllamaRequest(BaseModel):
+    model: str
 
 class RetrieveRequest(BaseModel):
     query: str
@@ -112,6 +125,21 @@ def get_models():
     return list(MODEL_PRESETS.values())
 
 
+@app.get("/ollama/models")
+def get_ollama_models():
+    return list_ollama_models()
+
+
+@app.post("/ollama/load")
+def load_ollama_model_endpoint(request: LoadOllamaRequest):
+    try:
+        return load_ollama_model_to_gpu(request.model)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
 @app.post("/chat")
 def chat(request: ChatRequest):
     if has_sensitive_data(request.message):
@@ -119,10 +147,20 @@ def chat(request: ChatRequest):
             status_code=400,
             detail="Rejected: message appears to contain sensitive credentials, API keys, or ID/card numbers.",
         )
+    provider = (request.llm_provider or "groq").strip().lower()
+    if provider == "ollama":
+        gpu_ok, info = is_ollama_model_loaded_in_gpu(request.ollama_model)
+        if not gpu_ok:
+            raise HTTPException(
+                status_code=400,
+                detail=info.get("error") or "Select and load an Ollama model into GPU first.",
+            )
     result = process_input(
         request.message,
         conversation=request.conversation,
         model_tier=request.model_tier,
+        llm_provider=provider,
+        ollama_model=request.ollama_model,
     )
     return result
 
@@ -358,6 +396,8 @@ class VoiceSession:
         self.turn_id: int = 0
         self.conversation_history: list = []
         self.model_tier: str = "balanced"
+        self.llm_provider: str = "groq"
+        self.ollama_model: str = ""
         self.current_spoken_text: str = ""
 
         self._turn_buffer: list[str] = []
@@ -548,6 +588,10 @@ class VoiceSession:
                     self.conversation_history = ev["conversation"]
                 if isinstance(ev.get("model_tier"), str):
                     self.model_tier = ev["model_tier"]
+                if isinstance(ev.get("llm_provider"), str):
+                    self.llm_provider = ev["llm_provider"].strip().lower() or "groq"
+                if isinstance(ev.get("ollama_model"), str):
+                    self.ollama_model = ev["ollama_model"].strip()
                 req_mode = ev.get("mode")
                 if req_mode == "active":
                     await self._cancel_turn_tasks()
@@ -759,22 +803,47 @@ class VoiceSession:
             loop = asyncio.get_running_loop()
             token_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
-            def _stream_groq():
+            def _stream_llm():
                 try:
-                    stream = groq_client.chat.completions.create(
-                        model=model_name,
-                        messages=messages,
-                        temperature=0.3,
-                        stream=True,
-                    )
-                    for chunk in stream:
-                        delta = chunk.choices[0].delta.content if chunk.choices else None
-                        if delta:
-                            loop.call_soon_threadsafe(token_queue.put_nowait, delta)
+                    if self.llm_provider == "ollama":
+                        gpu_ok, info = is_ollama_model_loaded_in_gpu(self.ollama_model)
+                        if not gpu_ok:
+                            raise RuntimeError(info.get("error") or "Ollama model not loaded in GPU.")
+                        with httpx.Client(timeout=120.0) as client:
+                            with client.stream(
+                                "POST",
+                                f"{OLLAMA_HOST}/api/chat",
+                                json={
+                                    "model": self.ollama_model,
+                                    "messages": messages,
+                                    "stream": True,
+                                    "keep_alive": "15m",
+                                    "options": {"temperature": 0.3},
+                                },
+                            ) as resp:
+                                resp.raise_for_status()
+                                for line in resp.iter_lines():
+                                    if not line:
+                                        continue
+                                    data = json.loads(line)
+                                    delta = (data.get("message") or {}).get("content")
+                                    if delta:
+                                        loop.call_soon_threadsafe(token_queue.put_nowait, delta)
+                    else:
+                        stream = groq_client.chat.completions.create(
+                            model=model_name,
+                            messages=messages,
+                            temperature=0.3,
+                            stream=True,
+                        )
+                        for chunk in stream:
+                            delta = chunk.choices[0].delta.content if chunk.choices else None
+                            if delta:
+                                loop.call_soon_threadsafe(token_queue.put_nowait, delta)
                 finally:
                     loop.call_soon_threadsafe(token_queue.put_nowait, None)
 
-            groq_future = asyncio.to_thread(_stream_groq)
+            groq_future = asyncio.to_thread(_stream_llm)
             stream_task = asyncio.create_task(groq_future)
             chunker = SentenceChunker()
 
@@ -829,6 +898,8 @@ class VoiceSession:
                             command,
                             conversation=history_snapshot,
                             model_tier=self.model_tier,
+                            llm_provider=self.llm_provider,
+                            ollama_model=self.ollama_model,
                         )
                         if res and self.ws:
                             self._emit_json({
