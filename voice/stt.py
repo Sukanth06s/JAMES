@@ -38,6 +38,7 @@ class DeepgramLiveClient:
             ("utterance_end_ms", str(self.cfg.dg_utterance_end_ms)),
             ("vad_events", "true"),
             ("smart_format", "true"),
+            ("punctuate", "true"),
         ]
         for kt in self.cfg.dg_keyterms:
             params.append(("keyterm", kt))

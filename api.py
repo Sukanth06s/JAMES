@@ -423,10 +423,31 @@ class VoiceSession:
 
         self._wait_timeout_task = asyncio.create_task(_timeout())
 
-    def _schedule_commit_hold(self, text: str) -> None:
+    def _append_merged_transcript(self, text: str) -> None:
+        chunk = (text or "").strip()
+        if not chunk:
+            return
+        if not self._turn_buffer:
+            self._turn_buffer.append(chunk)
+            return
+        prev_words = " ".join(self._turn_buffer).split()
+        new_words = chunk.split()
+        max_overlap = min(len(prev_words), len(new_words), 6)
+        overlap = 0
+        for k in range(max_overlap, 0, -1):
+            if [w.lower().strip(".,!?") for w in prev_words[-k:]] == [
+                w.lower().strip(".,!?") for w in new_words[:k]
+            ]:
+                overlap = k
+                break
+        remainder = " ".join(new_words[overlap:]).strip()
+        if remainder:
+            self._turn_buffer.append(remainder)
+
+    def _schedule_commit_hold(self, text: str, force_extend: bool = False) -> None:
         self._cancel_timer(self._commit_hold_task)
         trimmed = text.rstrip().lower()
-        needs_extend = (
+        needs_extend = force_extend or (
             trimmed.endswith(",")
             or any(trimmed.endswith(f" {w}") or trimmed == w for w in ("and", "but", "so", "um", "uh"))
         )
@@ -600,6 +621,8 @@ class VoiceSession:
                         })
                 elif self.state in ("wake_listening", "listening"):
                     self._cancel_timer(self._wait_timeout_task)
+                    if text.strip():
+                        self._cancel_timer(self._commit_hold_task)
                     preview = " ".join(self._turn_buffer + [text]).strip()
                     if preview:
                         self._emit_json({
@@ -626,7 +649,7 @@ class VoiceSession:
                     self._cancel_timer(self._wait_timeout_task)
                     self._cancel_timer(self._commit_hold_task)
                     if text:
-                        self._turn_buffer.append(text)
+                        self._append_merged_transcript(text)
                         self._last_confidence = conf
                         self._emit_json({
                             "type": "partial_transcript",
@@ -652,8 +675,11 @@ class VoiceSession:
                             self._schedule_commit_hold(buf_text)
                             continue
 
-                    if speech_final and self._turn_buffer:
-                        self._schedule_commit_hold(" ".join(self._turn_buffer))
+                    if self._turn_buffer:
+                        if speech_final:
+                            self._schedule_commit_hold(" ".join(self._turn_buffer))
+                        else:
+                            self._schedule_commit_hold(" ".join(self._turn_buffer), force_extend=True)
                 continue
 
             if ev_type in ("dg_utterance_end", "commit_hold_expired"):
