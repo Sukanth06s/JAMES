@@ -46,6 +46,10 @@ DECISION_LOGBOOK_FILE = os.path.join(MEMORY_PATH, "decision_logbook.json")
 QUERY_TIMINGS_FILE = os.path.join(MEMORY_PATH, "query_timings.json")
 # stores per-query execution time breakdowns across pipeline stages
 
+# ── MCP Tool Call Log ────────────────────────────────────
+TOOL_CALL_LOGS_FILE = os.path.join(MEMORY_PATH, "tool_call_logs.json")
+# records every LLM MCP tool call: tool name, query main idea, LLM purpose, and timestamp
+
 # ── ID counters file ─────────────────────────────────────
 ID_COUNTERS_FILE = os.path.join(MEMORY_PATH, "id_counters.json")
 # tracks the last numeric suffix of obj_xx and epi_xx ids

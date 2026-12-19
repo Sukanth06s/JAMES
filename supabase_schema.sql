@@ -104,3 +104,14 @@ create table if not exists user_profiles (
 
 alter table user_profiles add column if not exists facts jsonb not null default '[]'::jsonb;
 alter table user_profiles add column if not exists aliases jsonb not null default '{}'::jsonb;
+
+create table if not exists tool_call_logs (
+    user_id text not null default 'default',
+    call_id text not null,
+    timestamp text not null default '',
+    tool_name text not null default '',
+    main_idea text not null default '',
+    purpose text not null default '',
+    status text not null default '',
+    primary key (user_id, call_id)
+);

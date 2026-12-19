@@ -28,6 +28,7 @@ from config import (
     VECTORS_FILE,
     DECISION_LOGBOOK_FILE,
     QUERY_TIMINGS_FILE,
+    TOOL_CALL_LOGS_FILE,
 )
 
 load_dotenv()
@@ -981,6 +982,86 @@ def load_query_timings(limit: int = None) -> list:
         return entries
 
 
+def _ensure_tool_call_logs_table(conn) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tool_call_logs (
+            user_id text NOT NULL DEFAULT 'default',
+            call_id text NOT NULL,
+            timestamp text NOT NULL DEFAULT '',
+            tool_name text NOT NULL DEFAULT '',
+            main_idea text NOT NULL DEFAULT '',
+            purpose text NOT NULL DEFAULT '',
+            status text NOT NULL DEFAULT '',
+            PRIMARY KEY (user_id, call_id)
+        );
+        """
+    )
+
+
+def append_tool_call_log(entry: dict):
+    if not is_postgres_enabled():
+        append_json(TOOL_CALL_LOGS_FILE, entry)
+        return
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        _ensure_tool_call_logs_table(conn)
+        conn.execute(
+            """
+            INSERT INTO tool_call_logs (
+                user_id, call_id, timestamp, tool_name, main_idea, purpose, status
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, call_id) DO NOTHING
+            """,
+            (
+                uid,
+                entry["call_id"],
+                entry.get("timestamp", ""),
+                entry.get("tool_name", ""),
+                entry.get("main_idea", ""),
+                entry.get("purpose", ""),
+                entry.get("status", ""),
+            ),
+        )
+
+
+def load_tool_call_logs(limit: int = None) -> list:
+    if not is_postgres_enabled():
+        result = load_json(TOOL_CALL_LOGS_FILE, default=[])
+        if isinstance(result, dict):
+            result = [result]
+        if not isinstance(result, list):
+            return []
+        if limit is not None and limit > 0:
+            return result[-limit:]
+        return result
+
+    uid = get_current_user_id()
+    with _get_pg_conn() as conn:
+        _ensure_tool_call_logs_table(conn)
+        rows = conn.execute(
+            "SELECT call_id, timestamp, tool_name, main_idea, purpose, status "
+            "FROM tool_call_logs WHERE user_id = %s ORDER BY timestamp ASC, call_id ASC",
+            (uid,),
+        ).fetchall()
+        entries = [
+            {
+                "call_id": r[0],
+                "timestamp": r[1],
+                "tool_name": r[2],
+                "main_idea": r[3],
+                "purpose": r[4],
+                "status": r[5],
+            }
+            for r in rows
+        ]
+        if limit is not None and limit > 0:
+            return entries[-limit:]
+        return entries
+
+
 # ── Reset / Clear Helpers ────────────────────────────────────────────────────
 
 def clear_query_timings():
@@ -1009,6 +1090,7 @@ def clear_all_memory():
             save_json(CANDIDATES_FILE, [])
             save_json(EPISODES_FILE, [])
             save_json(DECISION_LOGBOOK_FILE, [])
+            save_json(TOOL_CALL_LOGS_FILE, [])
             save_json(USER_PROFILE_FILE, {
                 "name": "",
                 "interests": [],
@@ -1029,6 +1111,8 @@ def clear_all_memory():
         with _get_pg_conn() as conn:
             for table in ("observations", "candidates", "episodes", "decision_logbook", "user_profiles"):
                 conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (uid,))
+            _ensure_tool_call_logs_table(conn)
+            conn.execute("DELETE FROM tool_call_logs WHERE user_id = %s", (uid,))
             conn.execute(
                 "DELETE FROM id_counters WHERE user_id = %s AND prefix <> 'time'",
                 (uid,),

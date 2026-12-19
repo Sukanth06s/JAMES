@@ -68,6 +68,7 @@ with contextlib.redirect_stdout(sys.stderr):
     from core.utils import get_current_time
     from storage.db import (
         append_decision_log,
+        append_tool_call_log,
         clear_all_memory,
         delete_observation,
         generate_id,
@@ -77,6 +78,7 @@ with contextlib.redirect_stdout(sys.stderr):
         load_all_episodes,
         load_all_observations,
         load_decision_logbook,
+        load_tool_call_logs,
         reset_current_database_url,
         reset_current_user_id,
         set_current_database_url,
@@ -186,12 +188,47 @@ def _record_tool_action(
     return log_id, full_reason
 
 
+def _log_tool_call(
+    tool_name: str,
+    main_idea: str,
+    purpose: str = "",
+    status: str = "ok",
+) -> str:
+    """Persist a high-level MCP tool call log (tool, query main idea, LLM purpose, timestamp)."""
+    call_id = generate_id("call")
+    ts = get_current_time()
+    idea_clean = " ".join(str(main_idea or "").split())[:300]
+    purpose_clean = " ".join(str(purpose or "").split())[:300] or "Not specified by caller"
+    entry = {
+        "call_id": call_id,
+        "timestamp": ts,
+        "tool_name": tool_name,
+        "main_idea": idea_clean,
+        "purpose": purpose_clean,
+        "status": str(status or "ok"),
+    }
+    try:
+        append_tool_call_log(entry)
+    except Exception as exc:
+        logging.warning("Failed to persist tool_call_log: %s", exc)
+    logging.info(
+        "TOOL_CALL ts=%s tool=%s idea=%r purpose=%r status=%s",
+        ts,
+        tool_name,
+        idea_clean,
+        purpose_clean,
+        status,
+    )
+    return call_id
+
+
 @mcp.tool()
 def james_recall(
     query: str,
     top_k_episodes: int = 3,
     top_k_observations: int = 4,
     include_history: bool = False,
+    purpose: str = "",
 ) -> dict:
     """Recall persistent memory about user projects, teammates, deadlines, decisions, and preferences.
 
@@ -203,6 +240,7 @@ def james_recall(
         top_k_episodes: Maximum number of matching episodes to return.
         top_k_observations: Maximum number of matching observations to return.
         include_history: Set True to also include superseded/outdated observations in context.
+        purpose: Brief explanation from the LLM for why it is calling james_recall.
     """
     with contextlib.redirect_stdout(sys.stderr):
         pq = prepare_query(query)
@@ -220,6 +258,12 @@ def james_recall(
             retrieved,
             include_history=include_history,
             stable_items=stable_matches,
+        )
+        _log_tool_call(
+            tool_name="james_recall",
+            main_idea=query,
+            purpose=purpose or "Retrieve relevant memories for the current conversation",
+            status=f"{len(retrieved)} episode match(es), {len(stable_matches)} stable",
         )
 
     return {
@@ -384,6 +428,12 @@ def james_remember(
         cand.get("candidate_id"),
         full_reason,
     )
+    _log_tool_call(
+        tool_name="james_remember",
+        main_idea=f"{text} (topics={topics})",
+        purpose=caller_reason or f"Store/update {intent} memory",
+        status=str(status or "ok"),
+    )
     return {
         "status": status,
         "obs_id": obs.get("id"),
@@ -431,6 +481,12 @@ def james_forget(obs_id: str, reason: str = "") -> dict:
             engine_reason=engine_reason,
             caller_reason=reason,
             obs_id=obs_id,
+        )
+        _log_tool_call(
+            tool_name="james_forget",
+            main_idea=f"Forget observation {obs_id}",
+            purpose=reason or "Delete memory entry",
+            status="deleted" if deleted else "not_found",
         )
 
     return {
@@ -501,6 +557,12 @@ def james_edit(
                 obs_entities=obs.get("entities", []),
                 obs_intent=obs.get("intent", ""),
             )
+            _log_tool_call(
+                tool_name="james_edit",
+                main_idea=f"Edit {obs_id}: {obs.get('text', '')}",
+                purpose=reason or f"Update fields ({', '.join(changed_fields) or 'none'})",
+                status="updated",
+            )
 
     return {"status": "updated", "observation": obs, "log_id": log_id, "reasoning": full_reason}
 
@@ -530,19 +592,31 @@ def james_confirm_episode(
     caller = (reason or "").strip()
     full_reason = f"{engine_reason} | Caller reason: {caller}" if caller else engine_reason
     logging.info("Action=confirm_episode obs=%s status=%s reason=%s", obs_id, res.get("status"), full_reason)
+    _log_tool_call(
+        tool_name="james_confirm_episode",
+        main_idea=f"Confirm {obs_id} -> {episode_id or candidate_id or 'separate'}",
+        purpose=caller or "Resolve ambiguous episode match",
+        status=str(res.get("status") or "ok"),
+    )
     res["log_id"] = dlog.get("log_id")
     res["reasoning"] = full_reason
     return res
 
 
 @mcp.tool()
-def james_list_episodes() -> list[dict]:
+def james_list_episodes(purpose: str = "") -> list[dict]:
     """List all permanent memory episodes with titles, topics, active_participants, and past_participants.
 
     When to call: Call when you need to inspect existing episodes or check active vs past members.
     """
     with contextlib.redirect_stdout(sys.stderr):
         episodes = load_all_episodes()
+        _log_tool_call(
+            tool_name="james_list_episodes",
+            main_idea="List permanent memory episodes",
+            purpose=purpose or "Inspect stored episodes and participants",
+            status=f"{len(episodes)} episode(s)",
+        )
 
     return [
         {
@@ -576,6 +650,12 @@ def james_merge_episodes(target_episode_id: str, source_episode_id: str, reason:
             target_id=target_episode_id,
             target_title=merged.get("title"),
         )
+        _log_tool_call(
+            tool_name="james_merge_episodes",
+            main_idea=f"Merge {source_episode_id} -> {target_episode_id}",
+            purpose=reason or "Combine duplicate/related episodes",
+            status="merged",
+        )
     return {"status": "merged", "episode": merged, "log_id": log_id, "reasoning": full_reason}
 
 
@@ -598,6 +678,12 @@ def james_split_episode(episode_id: str, obs_ids: list[str], new_title: str = ""
             target_id=new_ep.get("episode_id") or episode_id,
             target_title=new_ep.get("title"),
         )
+        _log_tool_call(
+            tool_name="james_split_episode",
+            main_idea=f"Split {len(obs_ids)} obs from {episode_id}",
+            purpose=reason or "Separate unrelated observations into new episode",
+            status="split",
+        )
     return {"status": "split", **res, "log_id": log_id, "reasoning": full_reason}
 
 
@@ -617,6 +703,12 @@ def james_move_observation(obs_id: str, target_episode_id: str, reason: str = ""
             obs_id=obs_id,
             target_id=target_episode_id,
             target_title=ep.get("title"),
+        )
+        _log_tool_call(
+            tool_name="james_move_observation",
+            main_idea=f"Move {obs_id} -> {target_episode_id}",
+            purpose=reason or "Reassign misplaced observation",
+            status="moved",
         )
     return {"status": "moved", **res, "log_id": log_id, "reasoning": full_reason}
 
@@ -650,6 +742,12 @@ def james_stable_memory(
     with contextlib.redirect_stdout(sys.stderr):
         if act == "list":
             items = list_stable_memory(include_inactive=False)
+            _log_tool_call(
+                tool_name="james_stable_memory",
+                main_idea="List stable user memory items",
+                purpose=reason or "Inspect durable facts and preferences",
+                status=f"{len(items)} item(s)",
+            )
             return {"status": "ok", "count": len(items), "items": items}
         if act == "pin":
             item = pin_stable_memory(text=text, category=category, entities=entities, attribute=attribute)
@@ -661,6 +759,12 @@ def james_stable_memory(
                 obs_entities=entities or [],
                 target_id=item.get("id"),
                 target_title=category,
+            )
+            _log_tool_call(
+                tool_name="james_stable_memory",
+                main_idea=f"Pin {category}: {text}",
+                purpose=reason or "Save durable user fact/preference",
+                status="pinned",
             )
             return {"status": "pinned", "item": item, "log_id": log_id, "reasoning": full_reason}
         if act == "forget":
@@ -675,6 +779,12 @@ def james_stable_memory(
                 caller_reason=reason,
                 target_id=item_id,
             )
+            _log_tool_call(
+                tool_name="james_stable_memory",
+                main_idea=f"Forget stable item {item_id}",
+                purpose=reason or "Remove durable fact/preference",
+                status="deleted" if ok else "not_found",
+            )
             return {"status": "deleted" if ok else "not_found", "item_id": item_id, "log_id": log_id, "reasoning": full_reason}
         if act == "alias":
             aliases = register_alias(alias=alias_from, canonical=alias_to)
@@ -684,6 +794,12 @@ def james_stable_memory(
                 caller_reason=reason,
                 target_id=alias_to,
                 target_title=f"{alias_from} -> {alias_to}",
+            )
+            _log_tool_call(
+                tool_name="james_stable_memory",
+                main_idea=f"Register alias {alias_from} -> {alias_to}",
+                purpose=reason or "Normalize entity alias",
+                status="alias_saved",
             )
             return {"status": "alias_saved", "aliases": aliases, "log_id": log_id, "reasoning": full_reason}
     return {"status": "error", "error": f"Unknown action '{action}'. Use list, pin, forget, or alias."}
@@ -720,6 +836,12 @@ def james_reset_memory(confirm: str = "", reason: str = "") -> dict:
             target_id=get_current_user_id(),
             persist=False,
         )
+        _log_tool_call(
+            tool_name="james_reset_memory",
+            main_idea=f"Reset all memory for {get_current_user_id()}",
+            purpose=reason or "User requested full memory wipe",
+            status="reset",
+        )
 
     return {
         "status": "reset",
@@ -735,7 +857,7 @@ def james_reset_memory(confirm: str = "", reason: str = "") -> dict:
 
 
 @mcp.tool()
-def james_health() -> dict:
+def james_health(purpose: str = "") -> dict:
     """Check JAMES memory server health, active storage mode, latency, and stored counts.
 
     When to call: Call to verify JAMES is alive or troubleshoot missing memories.
@@ -745,6 +867,12 @@ def james_health() -> dict:
         eps = load_all_episodes()
         cands = load_all_candidates()
         obs = load_all_observations()
+        _log_tool_call(
+            tool_name="james_health",
+            main_idea="Check JAMES server health and counts",
+            purpose=purpose or "Verify JAMES availability",
+            status="ok",
+        )
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     return {
@@ -943,6 +1071,7 @@ _SETUP_HTML = """<!doctype html>
               <button type="button" class="tab active" data-memtab="episodes" onclick="switchMemTab('episodes')">Episodes</button>
               <button type="button" class="tab" data-memtab="observations" onclick="switchMemTab('observations')">Observations</button>
               <button type="button" class="tab" data-memtab="logs" onclick="switchMemTab('logs')">Decision Logs</button>
+              <button type="button" class="tab" data-memtab="toolcalls" onclick="switchMemTab('toolcalls')">Tool Calls</button>
               <button type="button" class="tab" data-memtab="stable" onclick="switchMemTab('stable')">Stable Memory</button>
               <button type="button" class="tab" data-memtab="candidates" onclick="switchMemTab('candidates')">Candidates</button>
             </div>
@@ -1287,7 +1416,8 @@ _SETUP_HTML = """<!doctype html>
         <span class="stat-pill">User: ${escapeHtml(data.user_id)} (${escapeHtml(data.storage_mode)})</span>
         <span class="stat-pill">Episodes: ${c.episodes || 0}</span>
         <span class="stat-pill">Observations: ${c.observations || 0}</span>
-        <span class="stat-pill">Logs: ${c.decision_logbook || 0}</span>
+        <span class="stat-pill">Decision Logs: ${c.decision_logbook || 0}</span>
+        <span class="stat-pill">Tool Calls: ${c.tool_call_logs || 0}</span>
         <span class="stat-pill">Stable: ${c.stable_memory || 0}</span>
         <span class="stat-pill">Candidates: ${c.candidates || 0}</span>
       `;
@@ -1339,6 +1469,19 @@ _SETUP_HTML = """<!doctype html>
             <div class="mem-title">${escapeHtml(l.decision)} <span class="muted">${escapeHtml(l.log_id || '')} &middot; ${escapeHtml(l.timestamp || '')}</span></div>
             <div class="muted">${l.obs_id ? 'Obs: ' + escapeHtml(l.obs_id) + ' ' : ''}${l.target_id ? '&rarr; ' + escapeHtml(l.target_id) + (l.target_title ? ' (' + escapeHtml(l.target_title) + ')' : '') : ''}${l.final_score != null ? ' &middot; Score: ' + Number(l.final_score).toFixed(3) : ''}</div>
             ${l.reason ? `<div class="mem-reason"><b>Why:</b> ${escapeHtml(l.reason)}</div>` : ''}
+          </div>
+        `).join('');
+        return;
+      }
+
+      if (activeMemTab === 'toolcalls') {
+        const calls = unlockedMem.tool_call_logs || [];
+        if (!calls.length) { el.innerHTML = '<p class="muted">No LLM tool calls logged yet.</p>'; return; }
+        el.innerHTML = calls.map(tc => `
+          <div class="mem-item">
+            <div class="mem-title"><code>${escapeHtml(tc.tool_name)}</code> <span class="muted">${escapeHtml(tc.call_id || '')} &middot; ${escapeHtml(tc.timestamp || '')} &middot; ${escapeHtml(tc.status || '')}</span></div>
+            <div style="margin-top:4px"><b>Main Idea:</b> ${escapeHtml(tc.main_idea || '')}</div>
+            <div class="mem-reason"><b>Purpose:</b> ${escapeHtml(tc.purpose || '')}</div>
           </div>
         `).join('');
         return;
@@ -1624,6 +1767,7 @@ async def _handle_inspect_memory(request):
             candidates = list(reversed(load_all_candidates()))
             stable = list(reversed(list_stable_memory(include_inactive=False)))
             logs = list(reversed(load_decision_logbook()))
+            tool_calls = list(reversed(load_tool_call_logs()))
         finally:
             reset_current_database_url(t_db)
             reset_current_user_id(t_uid)
@@ -1637,12 +1781,14 @@ async def _handle_inspect_memory(request):
                 "candidates": len(candidates),
                 "stable_memory": len(stable),
                 "decision_logbook": len(logs),
+                "tool_call_logs": len(tool_calls),
             },
             "episodes": episodes[:200],
             "observations": observations[:200],
             "candidates": candidates[:200],
             "stable_memory": stable[:200],
             "decision_logbook": logs[:100],
+            "tool_call_logs": tool_calls[:150],
         })
     except Exception as e:
         logging.warning("Memory inspect failed: %s", e)
