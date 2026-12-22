@@ -209,3 +209,39 @@ export async function getAvailableModels() {
 
     return response.json();
 }
+
+export async function getStableMemory(includeHistory = false) {
+    const response = await fetch(`${API_BASE_URL}/stable-memory?include_history=${includeHistory ? "true" : "false"}`);
+
+    if (!response.ok) {
+        throw new Error(`Failed to load stable memory: ${response.status}`);
+    }
+
+    return response.json();
+}
+
+export async function pinStableMemory({ text, category = "fact", entities = [], attribute = "" }) {
+    const response = await fetch(`${API_BASE_URL}/stable-memory/pin`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text, category, entities, attribute }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to pin stable memory: ${response.status}`);
+    }
+    return data;
+}
+
+export async function deleteStableMemory(itemId) {
+    const response = await fetch(`${API_BASE_URL}/stable-memory/${encodeURIComponent(itemId)}`, {
+        method: "DELETE",
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to delete stable memory: ${response.status}`);
+    }
+    return response.json();
+}

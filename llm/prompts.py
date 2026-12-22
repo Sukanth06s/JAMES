@@ -95,6 +95,8 @@ Output a single valid JSON object ONLY (no markdown fences, no commentary outsid
     "valid_until": null,
     "eligible": true,
     "contains_new_fact": false,
+    "stable_fact": "",
+    "stable_action": "none",
     "summary": "",
     "takeaway": ""{"," if include_response else ""}
 {response_field}}}
@@ -108,6 +110,8 @@ Field Rules:
 - valid_until: ISO date "YYYY-MM-DD" ONLY if the user specifies an expiration/temporary window; otherwise null.
 - eligible: Set false ONLY for hedged/uncertain speculation ("maybe", "not sure", "might"); otherwise true.
 - contains_new_fact: Set true if a question/request ALSO reveals a new durable fact, project, teammate, tool, deadline, or preference that should be saved (e.g. "Can you help me debug my SkyBridge drone with Maya?" -> intent="inquiring", contains_new_fact=true).
+- stable_fact: Optional concise atomic third-person/user fact ONLY when this states, updates, or reverses a durable preference, goal, decision, role, location, or standing constraint (e.g. "User prefers PostgreSQL over MySQL for backend services."); otherwise "".
+- stable_action: One of "add", "update", "delete", or "none" describing how stable_fact applies to durable user memory ("delete" when user stops using/reverses a preference; "none" if no durable user fact).
 - summary: Concise one-sentence factual summary grounded strictly in the current chat.
 - takeaway: Actionable conclusion, decision, or recommendation worth recalling later ("" if none).
 {response_rules}

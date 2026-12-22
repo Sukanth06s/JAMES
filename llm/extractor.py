@@ -219,6 +219,10 @@ def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
     valid_until_raw = parsed.get("valid_until")
     valid_until = str(valid_until_raw).strip() if valid_until_raw else None
 
+    stable_action_raw = str(parsed.get("stable_action") or "none").strip().lower()
+    if stable_action_raw not in {"add", "update", "delete", "none", "noop"}:
+        stable_action_raw = "none"
+
     normalized = {
         "topics": _clean_list(parsed.get("topics"), lowercase=True, limit=5),
         "entities": _clean_list(parsed.get("entities"), lowercase=False),
@@ -228,6 +232,8 @@ def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
         "valid_until": valid_until,
         "eligible": eligible,
         "contains_new_fact": bool(parsed.get("contains_new_fact", False)),
+        "stable_fact": str(parsed.get("stable_fact") or "").strip(),
+        "stable_action": "none" if stable_action_raw == "noop" else stable_action_raw,
         "summary": str(parsed.get("summary") or "").strip(),
         "takeaway": str(parsed.get("takeaway") or "").strip(),
         "response": str(parsed.get("response") or "").strip() if include_response else "",

@@ -37,6 +37,7 @@ from core.retrieval import (
 from core.security import has_sensitive_data
 from core.stable_memory import (
     forget_stable_memory,
+    get_stable_memory_stats,
     list_stable_memory,
     pin_stable_memory,
     remove_stable_memory_for_obs,
@@ -316,9 +317,13 @@ def delete_observation_endpoint(obs_id: str):
 
 
 @app.get("/stable-memory")
-def get_stable_memory_endpoint():
-    items = list_stable_memory(include_inactive=False)
-    return {"count": len(items), "items": items}
+def get_stable_memory_endpoint(include_history: bool = False):
+    items = list_stable_memory(include_inactive=include_history)
+    return {
+        "count": len(items),
+        "stats": get_stable_memory_stats(),
+        "items": items,
+    }
 
 
 @app.post("/stable-memory/pin")

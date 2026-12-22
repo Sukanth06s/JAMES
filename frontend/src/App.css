@@ -2231,3 +2231,186 @@ textarea {
     color: #92400e;
     border: 1px solid #fde68a;
 }
+
+/* =================================================
+   LAYER 3 · STABLE USER MEMORY PANEL
+   ================================================= */
+
+.stable-memory-panel {
+    width: 100%;
+    max-width: 1580px;
+    margin: 20px auto 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+}
+
+.stable-memory-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+
+.stable-memory-header h3 {
+    margin: 2px 0 4px;
+    font-size: 17px;
+}
+
+.stable-subtitle {
+    margin: 0;
+    font-size: 12.5px;
+    color: #64748b;
+}
+
+.stable-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.stable-history-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: #475569;
+    cursor: pointer;
+}
+
+.stable-pin-form {
+    display: grid;
+    grid-template-columns: 1fr 140px 180px auto;
+    gap: 10px;
+    margin-bottom: 16px;
+}
+
+.stable-pin-form input,
+.stable-pin-form select {
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    background: #fff;
+}
+
+.stable-pin-btn {
+    padding: 9px 16px;
+    border: none;
+    border-radius: 8px;
+    background: #059669;
+    color: #fff;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.stable-pin-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.stable-memory-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 12px;
+}
+
+.stable-item-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: #fff;
+}
+
+.stable-item-card.inactive {
+    opacity: 0.68;
+    background: #f8fafc;
+}
+
+.stable-item-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.stable-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.stable-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    color: #334155;
+}
+
+.stable-badge.category {
+    background: #d1fae5;
+    color: #065f46;
+}
+
+.stable-badge.pinned {
+    background: #fef3c7;
+    color: #92400e;
+}
+
+.stable-badge.audn {
+    background: #dbeafe;
+    color: #1e40af;
+}
+
+.stable-badge.status-old {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.stable-forget-btn {
+    padding: 3px 9px;
+    border: 1px solid #fecaca;
+    background: #fff;
+    color: #b91c1c;
+    border-radius: 6px;
+    font-size: 11.5px;
+    cursor: pointer;
+}
+
+.stable-item-text {
+    margin: 0 0 6px;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: #0f172a;
+}
+
+.stable-item-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 11.5px;
+    color: #64748b;
+}
+
+.stable-item-reason {
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: #475569;
+    background: #f8fafc;
+    padding: 5px 8px;
+    border-radius: 6px;
+}
+
+@media (max-width: 900px) {
+    .stable-pin-form {
+        grid-template-columns: 1fr;
+    }
+}

@@ -34,9 +34,18 @@ def _log(msg: str) -> None:
 from core.observation import create_observation
 from core.attributes import infer_observation_attribute, is_uncertain_borderline_statement
 from core.security import has_sensitive_data, redact_sensitive_text
-from core.stable_memory import derive_stable_memory_from_observation, sync_stable_memory_on_supersede
+from core.stable_memory import (
+    derive_stable_memory_from_observation,
+    retrieve_stable_memory,
+    sync_stable_memory_on_supersede,
+)
 from core.episode import evaluate_episode_match, update_episode_with_observation
-from core.retrieval import retrieve_context, format_retrieved_context_for_prompt, is_inquiry_intent
+from core.retrieval import (
+    format_retrieved_context_for_prompt,
+    is_inquiry_intent,
+    prepare_query,
+    retrieve_context,
+)
 from core.embeddings import store_observation_vector
 from core.candidate import (
     process_observation,
@@ -354,17 +363,28 @@ def process_input(
                 "retrieved": [],
             }
 
-    # ── Step 0: Context Retrieval ─────────────────────────────────────────
+    # ── Step 0: Context Retrieval (Episodes + Observations + Stable User Memory) ──
+    t0 = time.perf_counter()
+    pq = prepare_query(user_message, conversation=conversation)
     if pre_retrieved is not None:
         retrieved_context = pre_retrieved
-        formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
-        retrieval_ms = 0.0
     else:
         print("[processor] Retrieving contextual memory for message...")
-        t0 = time.perf_counter()
-        retrieved_context = retrieve_context(user_message, conversation=conversation)
-        formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
-        retrieval_ms = (time.perf_counter() - t0) * 1000.0
+        retrieved_context = retrieve_context(
+            user_message,
+            conversation=conversation,
+            prepared_query=pq,
+        )
+    retrieved_stable = retrieve_stable_memory(
+        query_tokens=pq.get("tokens", set()),
+        query_vec=pq.get("vector"),
+        top_k=4,
+    )
+    formatted_retrieval = format_retrieved_context_for_prompt(
+        retrieved_context,
+        stable_items=retrieved_stable,
+    )
+    retrieval_ms = 0.0 if pre_retrieved is not None else (time.perf_counter() - t0) * 1000.0
 
     # ── Step 1: Extract (or use host-LLM supplied signals) ────────────────
     if pre_extracted is not None:
@@ -382,6 +402,8 @@ def process_input(
             "eligible": pre_extracted.get("eligible"),
             "valid_until": pre_extracted.get("valid_until"),
             "contains_new_fact": bool(pre_extracted.get("contains_new_fact", False)),
+            "stable_fact": str(pre_extracted.get("stable_fact") or ""),
+            "stable_action": str(pre_extracted.get("stable_action") or "none"),
             "extraction_failed": bool(pre_extracted.get("extraction_failed", False)),
             "client": str(pre_extracted.get("client") or pre_extracted.get("source_model") or ""),
             "surface": str(pre_extracted.get("surface") or ""),
@@ -514,6 +536,7 @@ def process_input(
             "supersedes": [],
             "match_reasons": {},
             "retrieved": retrieved_context,
+            "retrieved_stable_memory": retrieved_stable,
         }
 
     with tenant_lock():
@@ -567,6 +590,10 @@ def process_input(
             observation["metadata"]["remove_entities"] = extracted["remove_entities"]
         if extracted.get("entity_types"):
             observation["metadata"]["entity_types"] = extracted["entity_types"]
+        if extracted.get("stable_fact"):
+            observation["metadata"]["stable_fact"] = extracted["stable_fact"]
+        if extracted.get("stable_action") and extracted.get("stable_action") != "none":
+            observation["metadata"]["stable_action"] = extracted["stable_action"]
         print(f"[processor] Built observation: {observation['id']} (eligible={observation['metadata'].get('eligible')})")
 
         # ── Step 3: Persist observation ───────────────────────────────────
@@ -844,6 +871,7 @@ def process_input(
             "supersedes": superseded_ids,
             "match_reasons": match_reasons,
             "retrieved": retrieved_context,
+            "retrieved_stable_memory": retrieved_stable,
         }
 
 
@@ -988,6 +1016,8 @@ def ingest_observation(
     surface: str = "",
     idempotency_key: str = "",
     confidence: float = 1.0,
+    stable_fact: str = "",
+    stable_action: str = "none",
 ) -> dict:
     """Ingest pre-extracted signals from a host LLM (Claude/Gemini/ChatGPT) through JAMES."""
     pre_extracted = {
@@ -1008,6 +1038,8 @@ def ingest_observation(
         "surface": surface,
         "idempotency_key": idempotency_key,
         "confidence": confidence,
+        "stable_fact": stable_fact or "",
+        "stable_action": stable_action or "none",
     }
     return process_input(
         user_message=text,

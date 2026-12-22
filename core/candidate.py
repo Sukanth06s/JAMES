@@ -11,7 +11,7 @@ from storage.db import (
     generate_id,
 )
 from core.episode import create_episode, update_episode_with_observation
-from core.observation import is_observation_eligible
+from core.observation import is_observation_eligible, is_observation_expired
 from core.utils import get_current_time
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
 from core.registry import get_active_aliases
@@ -21,17 +21,20 @@ from core.retrieval import (
     clean_str_list,
     append_unique_ci,
     has_conflicting_entities,
+    is_inquiry_intent,
     tokenize,
 )
 
-# ── Candidate settings (empirically tuned via 202-obs sweep) ──
+# ── Candidate settings (strong-correlation promotion gate) ──
 SIMILARITY_THRESHOLD = 0.44
 CANDIDATE_LOW_THRESHOLD = 0.35
 CANDIDATE_DISJOINT_CAP = 0.38
 CAND_CROSS_DOMAIN_CAP = 0.34
 MIN_OBSERVATIONS_FOR_EPISODE = 3
-MIN_PROMOTION_COHERENCE = 0.25
-# Reviewer A & B consensus: keep 1-obs fast promotion DISABLED (shadow telemetry only)
+MIN_PROMOTION_COHERENCE = 0.35
+MIN_PROMOTION_MIN_SIM = 0.18
+MIN_PROMOTION_HYBRID_SIM = 0.26
+# Keep 1-obs fast promotion DISABLED (shadow telemetry only)
 ENABLE_FAST_EPISODE_PROMOTION = False
 
 _EXPLICIT_REMEMBER_RE = re.compile(r"\b(remember that|always remember|note that|don't forget)\b", re.IGNORECASE)
@@ -267,12 +270,28 @@ def find_matching_candidate(observation, candidates):
 
 # ── Candidate promotion & pruning ────────────────────────
 
-def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool, float]:
-    """Wave 2 promotion validation: ensure member observations form a coherent cluster
-    (via shared topics/entities or >= MIN_PROMOTION_COHERENCE mean pairwise vector similarity).
+def evaluate_promotion_correlation(candidate_observations: list[dict]) -> dict:
+    """Strong-correlation gate for promoting Candidate -> permanent Episode.
+
+    Passes ONLY if:
+    1. Zero hard conflicting-entity clashes across observations, AND
+    2. Either:
+       - Strong semantic correlation: mean_sim >= 0.35 AND min_sim >= 0.18, OR
+       - Connected hybrid correlation: mean_sim >= 0.26 AND observations form a single
+         connected component via canonicalized non-generic topic/entity tokens.
     """
-    if len(candidate_observations) < 2:
-        return True, 1.0
+    n = len(candidate_observations)
+    if n < 2:
+        return {
+            "correlated": True,
+            "mean_sim": 1.0,
+            "min_sim": 1.0,
+            "connected": True,
+            "has_conflict": False,
+            "shared_tokens": [],
+            "obs_count": n,
+            "reason": "single_obs",
+        }
 
     vecs = []
     for obs in candidate_observations:
@@ -289,34 +308,89 @@ def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool,
             pair_sims.append(dense_vector_similarity(vecs[i], vecs[j]))
 
     mean_sim = round(sum(pair_sims) / len(pair_sims), 4) if pair_sims else 0.0
+    min_sim = round(min(pair_sims), 4) if pair_sims else 0.0
 
-    # Check if at least two observations share a canonicalized non-generic topic or entity token
     aliases = get_active_aliases()
-    shared_pair = False
-    obs_topic_sets = [
-        set().union(*(tokenize(t, aliases=aliases) for t in (o.get("topics") or []))) - _GENERIC_ENTITY_TOKENS
-        if (o.get("topics") or []) else set()
-        for o in candidate_observations
-    ]
-    obs_ent_sets = [
-        set().union(*(tokenize(e, aliases=aliases) for e in (o.get("entities") or []))) - _GENERIC_ENTITY_TOKENS
-        if (o.get("entities") or []) else set()
-        for o in candidate_observations
-    ]
-    for i in range(len(candidate_observations)):
-        for j in range(i + 1, len(candidate_observations)):
-            if (obs_topic_sets[i] & obs_topic_sets[j]) or (obs_ent_sets[i] & obs_ent_sets[j]):
-                shared_pair = True
-                break
-        if shared_pair:
+    tok_sets = []
+    for o in candidate_observations:
+        raw_items = list(o.get("topics") or []) + list(o.get("entities") or [])
+        toks = set().union(*(tokenize(x, aliases=aliases) for x in raw_items)) - _GENERIC_ENTITY_TOKENS if raw_items else set()
+        tok_sets.append(toks)
+
+    # Check connected component via shared non-generic tokens (no stray outlier)
+    adj: list[set[int]] = [set() for _ in range(n)]
+    shared_all: set[str] = set()
+    for i in range(n):
+        for j in range(i + 1, n):
+            overlap = tok_sets[i] & tok_sets[j]
+            if overlap:
+                adj[i].add(j)
+                adj[j].add(i)
+                shared_all.update(overlap)
+
+    visited = {0}
+    stack = [0]
+    while stack:
+        cur = stack.pop()
+        for nxt in adj[cur]:
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    connected = len(visited) == n
+
+    # Hard conflict guard between distinct named teams (unless remove_entities explains transition)
+    has_conflict = False
+    for i in range(n):
+        ents_i = clean_str_list(candidate_observations[i].get("entities"))
+        rem_i = clean_str_list((candidate_observations[i].get("metadata") or {}).get("remove_entities"))
+        if not ents_i or rem_i:
+            continue
+        for j in range(i + 1, n):
+            ents_j = clean_str_list(candidate_observations[j].get("entities"))
+            rem_j = clean_str_list((candidate_observations[j].get("metadata") or {}).get("remove_entities"))
+            if not ents_j or rem_j:
+                continue
+            if has_conflicting_entities(ents_i, ents_j, ignore_generic_entities=True, aliases=aliases):
+                # Only treat as hard conflict if semantic narrative similarity is also weak
+                if pair_sims and mean_sim < 0.50:
+                    has_conflict = True
+                    break
+        if has_conflict:
             break
 
-    is_coherent = bool(shared_pair or mean_sim >= MIN_PROMOTION_COHERENCE)
-    return is_coherent, mean_sim
+    strong_semantic = (mean_sim >= MIN_PROMOTION_COHERENCE) and (min_sim >= MIN_PROMOTION_MIN_SIM)
+    strong_hybrid = connected and (mean_sim >= MIN_PROMOTION_HYBRID_SIM)
+    correlated = (not has_conflict) and (strong_semantic or strong_hybrid)
+
+    if has_conflict:
+        reason = f"entity_conflict (mean_sim={mean_sim:.4f}, min_sim={min_sim:.4f})"
+    elif strong_semantic:
+        reason = f"strong_semantic (mean_sim={mean_sim:.4f} >= {MIN_PROMOTION_COHERENCE}, min_sim={min_sim:.4f} >= {MIN_PROMOTION_MIN_SIM})"
+    elif strong_hybrid:
+        reason = f"connected_hybrid (mean_sim={mean_sim:.4f} >= {MIN_PROMOTION_HYBRID_SIM}, shared={sorted(shared_all)[:5]})"
+    else:
+        reason = f"weak_correlation (mean_sim={mean_sim:.4f}, min_sim={min_sim:.4f}, connected={connected})"
+
+    return {
+        "correlated": bool(correlated),
+        "mean_sim": mean_sim,
+        "min_sim": min_sim,
+        "connected": bool(connected),
+        "has_conflict": bool(has_conflict),
+        "shared_tokens": sorted(shared_all)[:10],
+        "obs_count": n,
+        "reason": reason,
+    }
 
 
-# Promotes a candidate into a permanent episode once it accumulates enough coherent observations,
-# generating a concise title from its top topics.
+def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool, float]:
+    """Backward-compatible wrapper returning (is_strongly_correlated, mean_pairwise_sim)."""
+    ev = evaluate_promotion_correlation(candidate_observations)
+    return ev["correlated"], ev["mean_sim"]
+
+
+# Promotes a candidate into a permanent episode once it accumulates enough strongly correlated
+# active observations (excludes ineligible, expired, superseded, and inquiry observations).
 def promote_candidate(candidate, observations: list | None = None):
     if observations is None:
         observations = load_all_observations()
@@ -325,15 +399,21 @@ def promote_candidate(candidate, observations: list | None = None):
     candidate_observations = [
         observation
         for observation in observations
-        if observation.get("id") in observation_ids and is_observation_eligible(observation)
+        if (
+            observation.get("id") in observation_ids
+            and is_observation_eligible(observation)
+            and not is_observation_expired(observation)
+            and not is_inquiry_intent(observation.get("intent"))
+            and (observation.get("metadata") or {}).get("status") != "superseded"
+        )
     ]
     candidate_observations.sort(key=lambda o: (o.get("timestamp") or "", o.get("id") or ""))
     if len(candidate_observations) < MIN_OBSERVATIONS_FOR_EPISODE:
         return None
 
-    coherent, coherence_score = check_candidate_coherence(candidate_observations)
-    if not coherent:
-        print(f"[candidate] Deferring promotion of {candidate.get('candidate_id')}: coherence={coherence_score:.4f} < {MIN_PROMOTION_COHERENCE}")
+    corr = evaluate_promotion_correlation(candidate_observations)
+    if not corr["correlated"]:
+        print(f"[candidate] Deferring promotion of {candidate.get('candidate_id')}: {corr['reason']}")
         return None
 
     episode = create_episode(candidate_observations[0])
@@ -344,8 +424,9 @@ def promote_candidate(candidate, observations: list | None = None):
     if episode.get("topics"):
         episode["title"] = " / ".join(episode["topics"][:2])
     ep_meta = episode.setdefault("metadata", {})
-    ep_meta["coherence_score"] = coherence_score
+    ep_meta["coherence_score"] = corr["mean_sim"]
     ep_meta["promotion_obs_count"] = len(candidate_observations)
+    ep_meta["promotion_evidence"] = corr
 
     append_episode(episode)
     delete_candidate(candidate["candidate_id"])
