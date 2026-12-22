@@ -2,7 +2,7 @@ import json
 import os
 import re
 import httpx
-from .client import groq_client
+from .client import get_groq_client
 from .prompts import build_prompt
 from groq import RateLimitError
 from groq import APIError
@@ -253,11 +253,19 @@ class Extractor:
 
     # Calls Groq chat completions with optional reasoning_effort and JSON mode,
     # returning (content, receipt) captured directly from Groq's server response.
-    def _call_groq(self, prompt: str, model_name: str, reasoning_effort: str | None) -> tuple[str, dict]:
+    def _call_groq(
+        self,
+        prompt: str,
+        model_name: str,
+        reasoning_effort: str | None,
+        max_tokens: int = 1024,
+    ) -> tuple[str, dict]:
+        client = get_groq_client()
         kwargs = {
             "model": model_name,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0,
+            "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
         if reasoning_effort and "gpt-oss" in model_name:
@@ -265,14 +273,15 @@ class Extractor:
 
         fallback_used = False
         try:
-            response = groq_client.chat.completions.create(**kwargs)
+            response = client.chat.completions.create(**kwargs)
         except APIError:
             # Safe fallback without optional reasoning_effort / response_format
             fallback_used = True
-            response = groq_client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=model_name,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0,
+                max_tokens=max_tokens,
             )
 
         usage = getattr(response, "usage", None)
@@ -387,7 +396,12 @@ class Extractor:
             if provider == "ollama":
                 return self._call_ollama(p, selected_model, skip_gpu_check=skip_gpu_check)
             if USE_GROQ == 1:
-                return self._call_groq(p, selected_model, reasoning_effort)
+                return self._call_groq(
+                    p,
+                    selected_model,
+                    reasoning_effort,
+                    max_tokens=1024 if include_response else 512,
+                )
             return "{}", receipt
 
         def _error_payload(err_msg: str, fallback_text: str = "") -> dict:

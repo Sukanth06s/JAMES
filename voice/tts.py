@@ -110,6 +110,7 @@ class SentenceChunker:
 async def stream_deepgram_tts_pcm(
     text: str,
     config: VoiceConfig | None = None,
+    client: httpx.AsyncClient | None = None,
 ) -> AsyncIterator[bytes]:
     cleaned = clean_spoken_chunk(text)
     if not cleaned:
@@ -133,8 +134,8 @@ async def stream_deepgram_tts_pcm(
         "Content-Type": "application/json",
     }
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        async with client.stream("POST", url, headers=headers, json={"text": cleaned}) as resp:
+    async def _stream_with(http_client: httpx.AsyncClient) -> AsyncIterator[bytes]:
+        async with http_client.stream("POST", url, headers=headers, json={"text": cleaned}) as resp:
             if resp.status_code != 200:
                 body = await resp.aread()
                 print(f"[voice.tts] Deepgram Aura-2 error {resp.status_code}: {body[:200]!r}")
@@ -149,3 +150,11 @@ async def stream_deepgram_tts_pcm(
                 if even_len > 0:
                     yield data[:even_len]
                 remainder = data[even_len:]
+
+    if client is not None:
+        async for pcm in _stream_with(client):
+            yield pcm
+    else:
+        async with httpx.AsyncClient(timeout=20.0) as local_client:
+            async for pcm in _stream_with(local_client):
+                yield pcm

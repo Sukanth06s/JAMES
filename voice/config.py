@@ -14,14 +14,14 @@ class VoiceConfig:
     dg_model: str = "nova-3"
     dg_encoding: str = "linear16"
     dg_channels: int = 1
-    dg_endpointing_ms: int = 800
-    dg_utterance_end_ms: int = 1800
+    dg_endpointing_ms: int = 450
+    dg_utterance_end_ms: int = 1200
     dg_keepalive_interval_s: float = 4.0
     dg_ring_buffer_seconds: float = 3.0
     dg_keyterms: tuple[str, ...] = ("Hey James", "James")
 
-    commit_hold_ms: int = 900
-    commit_hold_extend_ms: int = 1800
+    commit_hold_ms: int = 400
+    commit_hold_extend_ms: int = 1100
     wake_initial_speech_wait_s: float = 6.0
     followup_wait_s: float = 9.0
 

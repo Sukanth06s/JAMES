@@ -16,10 +16,12 @@ from core.utils import get_current_time
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
 from core.registry import get_active_aliases
 from core.retrieval import (
+    _GENERIC_ENTITY_TOKENS,
     token_jaccard_similarity,
     clean_str_list,
     append_unique_ci,
     has_conflicting_entities,
+    tokenize,
 )
 
 # ── Candidate settings (empirically tuned via 202-obs sweep) ──
@@ -288,15 +290,22 @@ def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool,
 
     mean_sim = round(sum(pair_sims) / len(pair_sims), 4) if pair_sims else 0.0
 
-    # Check if at least two observations share a normalized non-empty topic or specific entity
+    # Check if at least two observations share a canonicalized non-generic topic or entity token
+    aliases = get_active_aliases()
     shared_pair = False
+    obs_topic_sets = [
+        set().union(*(tokenize(t, aliases=aliases) for t in (o.get("topics") or []))) - _GENERIC_ENTITY_TOKENS
+        if (o.get("topics") or []) else set()
+        for o in candidate_observations
+    ]
+    obs_ent_sets = [
+        set().union(*(tokenize(e, aliases=aliases) for e in (o.get("entities") or []))) - _GENERIC_ENTITY_TOKENS
+        if (o.get("entities") or []) else set()
+        for o in candidate_observations
+    ]
     for i in range(len(candidate_observations)):
-        ti = {str(t).strip().lower() for t in (candidate_observations[i].get("topics") or []) if str(t).strip()}
-        ei = {str(e).strip().lower() for e in (candidate_observations[i].get("entities") or []) if str(e).strip()}
         for j in range(i + 1, len(candidate_observations)):
-            tj = {str(t).strip().lower() for t in (candidate_observations[j].get("topics") or []) if str(t).strip()}
-            ej = {str(e).strip().lower() for e in (candidate_observations[j].get("entities") or []) if str(e).strip()}
-            if (ti & tj) or (ei & ej):
+            if (obs_topic_sets[i] & obs_topic_sets[j]) or (obs_ent_sets[i] & obs_ent_sets[j]):
                 shared_pair = True
                 break
         if shared_pair:
@@ -318,6 +327,7 @@ def promote_candidate(candidate, observations: list | None = None):
         for observation in observations
         if observation.get("id") in observation_ids and is_observation_eligible(observation)
     ]
+    candidate_observations.sort(key=lambda o: (o.get("timestamp") or "", o.get("id") or ""))
     if len(candidate_observations) < MIN_OBSERVATIONS_FOR_EPISODE:
         return None
 
@@ -392,6 +402,9 @@ def process_observation(
     candidate = update_candidate_with_observation(matching_candidate, observation)
 
     if len(candidate["related_observations"]) >= MIN_OBSERVATIONS_FOR_EPISODE:
+        prev_obs_count = int((candidate.get("metadata") or {}).get("deferred_obs_count") or -1)
+        if prev_obs_count == len(candidate["related_observations"]):
+            return {"status": "candidate", "candidate": candidate, "episode": None}
         episode = promote_candidate(candidate, observations=observations)
         if episode is not None:
             return {
@@ -399,7 +412,8 @@ def process_observation(
                 "candidate": None,
                 "episode": episode,
             }
-        # Promotion deferred (low coherence or <3 eligible obs); keep as candidate
+        # Cache obs count so incoherent candidates don't re-run O(N^2) checks on every turn
+        candidate.setdefault("metadata", {})["deferred_obs_count"] = len(candidate["related_observations"])
         return {
             "status": "candidate",
             "candidate": candidate,

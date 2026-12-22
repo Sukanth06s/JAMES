@@ -16,6 +16,7 @@ for _stream in (sys.stdout, sys.stderr):
 import asyncio
 import json
 import struct
+import threading
 import time
 import httpx
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -27,6 +28,7 @@ from core.episode import merge_episodes, move_observation_to_episode, split_epis
 from core.candidate import prune_stale_candidates
 from core.registry import register_alias
 from core.retrieval import (
+    prepare_query,
     retrieve_context,
     format_retrieved_context_for_prompt,
     retrieve_relevant_episodes,
@@ -38,6 +40,7 @@ from core.stable_memory import (
     list_stable_memory,
     pin_stable_memory,
     remove_stable_memory_for_obs,
+    retrieve_stable_memory,
 )
 from core.embeddings import (
     get_embedding_model,
@@ -45,7 +48,7 @@ from core.embeddings import (
     remove_observation_vector,
     reset_in_memory_vectors,
 )
-from llm.client import groq_client
+from llm.client import get_groq_client
 from llm.extractor import (
     MODEL_PRESETS,
     OLLAMA_HOST,
@@ -305,11 +308,10 @@ def move_observation_endpoint(request: MoveObservationRequest):
 @app.delete("/observations/{obs_id}")
 def delete_observation_endpoint(obs_id: str):
     deleted = delete_observation(obs_id)
-    remove_stable_memory_for_obs(obs_id)
-    if deleted:
-        remove_observation_vector(obs_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Observation '{obs_id}' not found")
+    remove_stable_memory_for_obs(obs_id)
+    remove_observation_vector(obs_id)
     return {"status": "deleted", "obs_id": obs_id}
 
 
@@ -396,7 +398,7 @@ class VoiceSession:
         self.state: str = "wake_listening"
         self.turn_id: int = 0
         self.conversation_history: list = []
-        self.model_tier: str = "balanced"
+        self.model_tier: str = "fast"
         self.llm_provider: str = "groq"
         self.ollama_model: str = ""
         self.current_spoken_text: str = ""
@@ -407,6 +409,8 @@ class VoiceSession:
         self._wait_timeout_task: asyncio.Task | None = None
         self._llm_task: asyncio.Task | None = None
         self._tts_task: asyncio.Task | None = None
+        self._stream_cancel_event: threading.Event | None = None
+        self._tts_http_client: httpx.AsyncClient | None = None
         self._sentence_queue: asyncio.Queue = asyncio.Queue(maxsize=3)
         self._closed: bool = False
 
@@ -435,6 +439,9 @@ class VoiceSession:
         self._cancel_timer(self._wait_timeout_task)
         self._wait_timeout_task = None
 
+        if self._stream_cancel_event is not None:
+            self._stream_cancel_event.set()
+            self._stream_cancel_event = None
         for task in (self._llm_task, self._tts_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -541,6 +548,9 @@ class VoiceSession:
                 pass
         await self._cancel_turn_tasks()
         await self.dg_client.stop()
+        if self._tts_http_client is not None:
+            await self._tts_http_client.aclose()
+            self._tts_http_client = None
 
     async def _ws_writer(self) -> None:
         while True:
@@ -782,21 +792,59 @@ class VoiceSession:
         self._llm_task = asyncio.create_task(self._run_llm_turn(tid, command))
         self._tts_task = asyncio.create_task(self._run_tts_turn(tid, self._sentence_queue))
 
+    async def _put_sentence(self, tid: int, item: str | None) -> bool:
+        """Queue a sentence for TTS without deadlocking if the TTS task exited or barge-in occurred."""
+        if tid != self.turn_id or self._closed:
+            return False
+        if self._tts_task is not None and self._tts_task.done():
+            return False
+        try:
+            await asyncio.wait_for(self._sentence_queue.put(item), timeout=5.0)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
     async def _run_llm_turn(self, tid: int, command: str) -> None:
         full_reply = ""
+        completed = False
+        retrieved = None
+        history_snapshot = list(self.conversation_history)
+        cancel_event = threading.Event()
+        self._stream_cancel_event = cancel_event
+
+        if has_sensitive_data(command):
+            msg = "I blocked that message because it looks like it contains credentials, keys, or a payment card number."
+            self._emit_json({"type": "response", "turn_id": tid, "text": msg, "spoken_text": msg})
+            await self._put_sentence(tid, msg)
+            await self._put_sentence(tid, None)
+            return
+
         try:
-            retrieved = await asyncio.to_thread(
-                retrieve_context,
-                command,
-                conversation=self.conversation_history,
+            def _fetch_context():
+                pq = prepare_query(command, conversation=history_snapshot)
+                ret = retrieve_context(
+                    command,
+                    conversation=history_snapshot,
+                    prepared_query=pq,
+                )
+                stable = retrieve_stable_memory(
+                    query_tokens=pq.get("tokens", set()),
+                    query_vec=pq.get("vector"),
+                    top_k=4,
+                )
+                return ret, stable
+
+            retrieved, stable_matches = await asyncio.to_thread(_fetch_context)
+            formatted_retrieval = format_retrieved_context_for_prompt(
+                retrieved,
+                stable_items=stable_matches,
             )
-            formatted_retrieval = format_retrieved_context_for_prompt(retrieved)
-            preset = MODEL_PRESETS.get(self.model_tier, MODEL_PRESETS["balanced"])
+            preset = MODEL_PRESETS.get(self.model_tier, MODEL_PRESETS["fast"])
             model_name = preset["model"]
 
-            context_block = f"Memory context:\n{formatted_retrieval}\n\n" if formatted_retrieval else ""
+            context_block = f"Memory context:\n{formatted_retrieval}\n\n" if formatted_retrieval and formatted_retrieval != "None" else ""
             messages = [{"role": "system", "content": _VOICE_SYSTEM_PROMPT}]
-            for turn in self.conversation_history[-6:]:
+            for turn in history_snapshot[-6:]:
                 if isinstance(turn, dict) and turn.get("role") in ("user", "assistant"):
                     messages.append({"role": turn["role"], "content": str(turn.get("content", ""))})
             messages.append({"role": "user", "content": f"{context_block}User: {command}"})
@@ -824,6 +872,8 @@ class VoiceSession:
                             ) as resp:
                                 resp.raise_for_status()
                                 for line in resp.iter_lines():
+                                    if cancel_event.is_set():
+                                        break
                                     if not line:
                                         continue
                                     data = json.loads(line)
@@ -831,13 +881,19 @@ class VoiceSession:
                                     if delta:
                                         loop.call_soon_threadsafe(token_queue.put_nowait, delta)
                     else:
-                        stream = groq_client.chat.completions.create(
-                            model=model_name,
-                            messages=messages,
-                            temperature=0.3,
-                            stream=True,
-                        )
+                        gclient = get_groq_client()
+                        groq_kwargs = {
+                            "model": model_name,
+                            "messages": messages,
+                            "temperature": 0.3,
+                            "stream": True,
+                        }
+                        if preset.get("reasoning_effort") and "gpt-oss" in model_name:
+                            groq_kwargs["reasoning_effort"] = preset["reasoning_effort"]
+                        stream = gclient.chat.completions.create(**groq_kwargs)
                         for chunk in stream:
+                            if cancel_event.is_set():
+                                break
                             delta = chunk.choices[0].delta.content if chunk.choices else None
                             if delta:
                                 loop.call_soon_threadsafe(token_queue.put_nowait, delta)
@@ -857,21 +913,26 @@ class VoiceSession:
                     self.current_spoken_text = (self.current_spoken_text + " " + sentence).strip()
                     if self.state == "thinking" and tid == self.turn_id:
                         self._set_state("speaking")
-                    await self._sentence_queue.put(sentence)
+                    if not await self._put_sentence(tid, sentence):
+                        cancel_event.set()
+                        break
+                if cancel_event.is_set():
+                    break
 
-            remainder = chunker.flush()
-            if remainder:
-                self.current_spoken_text = (self.current_spoken_text + " " + remainder).strip()
-                if self.state == "thinking" and tid == self.turn_id:
-                    self._set_state("speaking")
-                await self._sentence_queue.put(remainder)
+            if not cancel_event.is_set():
+                remainder = chunker.flush()
+                if remainder:
+                    self.current_spoken_text = (self.current_spoken_text + " " + remainder).strip()
+                    if self.state == "thinking" and tid == self.turn_id:
+                        self._set_state("speaking")
+                    await self._put_sentence(tid, remainder)
 
             await stream_task
-            await self._sentence_queue.put(None)
+            await self._put_sentence(tid, None)
 
-            if tid == self.turn_id:
+            if tid == self.turn_id and not cancel_event.is_set():
                 final_text = full_reply.strip() or "I'm ready."
-                self.conversation_history = self.conversation_history + [
+                self.conversation_history = history_snapshot + [
                     {"role": "user", "content": command},
                     {"role": "assistant", "content": final_text},
                 ]
@@ -881,17 +942,20 @@ class VoiceSession:
                     "text": final_text,
                     "spoken_text": clean_spoken_chunk(final_text),
                 })
+                completed = True
 
         except asyncio.CancelledError:
+            cancel_event.set()
             raise
         except Exception as exc:
+            cancel_event.set()
             print(f"[voice.llm] Error on turn={tid}: {exc}")
             self._emit_json({"type": "error", "message": f"LLM failed: {exc}"})
-            await self._sentence_queue.put(None)
+            await self._put_sentence(tid, None)
         finally:
-            if command:
-                history_snapshot = list(self.conversation_history[:-2])
-
+            if self._stream_cancel_event is cancel_event:
+                self._stream_cancel_event = None
+            if completed and command:
                 async def _ingest_and_emit():
                     try:
                         res = await asyncio.to_thread(
@@ -902,6 +966,8 @@ class VoiceSession:
                             llm_provider=self.llm_provider,
                             ollama_model=self.ollama_model,
                             include_response=False,
+                            skip_ollama_gpu_check=(self.llm_provider == "ollama"),
+                            pre_retrieved=retrieved,
                         )
                         if res and self.ws:
                             self._emit_json({
@@ -916,12 +982,14 @@ class VoiceSession:
 
     async def _run_tts_turn(self, tid: int, queue: asyncio.Queue) -> None:
         sentence_idx = 0
+        if self._tts_http_client is None:
+            self._tts_http_client = httpx.AsyncClient(timeout=20.0)
         try:
             while True:
                 sentence = await queue.get()
                 if sentence is None:
                     break
-                async for pcm_chunk in stream_deepgram_tts_pcm(sentence, self.cfg):
+                async for pcm_chunk in stream_deepgram_tts_pcm(sentence, self.cfg, client=self._tts_http_client):
                     if tid != self.turn_id:
                         return
                     self._emit_audio(tid, sentence_idx, pcm_chunk)

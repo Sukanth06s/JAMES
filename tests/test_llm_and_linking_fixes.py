@@ -62,7 +62,7 @@ def run_all_tests() -> None:
     ext = Extractor()
     calls = {"n": 0}
 
-    def _flaky_groq(prompt, model_name, reasoning_effort):
+    def _flaky_groq(prompt, model_name, reasoning_effort, max_tokens=1024):
         calls["n"] += 1
         if calls["n"] == 1:
             return "not valid json at all", {"verified": False, "error": None}

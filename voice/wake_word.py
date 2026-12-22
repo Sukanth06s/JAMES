@@ -103,11 +103,17 @@ def verify_and_strip_wake_phrase(
     return True, cleaned
 
 
+_BARGE_IN_STOP_WORDS = {"stop", "wait", "cancel", "pause", "quiet", "no", "hold"}
+
+
 def is_echo_bleed(transcript: str, currently_spoken_text: str) -> bool:
     spoken_clean = sanitize_for_speech(currently_spoken_text or "")
     transcript_words = _WORD_RE.findall((transcript or "").lower())
     if not transcript_words:
         return True
+    # Allow crisp 1-word barge-in commands even during TTS playback
+    if len(transcript_words) == 1 and transcript_words[0] in _BARGE_IN_STOP_WORDS:
+        return False
 
     spoken_words = set(_WORD_RE.findall(spoken_clean.lower()))
     non_echo_words = [w for w in transcript_words if w not in spoken_words]

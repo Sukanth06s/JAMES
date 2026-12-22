@@ -79,14 +79,14 @@ _ACK_ONLY_RE = re.compile(
 )
 
 
-def _quick_smalltalk_reply(user_message: str) -> str | None:
-    """Zero-LLM fast-path for pure standalone greetings/acknowledgements."""
+def _quick_smalltalk_reply(user_message: str, has_conversation: bool = False) -> str | None:
+    """Zero-LLM fast-path for pure standalone greetings (and standalone acks only outside active chats)."""
     text = (user_message or "").strip()
     if not text or len(text) > 40:
         return None
     if _GREETING_ONLY_RE.match(text):
         return "Hey! What are we working on?"
-    if _ACK_ONLY_RE.match(text):
+    if not has_conversation and _ACK_ONLY_RE.match(text):
         if text.lower().startswith(("thanks", "thank", "thx")):
             return "Anytime! Let me know if you need anything else."
         if text.lower().startswith(("bye", "goodbye")):
@@ -144,6 +144,8 @@ def _supersede_conflicting_observations(
         if r is not None and str(r).strip()
     }
     intent_norm = (intent or new_obs.get("intent") or "").strip().lower()
+    if is_inquiry_intent(intent_norm):
+        return []
     is_update = intent_norm == "update"
     new_attr = infer_observation_attribute(
         text=new_obs.get("text"),
@@ -182,8 +184,12 @@ def _supersede_conflicting_observations(
         )
 
         should_supersede = False
+        # remove_entities must ONLY supersede team-membership observations (never unrelated
+        # technical/stack/deadline/budget facts that merely happen to mention the departed person).
         if remove_lower and (obs_ents & remove_lower):
-            should_supersede = True
+            obs_intent_norm = (obs.get("intent") or "").strip().lower()
+            if obs_attr == "team" or (not obs_attr and obs_intent_norm in {"update", "statement", "updating"}):
+                should_supersede = True
         elif new_attr and obs_attr and new_attr == obs_attr and ((obs_ents & new_ents) or (obs_topics & new_topics)):
             should_supersede = True
         elif is_update and not new_attr and not obs_attr and (obs_ents & new_ents):
@@ -264,6 +270,7 @@ def process_input(
     ollama_model: str = "",
     include_response: bool = True,
     skip_ollama_gpu_check: bool = False,
+    pre_retrieved: list | None = None,
 ) -> dict:
     t_total_start = time.perf_counter()
 
@@ -288,7 +295,7 @@ def process_input(
 
     # Zero-LLM fast-path for pure standalone greetings/acks (avoids ~600-900ms LLM round-trip)
     if pre_extracted is None:
-        fast_reply = _quick_smalltalk_reply(user_message)
+        fast_reply = _quick_smalltalk_reply(user_message, has_conversation=bool(conversation))
         if fast_reply is not None:
             total_ms = (time.perf_counter() - t_total_start) * 1000.0
             fast_model_info = {
@@ -348,11 +355,16 @@ def process_input(
             }
 
     # ── Step 0: Context Retrieval ─────────────────────────────────────────
-    print("[processor] Retrieving contextual memory for message...")
-    t0 = time.perf_counter()
-    retrieved_context = retrieve_context(user_message, conversation=conversation)
-    formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
-    retrieval_ms = (time.perf_counter() - t0) * 1000.0
+    if pre_retrieved is not None:
+        retrieved_context = pre_retrieved
+        formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
+        retrieval_ms = 0.0
+    else:
+        print("[processor] Retrieving contextual memory for message...")
+        t0 = time.perf_counter()
+        retrieved_context = retrieve_context(user_message, conversation=conversation)
+        formatted_retrieval = format_retrieved_context_for_prompt(retrieved_context)
+        retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
     # ── Step 1: Extract (or use host-LLM supplied signals) ────────────────
     if pre_extracted is not None:
@@ -455,13 +467,14 @@ def process_input(
         }
 
     intent_norm = (extracted.get("intent") or "").strip().lower()
+    is_inquiry = is_inquiry_intent(intent_norm)
+    # Never let read-only questions trigger supersession or bypass skipping just because
+    # an attribute keyword (e.g. "team", "deadline") appeared in the question.
     has_durable_payload = bool(
-        extracted.get("remove_entities")
-        or extracted.get("contains_new_fact")
-        or extracted.get("attribute")
-        or extracted.get("valid_until")
+        extracted.get("contains_new_fact")
+        or (not is_inquiry and (extracted.get("remove_entities") or extracted.get("attribute") or extracted.get("valid_until")))
     )
-    is_read_only_query = is_inquiry_intent(intent_norm) and not has_durable_payload
+    is_read_only_query = is_inquiry and not has_durable_payload
     is_empty_extraction = (
         (not extracted.get("topics") and not extracted.get("entities"))
         and intent_norm in {"none", ""}
@@ -512,6 +525,8 @@ def process_input(
             d_meta["confirmations"] = int(d_meta.get("confirmations") or 1) + 1
             d_meta["last_confirmed_at"] = get_current_time()
             update_observation(dup_obs)
+            if d_meta["confirmations"] >= 2:
+                derive_stable_memory_from_observation(dup_obs, routing_status="matched")
             return {
                 "observation": dup_obs,
                 "episode": None,
@@ -548,7 +563,7 @@ def process_input(
         observation = create_observation(user_message, obs_input)
         if extracted.get("summary"):
             observation["metadata"]["summary"] = extracted["summary"]
-        if extracted.get("remove_entities"):
+        if extracted.get("remove_entities") and not is_inquiry:
             observation["metadata"]["remove_entities"] = extracted["remove_entities"]
         if extracted.get("entity_types"):
             observation["metadata"]["entity_types"] = extracted["entity_types"]
@@ -706,6 +721,8 @@ def process_input(
                     status = cand_result["status"]  # "candidate" or "promoted"
                     candidate_obj = cand_result.get("candidate")
                     matched_or_new_episode = cand_result.get("episode")
+                    if cand_eval.get("decision") == "matched":
+                        match_score = cand_eval["score"]
                     superseded_ids = _supersede_conflicting_observations(
                         matched_or_new_episode or candidate_obj,
                         observation,
@@ -766,6 +783,26 @@ def process_input(
         except Exception as e:
             status = "error"
             print(f"\n[processor] !!! ERROR: failed during episode/candidate stage: {e}!!!\n")
+            try:
+                decision_log = {
+                    "log_id": generate_id("log"),
+                    "timestamp": get_current_time(),
+                    "obs_id": observation["id"],
+                    "obs_text": redact_sensitive_text(observation.get("text", ""), max_len=160),
+                    "obs_topics": observation.get("topics", []),
+                    "obs_entities": observation.get("entities", []),
+                    "obs_intent": observation.get("intent", ""),
+                    "decision": "error",
+                    "target_id": None,
+                    "target_title": None,
+                    "final_score": match_score,
+                    "thresholds": {"high": 0.50, "low": 0.35},
+                    "reason": f"Episode/candidate stage error: {e}",
+                    "episodes_evaluated": [],
+                }
+                append_decision_log(decision_log)
+            except Exception:
+                pass
 
         # ── Step 6: Record timings & return summary ───────────────────────
         episode_matching_ms = (time.perf_counter() - t3) * 1000.0
