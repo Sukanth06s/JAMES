@@ -71,16 +71,27 @@ def list_ollama_models() -> dict:
 
 
 def is_ollama_model_loaded_in_gpu(model_name: str) -> tuple[bool, dict]:
-    """Return (True, model_ps_info) if model_name is currently loaded in GPU VRAM."""
+    """Return (True, model_ps_info) if model_name is currently loaded in GPU VRAM (single /api/ps call)."""
     clean = (model_name or "").strip()
     if not clean:
         return False, {"error": "No Ollama model selected."}
-    status = list_ollama_models()
-    if not status.get("reachable"):
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            ps_res = client.get(f"{OLLAMA_HOST}/api/ps")
+            ps_res.raise_for_status()
+            models = ps_res.json().get("models") or []
+    except Exception:
         return False, {"error": f"Local Ollama is not reachable at {OLLAMA_HOST}."}
-    for item in status.get("loaded_models") or []:
-        if item.get("name") == clean and item.get("gpu_loaded"):
-            return True, item
+    for item in models:
+        name = item.get("name") or item.get("model") or ""
+        size_vram = int(item.get("size_vram") or 0)
+        if name == clean and size_vram > 0:
+            return True, {
+                "name": name,
+                "size": int(item.get("size") or 0),
+                "size_vram": size_vram,
+                "gpu_loaded": True,
+            }
     return False, {"error": f"Ollama model '{clean}' is not loaded into GPU VRAM yet."}
 
 
@@ -284,10 +295,11 @@ class Extractor:
         }
         return response.choices[0].message.content, receipt
 
-    def _call_ollama(self, prompt: str, model_name: str) -> tuple[str, dict]:
-        gpu_ok, info = is_ollama_model_loaded_in_gpu(model_name)
-        if not gpu_ok:
-            raise RuntimeError(info.get("error") or f"Ollama model '{model_name}' is not loaded in GPU.")
+    def _call_ollama(self, prompt: str, model_name: str, skip_gpu_check: bool = False) -> tuple[str, dict]:
+        if not skip_gpu_check:
+            gpu_ok, info = is_ollama_model_loaded_in_gpu(model_name)
+            if not gpu_ok:
+                raise RuntimeError(info.get("error") or f"Ollama model '{model_name}' is not loaded in GPU.")
 
         with httpx.Client(timeout=120.0) as client:
             res = client.post(
@@ -340,6 +352,7 @@ class Extractor:
         llm_provider: str = "groq",
         ollama_model: str = "",
         include_response: bool = True,
+        skip_gpu_check: bool = False,
     ):
         prompt = build_prompt(
             message=message,
@@ -372,7 +385,7 @@ class Extractor:
 
         def _invoke(p: str) -> tuple[str, dict]:
             if provider == "ollama":
-                return self._call_ollama(p, selected_model)
+                return self._call_ollama(p, selected_model, skip_gpu_check=skip_gpu_check)
             if USE_GROQ == 1:
                 return self._call_groq(p, selected_model, reasoning_effort)
             return "{}", receipt

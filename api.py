@@ -99,7 +99,7 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     conversation: list = []
-    model_tier: str = "balanced"
+    model_tier: str = "fast"
     llm_provider: str = "groq"
     ollama_model: str = ""
 
@@ -161,6 +161,7 @@ def chat(request: ChatRequest):
         model_tier=request.model_tier,
         llm_provider=provider,
         ollama_model=request.ollama_model,
+        skip_ollama_gpu_check=(provider == "ollama"),
     )
     return result
 

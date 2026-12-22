@@ -10,8 +10,11 @@ Supports two storage modes automatically:
      Uses atomic local JSON files + memory/vectors.npz in ./memory/.
 """
 
+from collections import OrderedDict
+import copy
 import json
 import os
+import queue
 import re
 import threading
 from contextlib import contextmanager
@@ -37,6 +40,14 @@ _CURRENT_DATABASE_URL: ContextVar[str | None] = ContextVar("james_database_url",
 _LOCK_MAP_MUTEX = threading.Lock()
 _TENANT_LOCKS: dict[str, threading.RLock] = {}
 _TENANT_REVISIONS: dict[str, int] = {}
+
+_MAX_CACHED_PROFILES = 64
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE: "OrderedDict[str, tuple[int, dict]]" = OrderedDict()
+
+_PG_POOL_MAX_IDLE = 8
+_PG_POOL_MUTEX = threading.Lock()
+_PG_POOLS: dict[str, "queue.Queue"] = {}
 
 
 def sanitize_user_id(raw_id: str | None) -> str:
@@ -121,15 +132,74 @@ def is_postgres_enabled() -> bool:
     return bool(_get_database_url())
 
 
-def _get_pg_conn():
+def _get_pg_pool(dsn: str) -> "queue.Queue":
+    with _PG_POOL_MUTEX:
+        pool = _PG_POOLS.get(dsn)
+        if pool is None:
+            pool = queue.Queue(maxsize=_PG_POOL_MAX_IDLE)
+            _PG_POOLS[dsn] = pool
+        return pool
+
+
+def _open_pg_conn(dsn: str):
     import psycopg
     # prepare_threshold=None disables prepared statements for Supabase Transaction Pooler (PgBouncer/Supavisor)
     return psycopg.connect(
-        _get_database_url(),
+        dsn,
         prepare_threshold=None,
         autocommit=True,
         connect_timeout=8,
     )
+
+
+@contextmanager
+def _get_pg_conn():
+    """Borrow a live pooled PostgreSQL connection (zero external pool dependency)."""
+    dsn = _get_database_url()
+    pool = _get_pg_pool(dsn)
+    conn = None
+    while True:
+        try:
+            candidate = pool.get_nowait()
+        except queue.Empty:
+            break
+        if getattr(candidate, "closed", True) or getattr(candidate, "broken", False):
+            try:
+                candidate.close()
+            except Exception:
+                pass
+            continue
+        conn = candidate
+        break
+
+    if conn is None:
+        conn = _open_pg_conn(dsn)
+
+    failed = False
+    try:
+        yield conn
+    except Exception:
+        failed = True
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    finally:
+        if not failed:
+            if getattr(conn, "closed", True) or getattr(conn, "broken", False):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            else:
+                try:
+                    pool.put_nowait(conn)
+                except queue.Full:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
 
 def _sanitize_db_error(err: Exception) -> str:
@@ -283,6 +353,8 @@ def save_json(path: str, data):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             raise e
+        if os.path.abspath(path) == os.path.abspath(USER_PROFILE_FILE):
+            bump_tenant_revision()
 
 
 def append_json(path: str, item: dict):
@@ -306,32 +378,50 @@ def load_user_profile() -> dict:
         "facts": [],
         "aliases": {},
     }
+    key = get_vector_cache_key()
+    rev = get_tenant_revision(key)
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_CACHE.get(key)
+        if cached is not None and cached[0] == rev:
+            _PROFILE_CACHE.move_to_end(key)
+            return copy.deepcopy(cached[1])
+
+    fresh_rev = get_tenant_revision(key)
     if not is_postgres_enabled():
         data = load_json(USER_PROFILE_FILE, default=default_profile)
         if isinstance(data, dict):
             for k, v in default_profile.items():
                 data.setdefault(k, list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
-            return data
-        return default_profile
+            profile = data
+        else:
+            profile = default_profile
+    else:
+        uid = get_current_user_id()
+        with _get_pg_conn() as conn:
+            row = conn.execute(
+                "SELECT name, interests, goals, preferences, important_people, facts, aliases "
+                "FROM user_profiles WHERE user_id = %s",
+                (uid,),
+            ).fetchone()
+            if not row:
+                profile = default_profile
+            else:
+                profile = {
+                    "name": row[0] or "",
+                    "interests": row[1] or [],
+                    "goals": row[2] or [],
+                    "preferences": row[3] or [],
+                    "important_people": row[4] or [],
+                    "facts": row[5] or [],
+                    "aliases": row[6] or {},
+                }
 
-    uid = get_current_user_id()
-    with _get_pg_conn() as conn:
-        row = conn.execute(
-            "SELECT name, interests, goals, preferences, important_people, facts, aliases "
-            "FROM user_profiles WHERE user_id = %s",
-            (uid,),
-        ).fetchone()
-        if not row:
-            return default_profile
-        return {
-            "name": row[0] or "",
-            "interests": row[1] or [],
-            "goals": row[2] or [],
-            "preferences": row[3] or [],
-            "important_people": row[4] or [],
-            "facts": row[5] or [],
-            "aliases": row[6] or {},
-        }
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE[key] = (fresh_rev, copy.deepcopy(profile))
+        _PROFILE_CACHE.move_to_end(key)
+        while len(_PROFILE_CACHE) > _MAX_CACHED_PROFILES:
+            _PROFILE_CACHE.popitem(last=False)
+    return profile
 
 
 def save_user_profile(profile: dict):
@@ -365,6 +455,7 @@ def save_user_profile(profile: dict):
                 _json_param(profile.get("aliases", {})),
             ),
         )
+    bump_tenant_revision()
 
 
 # ── ID generator ─────────────────────────────────────────────────────────────
@@ -722,7 +813,7 @@ def save_all_vectors(vectors_dict: dict):
             os.makedirs(os.path.dirname(os.path.abspath(vec_path)), exist_ok=True)
             tmp_path = vec_path + ".tmp.npz"
             try:
-                np.savez_compressed(tmp_path, **vectors_dict)
+                np.savez(tmp_path, **vectors_dict)
                 os.replace(tmp_path, vec_path)
                 bump_tenant_revision()
             except Exception as e:

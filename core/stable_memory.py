@@ -15,7 +15,7 @@ from typing import Any
 from core.attributes import infer_observation_attribute
 from core.embeddings import dense_vector_similarity, embed_text
 from core.observation import is_observation_eligible, is_observation_expired
-from core.registry import canonicalize_tokens
+from core.registry import canonicalize_tokens, get_active_aliases
 from core.security import has_sensitive_data
 from core.utils import get_current_time
 from storage.db import load_user_profile, save_user_profile, tenant_lock
@@ -342,7 +342,8 @@ def retrieve_stable_memory(
     if not items:
         return []
 
-    canon_query = canonicalize_tokens(query_tokens, use_profile=True)
+    aliases = get_active_aliases()
+    canon_query = canonicalize_tokens(query_tokens, aliases=aliases)
     scored: list[dict[str, Any]] = []
     for item in items:
         txt = str(item.get("text") or "").strip()
@@ -353,7 +354,7 @@ def retrieve_stable_memory(
 
         item_tokens = canonicalize_tokens(
             txt.split() + list(item.get("entities") or []) + list(item.get("topics") or []),
-            use_profile=True,
+            aliases=aliases,
         )
         lex_sim = (len(canon_query & item_tokens) / len(canon_query)) if canon_query else 0.0
         score = (0.75 * dense_sim) + (0.25 * lex_sim)

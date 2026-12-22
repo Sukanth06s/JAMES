@@ -60,13 +60,13 @@ def append_unique_ci(target: List[str], items: Optional[Iterable[Any]]) -> None:
 
 # Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens,
 # and normalizing common canonical aliases (e.g. k8s -> kubernetes, pg -> postgres).
-def tokenize(text: str) -> Set[str]:
+def tokenize(text: str, aliases: Optional[Dict[str, str]] = None) -> Set[str]:
     if not text:
         return set()
-    aliases = get_active_aliases()
+    table = aliases if aliases is not None else get_active_aliases()
     raw = re.findall(r"[a-zA-Z0-9]+", text.lower())
     return {
-        canonicalize_term(t, aliases)
+        canonicalize_term(t, table)
         for t in raw
         if len(t) > 1 and not t.isdigit() and t not in _STOP_WORDS
     }
@@ -107,14 +107,16 @@ def is_inquiry_intent(intent: str | None) -> bool:
 def token_jaccard_similarity(
     items_a: Iterable[str],
     items_b: Iterable[str],
-    ignore_generic_entities: bool = False
+    ignore_generic_entities: bool = False,
+    aliases: Optional[Dict[str, str]] = None,
 ) -> float:
+    table = aliases if aliases is not None else get_active_aliases()
     tokens_a: Set[str] = set()
     for item in (items_a or []):
-        tokens_a.update(tokenize(str(item)))
+        tokens_a.update(tokenize(str(item), aliases=table))
     tokens_b: Set[str] = set()
     for item in (items_b or []):
-        tokens_b.update(tokenize(str(item)))
+        tokens_b.update(tokenize(str(item), aliases=table))
 
     if ignore_generic_entities:
         filtered_a = tokens_a - _GENERIC_ENTITY_TOKENS
@@ -135,13 +137,15 @@ def has_conflicting_entities(
     items_a: Optional[Iterable[Any]],
     items_b: Optional[Iterable[Any]],
     ignore_generic_entities: bool = True,
+    aliases: Optional[Dict[str, str]] = None,
 ) -> bool:
+    table = aliases if aliases is not None else get_active_aliases()
     tokens_a: Set[str] = set()
     for item in clean_str_list(items_a):
-        tokens_a.update(tokenize(item))
+        tokens_a.update(tokenize(item, aliases=table))
     tokens_b: Set[str] = set()
     for item in clean_str_list(items_b):
-        tokens_b.update(tokenize(item))
+        tokens_b.update(tokenize(item, aliases=table))
 
     if ignore_generic_entities:
         fa = tokens_a - _GENERIC_ENTITY_TOKENS
@@ -164,10 +168,14 @@ def has_conflicting_entities(
 
 
 # Computes the fraction of query tokens that appear in the target text.
-def keyword_overlap_score(query_tokens: Set[str], target_text: str) -> float:
+def keyword_overlap_score(
+    query_tokens: Set[str],
+    target_text: str,
+    aliases: Optional[Dict[str, str]] = None,
+) -> float:
     if not query_tokens or not target_text:
         return 0.0
-    target_tokens = tokenize(target_text)
+    target_tokens = tokenize(target_text, aliases=aliases)
     if not target_tokens:
         return 0.0
     return len(query_tokens & target_tokens) / len(query_tokens)
@@ -176,7 +184,8 @@ def keyword_overlap_score(query_tokens: Set[str], target_text: str) -> float:
 # Builds an immutable query representation (resolved text, dense vector, tokens) ONCE per request.
 def prepare_query(
     query_or_message: str,
-    conversation: Optional[List[Dict[str, str]]] = None
+    conversation: Optional[List[Dict[str, str]]] = None,
+    aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     query = (query_or_message or "").strip()
     raw_words = re.findall(r"[a-zA-Z0-9]+", query.lower())
@@ -197,10 +206,12 @@ def prepare_query(
         if prev_user_turns:
             query = f"{prev_user_turns[-1]} {query}".strip()
 
+    table = aliases if aliases is not None else get_active_aliases()
     return {
         "text": query,
         "vector": embed_text(query),
-        "tokens": tokenize(query),
+        "tokens": tokenize(query, aliases=table),
+        "aliases": table,
     }
 
 
@@ -230,7 +241,11 @@ def score_observation(
     dense_sim = dense_vector_similarity(query_vec, obs_vec) if (query_vec is not None and obs_vec is not None) else 0.0
 
     # 2. Exact keyword recall of query terms
-    lexical_sim = keyword_overlap_score(prepared_query.get("tokens", set()), obs_full_text)
+    lexical_sim = keyword_overlap_score(
+        prepared_query.get("tokens", set()),
+        obs_full_text,
+        aliases=prepared_query.get("aliases"),
+    )
 
     score = (w_dense * dense_sim) + (w_lexical * lexical_sim)
 
@@ -279,7 +294,8 @@ def score_episode(prepared_query: Dict[str, Any], episode: Dict[str, Any]) -> fl
     dense_sim = max(meta_dense_sim, summary_dense_sim)
     lexical_sim = keyword_overlap_score(
         prepared_query.get("tokens", set()),
-        f"{ep_repr} {ep_summary}".strip()
+        f"{ep_repr} {ep_summary}".strip(),
+        aliases=prepared_query.get("aliases"),
     )
 
     score = (0.75 * dense_sim) + (0.25 * lexical_sim)
@@ -346,18 +362,23 @@ def retrieve_context(
     top_k_episodes: int = 2,
     top_k_observations: int = 4,
     include_ineligible: bool = False,
+    prepared_query: Optional[Dict[str, Any]] = None,
+    episodes: Optional[List[Dict[str, Any]]] = None,
+    observations: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     from core.observation import is_observation_eligible, is_observation_expired
 
-    episodes = load_all_episodes()
-    observations = load_all_observations()
+    if episodes is None:
+        episodes = load_all_episodes()
+    if observations is None:
+        observations = load_all_observations()
     active_observations = (
         observations
         if include_ineligible
         else [o for o in observations if is_observation_eligible(o) and not is_observation_expired(o)]
     )
 
-    pq = prepare_query(query_or_message, conversation=conversation)
+    pq = prepared_query if prepared_query is not None else prepare_query(query_or_message, conversation=conversation)
 
     # 1. Independent observation search (excludes ineligible/expired by default; Candidates never queried)
     top_obs = retrieve_relevant_observations(

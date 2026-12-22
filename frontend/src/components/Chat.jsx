@@ -24,7 +24,7 @@ function Chat({
     
     const [loading,setLoading]=useState(false);
     const [error,setError]=useState("");
-    const [modelTier, setModelTier] = useState("balanced");
+    const [modelTier, setModelTier] = useState("fast");
     const [modelTiers, setModelTiers] = useState(DEFAULT_MODEL_TIERS);
     const [llmProvider, setLlmProvider] = useState("groq");
     const [ollamaStatus, setOllamaStatus] = useState({

@@ -19,6 +19,7 @@ The pipeline orchestrator - connects every module:
     returns summary dict with observation, episode, candidate, pending_episode, extracted, and retrieved context
 """
 
+import re
 import sys
 import time
 from datetime import datetime
@@ -66,6 +67,33 @@ from llm.extractor import Extractor
 # Created once so we don't reload the model on every message.
 _extractor = Extractor()
 
+_GREETING_ONLY_RE = re.compile(
+    r"^(hey|hi|hello|yo|hiya|good morning|good afternoon|good evening|hey there|hi there)"
+    r"([\s,]+james)?[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_ACK_ONLY_RE = re.compile(
+    r"^(thanks|thank you|thx|ok|okay|cool|got it|sounds good|great|nice|bye|goodbye)"
+    r"([\s,]+james)?[\s!.,?]*$",
+    re.IGNORECASE,
+)
+
+
+def _quick_smalltalk_reply(user_message: str) -> str | None:
+    """Zero-LLM fast-path for pure standalone greetings/acknowledgements."""
+    text = (user_message or "").strip()
+    if not text or len(text) > 40:
+        return None
+    if _GREETING_ONLY_RE.match(text):
+        return "Hey! What are we working on?"
+    if _ACK_ONLY_RE.match(text):
+        if text.lower().startswith(("thanks", "thank", "thx")):
+            return "Anytime! Let me know if you need anything else."
+        if text.lower().startswith(("bye", "goodbye")):
+            return "Catch you later!"
+        return "Got it."
+    return None
+
 
 def _find_idempotent_match(
     user_message: str,
@@ -102,6 +130,7 @@ def _supersede_conflicting_observations(
     remove_entities: list | None = None,
     attribute: str = "",
     intent: str = "",
+    all_obs: list[dict] | None = None,
 ) -> list[str]:
     if not container:
         return []
@@ -130,7 +159,8 @@ def _supersede_conflicting_observations(
     new_topics = {str(t).strip().lower() for t in (new_obs.get("topics") or []) if str(t).strip()}
     new_ents = {str(e).strip().lower() for e in (new_obs.get("entities") or []) if str(e).strip()}
 
-    all_obs = load_all_observations()
+    if all_obs is None:
+        all_obs = load_all_observations()
     superseded_ids: list[str] = []
     for obs in all_obs:
         oid = obs.get("id")
@@ -233,6 +263,7 @@ def process_input(
     llm_provider: str = "groq",
     ollama_model: str = "",
     include_response: bool = True,
+    skip_ollama_gpu_check: bool = False,
 ) -> dict:
     t_total_start = time.perf_counter()
 
@@ -254,6 +285,67 @@ def process_input(
             "retrieved": [],
             "warnings": ["Rejected: input appears to contain sensitive credentials, API keys, or ID/card numbers."],
         }
+
+    # Zero-LLM fast-path for pure standalone greetings/acks (avoids ~600-900ms LLM round-trip)
+    if pre_extracted is None:
+        fast_reply = _quick_smalltalk_reply(user_message)
+        if fast_reply is not None:
+            total_ms = (time.perf_counter() - t_total_start) * 1000.0
+            fast_model_info = {
+                "tier": "fast_path",
+                "label": "Fast Path",
+                "reasoning_level": "None",
+                "requested_model": "local-smalltalk-filter",
+                "served_model": "local-smalltalk-filter",
+                "completion_id": None,
+                "system_fingerprint": None,
+                "reasoning_effort": "none",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "verified": True,
+                "fallback_used": False,
+                "error": None,
+                "provider": "local",
+            }
+            timing_entry = _build_timing_entry(
+                user_message=user_message,
+                obs_id=None,
+                status="skipped",
+                model_info=fast_model_info,
+                total_ms=total_ms,
+                retrieval_ms=0.0,
+                llm_extraction_ms=0.0,
+            )
+            append_query_timing(timing_entry)
+            return {
+                "observation": None,
+                "episode": None,
+                "candidate": None,
+                "pending_episode": None,
+                "pending_candidate": None,
+                "match_score": 0.0,
+                "decision_log": None,
+                "timings": timing_entry,
+                "model_info": fast_model_info,
+                "extracted": {
+                    "topics": [],
+                    "entities": [],
+                    "remove_entities": [],
+                    "intent": "",
+                    "attribute": "",
+                    "valid_until": None,
+                    "eligible": None,
+                    "contains_new_fact": False,
+                    "summary": "",
+                    "takeaway": "",
+                    "response": fast_reply if include_response else "",
+                },
+                "status": "skipped",
+                "supersedes": [],
+                "match_reasons": {},
+                "retrieved": [],
+            }
 
     # ── Step 0: Context Retrieval ─────────────────────────────────────────
     print("[processor] Retrieving contextual memory for message...")
@@ -317,6 +409,7 @@ def process_input(
             llm_provider=provider_clean,
             ollama_model=ollama_model,
             include_response=include_response,
+            skip_gpu_check=skip_ollama_gpu_check,
         )
         llm_extraction_ms = (time.perf_counter() - t1) * 1000.0
         receipt = extracted.pop("model_receipt", None) or {}
@@ -508,6 +601,8 @@ def process_input(
         observation_storage_ms = (time.perf_counter() - t2) * 1000.0
         print(f"[processor] Saved dense vector for {observation['id']} to vectors.npz")
 
+        all_obs_with_new = list(existing_observations) + [observation]
+
         # ── Step 4 & 5: 3-Zone Episode Matching & Candidate Layer ─────────
         t3 = time.perf_counter()
         matched_or_new_episode = None
@@ -545,6 +640,7 @@ def process_input(
                     remove_entities=extracted.get("remove_entities"),
                     attribute=extracted.get("attribute", ""),
                     intent=intent_norm,
+                    all_obs=all_obs_with_new,
                 )
                 matched_or_new_episode = matched
                 status = "matched"
@@ -601,7 +697,12 @@ def process_input(
                         f"(score={match_score}) - awaiting user confirmation"
                     )
                 else:
-                    cand_result = process_observation(observation)
+                    cand_result = process_observation(
+                        observation,
+                        candidates=candidates,
+                        pre_evaluated=cand_eval,
+                        observations=all_obs_with_new,
+                    )
                     status = cand_result["status"]  # "candidate" or "promoted"
                     candidate_obj = cand_result.get("candidate")
                     matched_or_new_episode = cand_result.get("episode")
@@ -611,6 +712,7 @@ def process_input(
                         remove_entities=extracted.get("remove_entities"),
                         attribute=extracted.get("attribute", ""),
                         intent=intent_norm,
+                        all_obs=all_obs_with_new,
                     )
                     if status == "promoted" and matched_or_new_episode is not None:
                         reason = (
