@@ -116,6 +116,8 @@ def _supersede_conflicting_observations(
         if r is not None and str(r).strip()
     }
     intent_norm = (intent or new_obs.get("intent") or "").strip().lower()
+    if is_inquiry_intent(intent_norm):
+        return []
     is_update = intent_norm == "update"
     new_attr = infer_observation_attribute(
         text=new_obs.get("text"),
@@ -155,7 +157,9 @@ def _supersede_conflicting_observations(
 
         should_supersede = False
         if remove_lower and (obs_ents & remove_lower):
-            should_supersede = True
+            obs_intent_norm = (obs.get("intent") or "").strip().lower()
+            if obs_attr == "team" or (not obs_attr and obs_intent_norm in {"update", "statement", "updating"}):
+                should_supersede = True
         elif new_attr and obs_attr and new_attr == obs_attr and ((obs_ents & new_ents) or (obs_topics & new_topics)):
             should_supersede = True
         elif is_update and not new_attr and not obs_attr and (obs_ents & new_ents):
@@ -322,10 +326,12 @@ def process_input(
 
     # ── Step 2: Check if observation worthy & lock write path per tenant ──
     intent_norm = (extracted.get("intent") or "").strip().lower()
-    is_read_only_query = (
-        is_inquiry_intent(intent_norm)
-        and not extracted.get("remove_entities")
+    is_inquiry = is_inquiry_intent(intent_norm)
+    has_durable_payload = bool(
+        extracted.get("contains_new_fact")
+        or (not is_inquiry and (extracted.get("remove_entities") or extracted.get("attribute") or extracted.get("valid_until")))
     )
+    is_read_only_query = is_inquiry and not has_durable_payload
     is_empty_extraction = (
         (not extracted.get("topics") and not extracted.get("entities"))
         and intent_norm in {"none", ""}
@@ -376,6 +382,8 @@ def process_input(
             d_meta["confirmations"] = int(d_meta.get("confirmations") or 1) + 1
             d_meta["last_confirmed_at"] = get_current_time()
             update_observation(dup_obs)
+            if d_meta["confirmations"] >= 2:
+                derive_stable_memory_from_observation(dup_obs, routing_status="matched")
             return {
                 "observation": dup_obs,
                 "episode": None,
@@ -412,7 +420,7 @@ def process_input(
         observation = create_observation(user_message, obs_input)
         if extracted.get("summary"):
             observation["metadata"]["summary"] = extracted["summary"]
-        if extracted.get("remove_entities"):
+        if extracted.get("remove_entities") and not is_inquiry:
             observation["metadata"]["remove_entities"] = extracted["remove_entities"]
         if extracted.get("entity_types"):
             observation["metadata"]["entity_types"] = extracted["entity_types"]
@@ -570,6 +578,8 @@ def process_input(
                     status = cand_result["status"]  # "candidate" or "promoted"
                     candidate_obj = cand_result.get("candidate")
                     matched_or_new_episode = cand_result.get("episode")
+                    if cand_eval.get("decision") == "matched":
+                        match_score = cand_eval["score"]
                     superseded_ids = _supersede_conflicting_observations(
                         matched_or_new_episode or candidate_obj,
                         observation,
@@ -578,19 +588,21 @@ def process_input(
                         intent=intent_norm,
                         all_obs=all_obs_with_new,
                     )
-                    if status == "promoted":
+                    if status == "promoted" and matched_or_new_episode is not None:
                         reason = (
                             f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
                             f"routed to candidate layer and promoted to new episode {matched_or_new_episode['episode_id']}."
                         )
                         print(f"[processor] Candidate promoted to episode: {matched_or_new_episode['episode_id']}")
                     else:
+                        status = "candidate"
+                        cand_id = candidate_obj["candidate_id"] if candidate_obj else "unknown"
+                        cand_count = len(candidate_obj.get("related_observations", [])) if candidate_obj else 0
                         reason = (
                             f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
-                            f"stored in candidate {candidate_obj['candidate_id']} "
-                            f"({len(candidate_obj.get('related_observations', []))}/3 obs)."
+                            f"stored in candidate {cand_id} ({cand_count}/3 obs)."
                         )
-                        print(f"[processor] Stored in candidate memory: {candidate_obj['candidate_id']}")
+                        print(f"[processor] Stored in candidate memory: {cand_id}")
 
             shadow_fast = evaluate_fast_promotion_shadow(observation)
             if superseded_ids:

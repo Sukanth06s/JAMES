@@ -32,7 +32,7 @@ _STOP_WORDS = {
     "we", "our", "you", "your", "it", "its", "this", "that", "these", "those",
 }
 
-_AMBIGUOUS_REFS = {"it", "that", "this", "they", "them", "those", "continue", "yes", "ok", "okay"}
+_AMBIGUOUS_REFS = {"it", "that", "this", "they", "them", "those", "continue"}
 _PURE_PRONOUNS = {"it", "they", "them", "those", "continue"}
 
 
@@ -192,9 +192,10 @@ def prepare_query(
 
     # Only stitch previous user turn for short queries or genuine unresolved anaphora
     # (prevents long self-contained questions like "How does this SCARA arm work?" from bleeding).
+    starts_with_demo = bool(raw_words and raw_words[0] in {"that", "this", "it", "they", "those"})
     needs_context = (
         len(raw_words) <= 4
-        or (len(raw_words) <= 7 and any(w in _AMBIGUOUS_REFS for w in raw_words))
+        or (len(raw_words) <= 6 and (starts_with_demo or any(w in _PURE_PRONOUNS for w in raw_words)))
         or (len(raw_words) <= 10 and any(w in _PURE_PRONOUNS for w in raw_words))
     )
     if conversation and needs_context:
@@ -318,10 +319,38 @@ def retrieve_relevant_observations(
 
     pq = prepared_query or prepare_query(query)
     scored = []
-    for obs in observations:
-        if not include_ineligible and (not is_observation_eligible(obs) or is_observation_expired(obs)):
-            continue
-        score = score_observation(pq, obs)
+    eligible_obs = [
+        obs for obs in observations
+        if include_ineligible or (is_observation_eligible(obs) and not is_observation_expired(obs))
+    ]
+    if not eligible_obs:
+        return []
+
+    from core.embeddings import score_observation_vectors_batch
+    dense_map = score_observation_vectors_batch(
+        pq.get("vector"),
+        [str(o.get("id")) for o in eligible_obs if o.get("id")],
+    )
+    pq_tokens = pq.get("tokens", set())
+    pq_aliases = pq.get("aliases")
+
+    for obs in eligible_obs:
+        obs_id = obs.get("id")
+        if obs_id and obs_id in dense_map:
+            obs_text = str(obs.get("text") or "")
+            obs_topics = clean_str_list(obs.get("topics"))
+            obs_entities = clean_str_list(obs.get("entities"))
+            obs_full_text = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
+            lexical_sim = keyword_overlap_score(pq_tokens, obs_full_text, aliases=pq_aliases)
+            score = (0.75 * dense_map[obs_id]) + (0.25 * lexical_sim)
+            obs_meta = obs.get("metadata") or {}
+            if isinstance(obs_meta, dict) and obs_meta.get("status") == "superseded":
+                score *= 0.45
+            if is_inquiry_intent(obs.get("intent")) and len(obs_text.split()) <= 12:
+                score *= 0.55
+            score = round(score, 4)
+        else:
+            score = score_observation(pq, obs)
         if score >= threshold:
             scored.append({**obs, "_relevance_score": score})
 
@@ -402,9 +431,19 @@ def retrieve_context(
     if not top_obs and not top_eps:
         return []
 
-    # Lookup maps
     obs_by_id: Dict[str, Dict[str, Any]] = {
         o["id"]: o for o in observations if o.get("id")
+    }
+    ep_by_id: Dict[str, Dict[str, Any]] = {
+        e["episode_id"]: e for e in episodes if e.get("episode_id")
+    }
+    ep_score_map: Dict[str, float] = {
+        e["episode_id"]: float(e.get("_relevance_score", 0.0))
+        for e in top_eps if e.get("episode_id")
+    }
+    obs_score_map: Dict[str, float] = {
+        o["id"]: float(o.get("_relevance_score", 0.0))
+        for o in top_obs if o.get("id")
     }
     obs_to_episode: Dict[str, Dict[str, Any]] = {}
     for ep in episodes:
@@ -413,7 +452,6 @@ def retrieve_context(
 
     grouped: Dict[str, Dict[str, Any]] = {}
 
-    # Add matched observations, enriched with their parent episode
     for obs in top_obs:
         obs_id = obs.get("id")
         parent_ep = obs_to_episode.get(obs_id)
@@ -421,10 +459,15 @@ def retrieve_context(
 
         if group_key not in grouped:
             if parent_ep:
-                ep_score = score_episode(pq, parent_ep)
+                ep_id_val = parent_ep.get("episode_id")
+                if ep_id_val in ep_score_map:
+                    ep_score = ep_score_map[ep_id_val]
+                else:
+                    ep_score = score_episode(pq, parent_ep)
+                    ep_score_map[ep_id_val] = ep_score
                 ep_meta = parent_ep.get("metadata") or {}
                 grouped[group_key] = {
-                    "episode_id": parent_ep.get("episode_id"),
+                    "episode_id": ep_id_val,
                     "title": parent_ep.get("title"),
                     "status": parent_ep.get("status"),
                     "summary": ep_meta.get("summary", ""),
@@ -458,26 +501,37 @@ def retrieve_context(
             "score": obs["_relevance_score"],
         })
 
-    # Add directly matched episodes that were not already represented via top_obs
+    max_expanded_members = max(top_k_observations, 6)
     for ep in top_eps:
         ep_id = ep.get("episode_id")
         if ep_id and ep_id not in grouped:
             ep_obs_list = []
             for oid in ep.get("related_observations", []):
                 member = obs_by_id.get(oid)
-                if member:
-                    m_meta = member.get("metadata") or {}
-                    ep_obs_list.append({
-                        "id": oid,
-                        "text": member.get("text"),
-                        "timestamp": member.get("timestamp"),
-                        "topics": member.get("topics", []),
-                        "entities": member.get("entities", []),
-                        "intent": member.get("intent", ""),
-                        "status": m_meta.get("status", "active"),
-                        "superseded_by": m_meta.get("superseded_by"),
-                        "score": score_observation(pq, member),
-                    })
+                if not member:
+                    continue
+                if not include_ineligible and (not is_observation_eligible(member) or is_observation_expired(member)):
+                    continue
+                m_meta = member.get("metadata") or {}
+                m_score = obs_score_map.get(oid)
+                if m_score is None:
+                    m_score = score_observation(pq, member)
+                    obs_score_map[oid] = m_score
+                ep_obs_list.append({
+                    "id": oid,
+                    "text": member.get("text"),
+                    "timestamp": member.get("timestamp"),
+                    "topics": member.get("topics", []),
+                    "entities": member.get("entities", []),
+                    "intent": member.get("intent", ""),
+                    "status": m_meta.get("status", "active"),
+                    "superseded_by": m_meta.get("superseded_by"),
+                    "score": m_score,
+                })
+            if len(ep_obs_list) > max_expanded_members:
+                first = ep_obs_list[0]
+                rest = sorted(ep_obs_list[1:], key=lambda o: o["score"], reverse=True)[: max_expanded_members - 1]
+                ep_obs_list = [first] + rest
             ep_meta = ep.get("metadata") or {}
             grouped[ep_id] = {
                 "episode_id": ep_id,
@@ -491,19 +545,22 @@ def retrieve_context(
                 "observations": ep_obs_list,
             }
 
-    # Guarantee each matched episode retains its founding observation (where core
-    # goals & initial teammate names are typically defined) alongside top_obs.
     for ep_id, entry in grouped.items():
         if ep_id == "standalone":
             continue
-        parent_ep = next((e for e in episodes if e.get("episode_id") == ep_id), None)
+        parent_ep = ep_by_id.get(ep_id)
         if not parent_ep or not parent_ep.get("related_observations"):
             continue
         seen_ids = {o.get("id") for o in entry["observations"]}
         origin_id = parent_ep["related_observations"][0]
         if origin_id not in seen_ids and origin_id in obs_by_id:
             origin_obs = obs_by_id[origin_id]
+            if not include_ineligible and (not is_observation_eligible(origin_obs) or is_observation_expired(origin_obs)):
+                continue
             o_meta = origin_obs.get("metadata") or {}
+            o_score = obs_score_map.get(origin_id)
+            if o_score is None:
+                o_score = score_observation(pq, origin_obs)
             entry["observations"].append({
                 "id": origin_id,
                 "text": origin_obs.get("text"),
@@ -513,12 +570,12 @@ def retrieve_context(
                 "intent": origin_obs.get("intent", ""),
                 "status": o_meta.get("status", "active"),
                 "superseded_by": o_meta.get("superseded_by"),
-                "score": score_observation(pq, origin_obs),
+                "score": o_score,
             })
 
     results = list(grouped.values())
     results.sort(key=lambda x: x["score"], reverse=True)
-    return results[:max(top_k_episodes + 1, len(results))]
+    return results[: max(1, top_k_episodes + 1)]
 
 
 # Formats retrieved stable memory, episodes, and observations into a readable text block.

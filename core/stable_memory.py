@@ -16,6 +16,7 @@ from core.attributes import infer_observation_attribute
 from core.embeddings import dense_vector_similarity, embed_text
 from core.observation import is_observation_eligible, is_observation_expired
 from core.registry import canonicalize_tokens, get_active_aliases
+from core.retrieval import is_inquiry_intent, tokenize
 from core.security import has_sensitive_data
 from core.utils import get_current_time
 from storage.db import load_user_profile, save_user_profile, tenant_lock
@@ -93,6 +94,8 @@ def _is_evidence_eligible_for_stable(obs: dict, routing_status: str) -> bool:
         return False
 
     intent = str(obs.get("intent") or "").strip().lower()
+    if is_inquiry_intent(intent):
+        return False
     confirmations = int(meta.get("confirmations") or 1)
     explicit = bool(_EXPLICIT_REMEMBER_RE.search(text))
 
@@ -161,7 +164,10 @@ def derive_stable_memory_from_observation(
             if obs_id and obs_id not in src_ids:
                 src_ids.append(obs_id)
             existing["source_obs_ids"] = src_ids
-            existing["text"] = text
+            # Do not replace a fuller statement with a shorter vague follow-up unless it's an update
+            obs_intent = str(obs.get("intent") or "").strip().lower()
+            if obs_intent == "update" or attr or len(text) >= len(existing.get("text") or ""):
+                existing["text"] = text
             existing["entities"] = entities or existing.get("entities", [])
             existing["topics"] = topics or existing.get("topics", [])
             existing["episode_id"] = (episode or {}).get("episode_id") or existing.get("episode_id")
@@ -353,7 +359,7 @@ def retrieve_stable_memory(
         dense_sim = dense_vector_similarity(query_vec, item_vec) if (query_vec is not None and item_vec is not None) else 0.0
 
         item_tokens = canonicalize_tokens(
-            txt.split() + list(item.get("entities") or []) + list(item.get("topics") or []),
+            list(tokenize(txt, aliases=aliases)) + list(item.get("entities") or []) + list(item.get("topics") or []),
             aliases=aliases,
         )
         lex_sim = (len(canon_query & item_tokens) / len(canon_query)) if canon_query else 0.0

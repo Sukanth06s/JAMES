@@ -20,6 +20,8 @@ from core.retrieval import (
     clean_str_list,
     append_unique_ci,
     has_conflicting_entities,
+    is_inquiry_intent,
+    tokenize,
 )
 
 
@@ -58,6 +60,8 @@ def _evolve_episode_metadata(
     meta = episode.setdefault("metadata", {})
     obs_meta = observation.get("metadata", {}) if isinstance(observation.get("metadata"), dict) else {}
     ext = extracted or {}
+    if is_inquiry_intent(observation.get("intent")):
+        return
 
     # 1. Handle non-destructive entity/participant removals (e.g., team or stack changes)
     remove_entities = ext.get("remove_entities") or obs_meta.get("remove_entities") or []
@@ -251,29 +255,28 @@ def evaluate_episode_match(
         ep_title = str(episode.get("title") or "")
         ep_summary = str((episode.get("metadata", {}) or {}).get("summary") or "")
 
-        # Embed episode metadata WITHOUT concatenating summary (avoids vector dilution)
-        joined_topics = " / ".join(ep_topics)
-        title_part = "" if ep_title == joined_topics else ep_title
-        ep_repr = f"{title_part} {' '.join(ep_topics)} {' '.join(ep_participants)}".strip()
-        ep_vec = embed_text(ep_repr)
+        meta_dense_sim = 0.0
+        if obs_vec is not None:
+            joined_topics = " / ".join(ep_topics)
+            title_part = "" if ep_title == joined_topics else ep_title
+            ep_repr = f"{title_part} {' '.join(ep_topics)} {' '.join(ep_participants)}".strip()
+            ep_vec = embed_text(ep_repr)
+            if ep_vec is not None:
+                meta_dense_sim = dense_vector_similarity(obs_vec, ep_vec)
 
-        meta_dense_sim = (
-            dense_vector_similarity(obs_vec, ep_vec)
-            if (obs_vec is not None and ep_vec is not None)
-            else 0.0
-        )
-
-        # Separate summary embedding similarity (proven higher precision than concatenating)
         summary_dense_sim = 0.0
         if obs_vec is not None and ep_summary:
             sum_vec = embed_text(ep_summary)
             if sum_vec is not None:
                 summary_dense_sim = dense_vector_similarity(obs_vec, sum_vec)
 
-        # Compare against the episode's recent member observation vectors (last 5, O(1) lookup)
         member_sims = []
         if obs_vec is not None:
-            for member_id in episode.get("related_observations", [])[-5:]:
+            rel_obs = episode.get("related_observations", []) or []
+            check_ids = list(rel_obs[-5:])
+            if rel_obs and rel_obs[0] not in check_ids:
+                check_ids.insert(0, rel_obs[0])
+            for member_id in check_ids:
                 member_vec = get_observation_vector(member_id)
                 if member_vec is not None:
                     sim = dense_vector_similarity(obs_vec, member_vec)
@@ -340,8 +343,12 @@ def evaluate_episode_match(
         if entity_jaccard == 0.0 and topic_jaccard == 0.0:
             score = min(score, 0.44)
 
-        shared_topics = sorted({t.lower() for t in obs_topics} & {t.lower() for t in ep_topics})
-        shared_entities = sorted({e.lower() for e in obs_entities} & {e.lower() for e in ep_participants})
+        obs_tok_topics = set().union(*(tokenize(t, aliases=aliases) for t in obs_topics)) if obs_topics else set()
+        ep_tok_topics = set().union(*(tokenize(t, aliases=aliases) for t in ep_topics)) if ep_topics else set()
+        obs_tok_ents = set().union(*(tokenize(e, aliases=aliases) for e in obs_entities)) if obs_entities else set()
+        ep_tok_ents = set().union(*(tokenize(e, aliases=aliases) for e in ep_participants)) if ep_participants else set()
+        shared_topics = sorted(obs_tok_topics & ep_tok_topics)
+        shared_entities = sorted(obs_tok_ents & ep_tok_ents)
 
         evaluations.append({
             "episode_id": episode.get("episode_id"),
@@ -480,9 +487,13 @@ def merge_episodes(target_episode_id: str, source_episode_id: str) -> dict | Non
         if s_sum and s_sum.lower() not in t_sum.lower():
             t_meta["summary"] = _truncate_word_safe(f"{t_sum} | Merged: {s_sum}".strip(" |"), 320) if t_sum else s_sum
 
+        combined_ids = list(target.get("related_observations", []))
         for oid in source.get("related_observations", []):
-            if oid not in target["related_observations"]:
-                target["related_observations"].append(oid)
+            if oid not in combined_ids:
+                combined_ids.append(oid)
+        all_obs_map = {o["id"]: o for o in load_all_observations() if o.get("id")}
+        combined_ids.sort(key=lambda oid: (all_obs_map.get(oid, {}).get("timestamp") or "", oid))
+        target["related_observations"] = combined_ids
 
         target["title"] = _build_episode_title(target["topics"], target["participants"])
         target["last_updated"] = get_current_time()
@@ -561,9 +572,27 @@ def move_observation_to_episode(obs_id: str, target_episode_id: str) -> dict:
                 continue
             rel = ep.get("related_observations") or []
             if obs_id in rel:
-                ep["related_observations"] = [oid for oid in rel if oid != obs_id]
-                ep["last_updated"] = get_current_time()
-                update_episode(ep)
+                rem = [oid for oid in rel if oid != obs_id]
+                if rem:
+                    ep["related_observations"] = rem
+                    ep_obs = [all_obs[oid] for oid in rem if oid in all_obs]
+                    if ep_obs:
+                        rebuilt_topics: list = []
+                        rebuilt_parts: list = []
+                        for ro in ep_obs:
+                            append_unique_ci(rebuilt_topics, ro.get("topics"))
+                            append_unique_ci(rebuilt_parts, ro.get("entities"))
+                        past_lower = {
+                            str(p).strip().lower()
+                            for p in (ep.get("metadata") or {}).get("past_participants", [])
+                        }
+                        ep["topics"] = rebuilt_topics
+                        ep["participants"] = [p for p in rebuilt_parts if p.lower() not in past_lower]
+                        ep["title"] = _build_episode_title(ep["topics"], ep["participants"])
+                    ep["last_updated"] = get_current_time()
+                    update_episode(ep)
+                else:
+                    delete_episode(ep.get("episode_id"))
                 removed_from.append(ep.get("episode_id"))
 
         for cand in load_all_candidates():

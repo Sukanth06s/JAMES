@@ -32,6 +32,8 @@ _TENANTS_FILE = os.path.join(MEMORY_PATH, "_tenants.json")
 _SECRET_FILE = os.path.join(MEMORY_PATH, ".oracle_secret")
 _TENANTS_LOCK = threading.RLock()
 _WARNED_SECRET_FILE = False
+_TENANTS_CACHE_MTIME_NS: int = -1
+_TENANTS_CACHE_DATA: dict[str, dict] = {}
 
 
 def _get_machine_secret() -> bytes:
@@ -100,22 +102,38 @@ def _hash_token(token: str) -> str:
 
 
 def _load_tenants() -> dict[str, dict]:
+    global _TENANTS_CACHE_MTIME_NS, _TENANTS_CACHE_DATA
     if not os.path.exists(_TENANTS_FILE):
+        _TENANTS_CACHE_MTIME_NS = -1
+        _TENANTS_CACHE_DATA = {}
         return {}
     try:
+        mtime_ns = os.stat(_TENANTS_FILE).st_mtime_ns
+        if mtime_ns == _TENANTS_CACHE_MTIME_NS:
+            return _TENANTS_CACHE_DATA
         with open(_TENANTS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        _TENANTS_CACHE_MTIME_NS = mtime_ns
+        _TENANTS_CACHE_DATA = data
+        return data
     except Exception:
         return {}
 
 
 def _save_tenants(data: dict[str, dict]) -> None:
+    global _TENANTS_CACHE_MTIME_NS, _TENANTS_CACHE_DATA
     os.makedirs(MEMORY_PATH, exist_ok=True)
     tmp = _TENANTS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, _TENANTS_FILE)
+    try:
+        _TENANTS_CACHE_MTIME_NS = os.stat(_TENANTS_FILE).st_mtime_ns
+        _TENANTS_CACHE_DATA = data
+    except Exception:
+        _TENANTS_CACHE_MTIME_NS = -1
 
 
 def has_any_tenants() -> bool:
@@ -168,8 +186,14 @@ def create_tenant(
             for rec in tenants.values():
                 if not isinstance(rec, dict):
                     continue
-                if (rec.get("user_id") or "") == requested_uid and (rec.get("owner_auth_id") or "") != owner_clean:
-                    raise ValueError(f"User ID '{requested_uid}' is already taken. Please choose another ID.")
+                if (rec.get("user_id") or "") == requested_uid:
+                    if (rec.get("owner_auth_id") or "") != owner_clean:
+                        raise ValueError(f"User ID '{requested_uid}' is already taken. Please choose another ID.")
+                    if (rec.get("storage_mode") or "local") != mode and not rec.get("revoked"):
+                        raise ValueError(
+                            f"User ID '{requested_uid}' already uses '{rec.get('storage_mode', 'local')}' storage; "
+                            f"use a different ID or the same storage mode."
+                        )
             user_id = requested_uid
         else:
             user_id = f"{base_uid}_{secrets.token_hex(4)}"

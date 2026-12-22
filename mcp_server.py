@@ -1619,11 +1619,32 @@ async def _handle_auth_config(request):
     })
 
 
+_REVEAL_FAILURES: dict[str, list[float]] = {}
+_REVEAL_LIMIT_MAX = 5
+_REVEAL_LIMIT_WINDOW_S = 300.0
+
+
+def _check_reveal_rate_limit(key: str) -> bool:
+    now = time.monotonic()
+    hits = [t for t in _REVEAL_FAILURES.get(key, []) if (now - t) < _REVEAL_LIMIT_WINDOW_S]
+    _REVEAL_FAILURES[key] = hits
+    return len(hits) < _REVEAL_LIMIT_MAX
+
+
+def _record_reveal_failure(key: str) -> None:
+    now = time.monotonic()
+    hits = [t for t in _REVEAL_FAILURES.get(key, []) if (now - t) < _REVEAL_LIMIT_WINDOW_S]
+    hits.append(now)
+    _REVEAL_FAILURES[key] = hits
+
+
 async def _handle_auth_login(request):
+    import asyncio
     from starlette.responses import JSONResponse
     try:
         data = await request.json()
-        return JSONResponse(login_user(data.get("email", ""), data.get("password", "")))
+        res = await asyncio.to_thread(login_user, data.get("email", ""), data.get("password", ""))
+        return JSONResponse(res)
     except AuthError as ae:
         return JSONResponse({"error": str(ae)}, status_code=ae.status_code)
     except Exception as e:
@@ -1631,10 +1652,12 @@ async def _handle_auth_login(request):
 
 
 async def _handle_auth_otp_send(request):
+    import asyncio
     from starlette.responses import JSONResponse
     try:
         data = await request.json()
-        return JSONResponse(send_login_otp(data.get("email", ""), redirect_to=data.get("redirect_to")))
+        res = await asyncio.to_thread(send_login_otp, data.get("email", ""), redirect_to=data.get("redirect_to"))
+        return JSONResponse(res)
     except AuthError as ae:
         return JSONResponse({"error": str(ae)}, status_code=ae.status_code)
     except Exception as e:
@@ -1642,10 +1665,12 @@ async def _handle_auth_otp_send(request):
 
 
 async def _handle_auth_otp_verify(request):
+    import asyncio
     from starlette.responses import JSONResponse
     try:
         data = await request.json()
-        return JSONResponse(verify_login_otp(data.get("email", ""), data.get("code", "")))
+        res = await asyncio.to_thread(verify_login_otp, data.get("email", ""), data.get("code", ""))
+        return JSONResponse(res)
     except AuthError as ae:
         return JSONResponse({"error": str(ae)}, status_code=ae.status_code)
     except Exception as e:
@@ -1653,29 +1678,34 @@ async def _handle_auth_otp_verify(request):
 
 
 async def _handle_auth_me(request):
+    import asyncio
     from starlette.responses import JSONResponse
-    user, err = _get_authenticated_user(request)
+    user, err = await asyncio.to_thread(_get_authenticated_user, request)
     if err is not None:
         return err
     return JSONResponse({"user": user})
 
 
 async def _handle_list_tenants(request):
+    import asyncio
     from starlette.responses import JSONResponse
-    user, err = _get_authenticated_user(request)
+    user, err = await asyncio.to_thread(_get_authenticated_user, request)
     if err is not None:
         return err
-    return JSONResponse({"tenants": list_tenants_for_owner(user["user_id"])})
+    tenants = await asyncio.to_thread(list_tenants_for_owner, user["user_id"])
+    return JSONResponse({"tenants": tenants})
 
 
 async def _handle_create_tenant(request):
+    import asyncio
     from starlette.responses import JSONResponse
-    user, err = _get_authenticated_user(request)
+    user, err = await asyncio.to_thread(_get_authenticated_user, request)
     if err is not None:
         return err
     try:
         data = await request.json()
-        created = create_tenant(
+        created = await asyncio.to_thread(
+            create_tenant,
             user_label=data.get("label", "user"),
             storage_mode=data.get("storage_mode", "local"),
             database_url=data.get("database_url", ""),
@@ -1696,13 +1726,14 @@ async def _handle_create_tenant(request):
 
 
 async def _handle_revoke_tenant(request):
+    import asyncio
     from starlette.responses import JSONResponse
-    user, err = _get_authenticated_user(request)
+    user, err = await asyncio.to_thread(_get_authenticated_user, request)
     if err is not None:
         return err
     try:
         data = await request.json()
-        ok = revoke_tenant(data.get("token_id", ""), owner_auth_id=user["user_id"])
+        ok = await asyncio.to_thread(revoke_tenant, data.get("token_id", ""), owner_auth_id=user["user_id"])
         if not ok:
             return JSONResponse({"error": "Token not found for your account."}, status_code=404)
         return JSONResponse({"status": "revoked", "token_id": data.get("token_id", "")})
@@ -1711,8 +1742,9 @@ async def _handle_revoke_tenant(request):
 
 
 async def _handle_reveal_tenant(request):
+    import asyncio
     from starlette.responses import JSONResponse
-    user, err = _get_authenticated_user(request)
+    user, err = await asyncio.to_thread(_get_authenticated_user, request)
     if err is not None:
         return err
     try:
@@ -1721,11 +1753,16 @@ async def _handle_reveal_tenant(request):
         token_id = (data.get("token_id") or "").strip()
         if not password or not token_id:
             return JSONResponse({"error": "Password and token_id are required.", "reveal_error": True}, status_code=400)
+        rl_key = user["user_id"]
+        if not _check_reveal_rate_limit(rl_key):
+            return JSONResponse({"error": "Too many failed attempts. Try again in 5 minutes.", "reveal_error": True}, status_code=429)
         try:
-            login_user(user["email"], password)
+            await asyncio.to_thread(login_user, user["email"], password)
         except AuthError:
+            _record_reveal_failure(rl_key)
             return JSONResponse({"error": "Incorrect account password.", "reveal_error": True}, status_code=401)
-        revealed = reveal_tenant_token(token_id, owner_auth_id=user["user_id"])
+        _REVEAL_FAILURES.pop(rl_key, None)
+        revealed = await asyncio.to_thread(reveal_tenant_token, token_id, owner_auth_id=user["user_id"])
         if not revealed:
             return JSONResponse({"error": "Endpoint not found for your account.", "reveal_error": True}, status_code=404)
         return JSONResponse(revealed)
@@ -1746,32 +1783,37 @@ def _extract_raw_mcp_token(raw: str) -> str:
 
 
 async def _handle_inspect_memory(request):
+    import asyncio
     from starlette.responses import JSONResponse
-    user, err = _get_authenticated_user(request)
+    user, err = await asyncio.to_thread(_get_authenticated_user, request)
     if err is not None:
         return err
     try:
         data = await request.json()
         raw_token = _extract_raw_mcp_token(data.get("mcp_token", ""))
-        tenant = resolve_token(raw_token)
+        tenant = await asyncio.to_thread(resolve_token, raw_token)
         if not tenant:
             return JSONResponse({"error": "Invalid or revoked MCP token.", "inspect_error": True}, status_code=401)
         owner = tenant.get("owner_auth_id") or ""
         if owner and owner != user["user_id"]:
             return JSONResponse({"error": "This MCP key belongs to a different account.", "inspect_error": True}, status_code=403)
 
-        t_uid = set_current_user_id(tenant["user_id"])
-        t_db = set_current_database_url(tenant.get("database_url", ""))
-        try:
-            episodes = list(reversed(load_all_episodes()))
-            observations = list(reversed(load_all_observations()))
-            candidates = list(reversed(load_all_candidates()))
-            stable = list(reversed(list_stable_memory(include_inactive=False)))
-            logs = list(reversed(load_decision_logbook()))
-            tool_calls = list(reversed(load_tool_call_logs()))
-        finally:
-            reset_current_database_url(t_db)
-            reset_current_user_id(t_uid)
+        def _load_snapshot():
+            t_uid = set_current_user_id(tenant["user_id"])
+            t_db = set_current_database_url(tenant.get("database_url", ""))
+            try:
+                eps = list(reversed(load_all_episodes()))
+                obs = list(reversed(load_all_observations()))
+                cands = list(reversed(load_all_candidates()))
+                st = list(reversed(list_stable_memory(include_inactive=False)))
+                lgs = list(reversed(load_decision_logbook(limit=100)))
+                tcs = list(reversed(load_tool_call_logs(limit=150)))
+                return eps, obs, cands, st, lgs, tcs
+            finally:
+                reset_current_database_url(t_db)
+                reset_current_user_id(t_uid)
+
+        episodes, observations, candidates, stable, logs, tool_calls = await asyncio.to_thread(_load_snapshot)
 
         return JSONResponse({
             "user_id": tenant["user_id"],

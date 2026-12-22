@@ -22,35 +22,35 @@ _ATTRIBUTE_PATTERNS: list[tuple[str, re.Pattern]] = [
     (
         "budget",
         re.compile(
-            r"\b(budget|cost|price|pricing|spend|funding|salary|compensation|fee|rate)\b|[$€₹£]\s?\d+",
+            r"\b(budget|cost|price|pricing|spend|funding|salary|compensation|fee|hourly rate|day rate|billing rate|pay rate)\b|[$€₹£]\s?\d+",
             re.IGNORECASE,
         ),
     ),
     (
         "team",
         re.compile(
-            r"\b(team|teammate|member|participant|removed|joined|left|replaced|lead|owner|manager|assignee|partner)\b",
+            r"\b(team|teammate|teammates|member|members|participant|participants|removed|joined|left|replaced|team lead|tech lead|project lead|owner|manager|assignee|partner)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "stack",
         re.compile(
-            r"\b(stack|framework|database|backend|frontend|hosted|hosting|deploy|deployment|library|model|postgres|supabase|sqlite|react|fastapi|caddy|docker)\b",
+            r"\b(stack|framework|database|backend|frontend|hosted|hosting|deploy|deployment|library|postgres|supabase|sqlite|react|fastapi|caddy|docker)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "role",
         re.compile(
-            r"\b(role|title|position|responsibilities|works as|working as|job)\b",
+            r"\b(role|job title|job position|my position|their position|responsibilities|works as|working as|job)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "location",
         re.compile(
-            r"\b(location|based in|lives in|living in|city|office|timezone|relocated|moved to)\b",
+            r"\b(location|based in|lives in|living in|city|office|timezone|relocated|relocating)\b",
             re.IGNORECASE,
         ),
     ),
@@ -64,7 +64,7 @@ _ATTRIBUTE_PATTERNS: list[tuple[str, re.Pattern]] = [
     (
         "schedule",
         re.compile(
-            r"\b(schedule|meeting|standup|cadence|weekly|daily|monthly|window)\b",
+            r"\b(schedule|meeting|standup|cadence|weekly|daily|monthly|time window|maintenance window)\b",
             re.IGNORECASE,
         ),
     ),

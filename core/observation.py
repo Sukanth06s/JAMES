@@ -3,25 +3,45 @@ from storage.db import generate_id
 from core.attributes import infer_observation_attribute
 
 
-def _parse_dt(ts: str | None) -> datetime | None:
+def _parse_dt(ts: str | None) -> tuple[datetime | None, bool, bool]:
+    """Return (naive_dt, is_utc_aware, is_date_only)."""
     if not ts or not isinstance(ts, str):
-        return None
+        return None, False, False
     clean = ts.strip()
     if not clean:
-        return None
+        return None, False, False
+    if len(clean) == 10 and clean[4] == "-" and clean[7] == "-":
+        try:
+            dt = datetime.strptime(clean, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+            return dt, False, True
+        except ValueError:
+            pass
     try:
         dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
         if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-        return dt
+            return dt.astimezone(timezone.utc).replace(tzinfo=None), True, False
+        return dt, False, False
     except ValueError:
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
-            return datetime.strptime(clean, fmt)
+            dt = datetime.strptime(clean, fmt)
+            if fmt == "%Y-%m-%d":
+                dt = dt.replace(hour=23, minute=59, second=59)
+                return dt, False, True
+            return dt, False, False
         except ValueError:
             continue
-    return None
+    return None, False, False
+
+
+def _safe_confidence(val, default: float = 1.0) -> float:
+    if val is None:
+        return default
+    try:
+        return max(0.0, min(1.0, float(val)))
+    except (TypeError, ValueError):
+        return default
 
 
 def is_observation_eligible(obs: dict | None) -> bool:
@@ -35,16 +55,23 @@ def is_observation_eligible(obs: dict | None) -> bool:
 
 
 def is_observation_expired(obs: dict | None, now: datetime | None = None) -> bool:
-    """Return True when valid_until is set and already in the past (UTC/naive safe)."""
+    """Return True when valid_until is set and already in the past.
+
+    Date-only values (YYYY-MM-DD) remain valid through end of that day (23:59:59 local time).
+    Timezone-aware values (ending in Z/+00:00) compare against UTC.
+    """
     if not isinstance(obs, dict):
         return False
     meta = obs.get("metadata") or {}
     if not isinstance(meta, dict):
         return False
-    until_dt = _parse_dt(meta.get("valid_until"))
+    until_dt, is_utc, _ = _parse_dt(meta.get("valid_until"))
     if until_dt is None:
         return False
-    ref = now or datetime.utcnow()
+    if now is not None:
+        ref = now.astimezone(timezone.utc).replace(tzinfo=None) if (now.tzinfo is not None) else now
+    else:
+        ref = datetime.now(timezone.utc).replace(tzinfo=None) if is_utc else datetime.now()
     return until_dt < ref
 
 
@@ -71,7 +98,7 @@ def create_observation(t, d):
         "client": str(d.get("client") or d.get("source_model") or "").strip(),
         "surface": str(d.get("surface") or "").strip(),
         "idempotency_key": str(d.get("idempotency_key") or "").strip(),
-        "confidence": float(d.get("confidence", 1.0)),
+        "confidence": _safe_confidence(d.get("confidence", 1.0)),
         "attribute": attr,
         "source": str(d.get("source") or "user_stated").strip(),
         "status": str(d.get("status") or "active").strip(),

@@ -17,6 +17,7 @@ import os
 import queue
 import re
 import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 import numpy as np
@@ -47,8 +48,10 @@ _PROFILE_CACHE_LOCK = threading.Lock()
 _PROFILE_CACHE: "OrderedDict[str, tuple[int, dict]]" = OrderedDict()
 
 _PG_POOL_MAX_IDLE = 8
+_PG_MAX_DSNS = 32
+_PG_IDLE_TTL_SECONDS = 120.0
 _PG_POOL_MUTEX = threading.Lock()
-_PG_POOLS: dict[str, "queue.Queue"] = {}
+_PG_POOLS: "OrderedDict[str, queue.Queue]" = OrderedDict()
 
 
 def sanitize_user_id(raw_id: str | None) -> str:
@@ -133,12 +136,30 @@ def is_postgres_enabled() -> bool:
     return bool(_get_database_url())
 
 
+def _close_quietly(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def _get_pg_pool(dsn: str) -> "queue.Queue":
     with _PG_POOL_MUTEX:
         pool = _PG_POOLS.get(dsn)
-        if pool is None:
-            pool = queue.Queue(maxsize=_PG_POOL_MAX_IDLE)
-            _PG_POOLS[dsn] = pool
+        if pool is not None:
+            _PG_POOLS.move_to_end(dsn)
+            return pool
+        pool = queue.Queue(maxsize=_PG_POOL_MAX_IDLE)
+        _PG_POOLS[dsn] = pool
+        _PG_POOLS.move_to_end(dsn)
+        while len(_PG_POOLS) > _PG_MAX_DSNS:
+            _, evicted_pool = _PG_POOLS.popitem(last=False)
+            while True:
+                try:
+                    evicted_conn, _ = evicted_pool.get_nowait()
+                    _close_quietly(evicted_conn)
+                except queue.Empty:
+                    break
         return pool
 
 
@@ -150,25 +171,29 @@ def _open_pg_conn(dsn: str):
         prepare_threshold=None,
         autocommit=True,
         connect_timeout=8,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
     )
 
 
 @contextmanager
 def _get_pg_conn():
-    """Borrow a live pooled PostgreSQL connection (zero external pool dependency)."""
+    """Borrow a live pooled PostgreSQL connection with idle TTL eviction and DSN LRU cap."""
     dsn = _get_database_url()
     pool = _get_pg_pool(dsn)
+    now = time.monotonic()
     conn = None
     while True:
         try:
-            candidate = pool.get_nowait()
+            item = pool.get_nowait()
         except queue.Empty:
             break
-        if getattr(candidate, "closed", True) or getattr(candidate, "broken", False):
-            try:
-                candidate.close()
-            except Exception:
-                pass
+        candidate, last_used = item if isinstance(item, tuple) else (item, now)
+        is_stale = (now - last_used) > _PG_IDLE_TTL_SECONDS
+        if is_stale or getattr(candidate, "closed", True) or getattr(candidate, "broken", False):
+            _close_quietly(candidate)
             continue
         conn = candidate
         break
@@ -181,26 +206,17 @@ def _get_pg_conn():
         yield conn
     except Exception:
         failed = True
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _close_quietly(conn)
         raise
     finally:
         if not failed:
             if getattr(conn, "closed", True) or getattr(conn, "broken", False):
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                _close_quietly(conn)
             else:
                 try:
-                    pool.put_nowait(conn)
+                    pool.put_nowait((conn, time.monotonic()))
                 except queue.Full:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                    _close_quietly(conn)
 
 
 def _sanitize_db_error(err: Exception) -> str:
@@ -218,6 +234,83 @@ def ensure_pg_schema() -> tuple[bool, str | None]:
         return True, None
     try:
         with _get_pg_conn() as conn:
+            conn.execute("create extension if not exists vector;")
+            conn.execute(
+                """
+                create table if not exists observations (
+                    user_id text not null default 'default',
+                    id text not null,
+                    text text not null default '',
+                    timestamp text not null default '',
+                    topics jsonb not null default '[]'::jsonb,
+                    entities jsonb not null default '[]'::jsonb,
+                    intent text not null default '',
+                    metadata jsonb not null default '{}'::jsonb,
+                    embedding vector(384),
+                    primary key (user_id, id)
+                );
+                """
+            )
+            conn.execute("create index if not exists idx_observations_user_ts on observations (user_id, timestamp);")
+            conn.execute(
+                """
+                create table if not exists episodes (
+                    user_id text not null default 'default',
+                    episode_id text not null,
+                    title text not null default '',
+                    status text not null default 'active',
+                    topics jsonb not null default '[]'::jsonb,
+                    participants jsonb not null default '[]'::jsonb,
+                    related_observations jsonb not null default '[]'::jsonb,
+                    created_at text not null default '',
+                    last_updated text not null default '',
+                    metadata jsonb not null default '{}'::jsonb,
+                    primary key (user_id, episode_id)
+                );
+                """
+            )
+            conn.execute("create index if not exists idx_episodes_user_updated on episodes (user_id, last_updated);")
+            conn.execute(
+                """
+                create table if not exists candidates (
+                    user_id text not null default 'default',
+                    candidate_id text not null,
+                    title text not null default '',
+                    status text not null default 'candidate',
+                    topics jsonb not null default '[]'::jsonb,
+                    participants jsonb not null default '[]'::jsonb,
+                    summary text not null default '',
+                    related_observations jsonb not null default '[]'::jsonb,
+                    created_at text not null default '',
+                    last_updated text not null default '',
+                    primary key (user_id, candidate_id)
+                );
+                """
+            )
+            conn.execute("create index if not exists idx_candidates_user on candidates (user_id, last_updated);")
+            conn.execute(
+                """
+                create table if not exists decision_logbook (
+                    user_id text not null default 'default',
+                    log_id text not null,
+                    timestamp text not null default '',
+                    obs_id text,
+                    obs_text text not null default '',
+                    obs_topics jsonb not null default '[]'::jsonb,
+                    obs_entities jsonb not null default '[]'::jsonb,
+                    obs_intent text not null default '',
+                    decision text not null default '',
+                    target_id text,
+                    target_title text,
+                    final_score double precision,
+                    thresholds jsonb not null default '{}'::jsonb,
+                    reason text not null default '',
+                    episodes_evaluated jsonb not null default '[]'::jsonb,
+                    primary key (user_id, log_id)
+                );
+                """
+            )
+            conn.execute("create index if not exists idx_decision_logbook_user_ts on decision_logbook (user_id, timestamp desc);")
             conn.execute(
                 """
                 create table if not exists user_profiles (
@@ -262,6 +355,9 @@ def ensure_pg_schema() -> tuple[bool, str | None]:
                 );
                 """
             )
+            conn.execute("create index if not exists idx_query_timings_user_ts on query_timings (user_id, timestamp desc);")
+            _ensure_tool_call_logs_table(conn)
+            conn.execute("create index if not exists idx_tool_call_logs_user_ts on tool_call_logs (user_id, timestamp desc);")
         return True, None
     except Exception as e:
         return False, _sanitize_db_error(e)
@@ -348,7 +444,7 @@ def save_json(path: str, data):
         tmp_path = resolved + ".tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4)
+                json.dump(data, f, separators=(",", ":"))
             os.replace(tmp_path, resolved)
         except Exception as e:
             if os.path.exists(tmp_path):
@@ -824,12 +920,13 @@ def save_all_vectors(vectors_dict: dict):
             return
 
         uid = get_current_user_id()
+        params = [(_vec_to_pg(vec), uid, obs_id) for obs_id, vec in vectors_dict.items()]
         with _get_pg_conn() as conn:
-            for obs_id, vec in vectors_dict.items():
-                conn.execute(
+            with conn.cursor() as cur:
+                cur.executemany(
                     "UPDATE observations SET embedding = %s::vector "
                     "WHERE user_id = %s AND id = %s",
-                    (_vec_to_pg(vec), uid, obs_id),
+                    params,
                 )
         bump_tenant_revision()
 
@@ -898,22 +995,41 @@ def delete_observation(obs_id: str) -> bool:
 
         uid = get_current_user_id()
         with _get_pg_conn() as conn:
-            cur = conn.execute(
-                "DELETE FROM observations WHERE user_id = %s AND id = %s",
-                (uid, obs_id),
-            )
-            existed = (cur.rowcount or 0) > 0
-            for ep in load_all_episodes():
-                rel = ep.get("related_observations") or []
-                if obs_id in rel:
-                    ep["related_observations"] = [oid for oid in rel if oid != obs_id]
-                    update_episode(ep)
-            for c in load_all_candidates():
-                rel = c.get("related_observations") or []
-                if obs_id in rel:
-                    c["related_observations"] = [oid for oid in rel if oid != obs_id]
-                    update_candidate(c)
-        bump_tenant_revision()
+            with conn.transaction():
+                cur = conn.execute(
+                    "DELETE FROM observations WHERE user_id = %s AND id = %s",
+                    (uid, obs_id),
+                )
+                existed = (cur.rowcount or 0) > 0
+                if existed:
+                    ep_rows = conn.execute(
+                        "SELECT episode_id, related_observations FROM episodes WHERE user_id = %s",
+                        (uid,),
+                    ).fetchall()
+                    for ep_id, rel in ep_rows:
+                        rel_list = rel or []
+                        if obs_id in rel_list:
+                            new_rel = [oid for oid in rel_list if oid != obs_id]
+                            conn.execute(
+                                "UPDATE episodes SET related_observations = %s::jsonb "
+                                "WHERE user_id = %s AND episode_id = %s",
+                                (_json_param(new_rel), uid, ep_id),
+                            )
+                    cand_rows = conn.execute(
+                        "SELECT candidate_id, related_observations FROM candidates WHERE user_id = %s",
+                        (uid,),
+                    ).fetchall()
+                    for cand_id, rel in cand_rows:
+                        rel_list = rel or []
+                        if obs_id in rel_list:
+                            new_rel = [oid for oid in rel_list if oid != obs_id]
+                            conn.execute(
+                                "UPDATE candidates SET related_observations = %s::jsonb "
+                                "WHERE user_id = %s AND candidate_id = %s",
+                                (_json_param(new_rel), uid, cand_id),
+                            )
+        if existed:
+            bump_tenant_revision()
         return existed
 
 
@@ -969,14 +1085,24 @@ def load_decision_logbook(limit: int = None) -> list:
 
     uid = get_current_user_id()
     with _get_pg_conn() as conn:
-        rows = conn.execute(
-            "SELECT log_id, timestamp, obs_id, obs_text, obs_topics, obs_entities, "
-            "obs_intent, decision, target_id, target_title, final_score, thresholds, "
-            "reason, episodes_evaluated FROM decision_logbook WHERE user_id = %s "
-            "ORDER BY timestamp ASC, log_id ASC",
-            (uid,),
-        ).fetchall()
-        entries = [
+        if limit is not None and limit > 0:
+            rows = conn.execute(
+                "SELECT log_id, timestamp, obs_id, obs_text, obs_topics, obs_entities, "
+                "obs_intent, decision, target_id, target_title, final_score, thresholds, "
+                "reason, episodes_evaluated FROM decision_logbook WHERE user_id = %s "
+                "ORDER BY timestamp DESC, log_id DESC LIMIT %s",
+                (uid, int(limit)),
+            ).fetchall()
+            rows = list(reversed(rows))
+        else:
+            rows = conn.execute(
+                "SELECT log_id, timestamp, obs_id, obs_text, obs_topics, obs_entities, "
+                "obs_intent, decision, target_id, target_title, final_score, thresholds, "
+                "reason, episodes_evaluated FROM decision_logbook WHERE user_id = %s "
+                "ORDER BY timestamp ASC, log_id ASC",
+                (uid,),
+            ).fetchall()
+        return [
             {
                 "log_id": r[0],
                 "timestamp": r[1],
@@ -995,9 +1121,6 @@ def load_decision_logbook(limit: int = None) -> list:
             }
             for r in rows
         ]
-        if limit is not None and limit > 0:
-            return entries[-limit:]
-        return entries
 
 
 # ── Query Timings ────────────────────────────────────────────────────────────
@@ -1047,13 +1170,22 @@ def load_query_timings(limit: int = None) -> list:
 
     uid = get_current_user_id()
     with _get_pg_conn() as conn:
-        rows = conn.execute(
-            "SELECT timing_id, timestamp, query, obs_id, status, model_tier, "
-            "model_id, model_info, total_ms, breakdown FROM query_timings "
-            "WHERE user_id = %s ORDER BY timestamp ASC, timing_id ASC",
-            (uid,),
-        ).fetchall()
-        entries = [
+        if limit is not None and limit > 0:
+            rows = conn.execute(
+                "SELECT timing_id, timestamp, query, obs_id, status, model_tier, "
+                "model_id, model_info, total_ms, breakdown FROM query_timings "
+                "WHERE user_id = %s ORDER BY timestamp DESC, timing_id DESC LIMIT %s",
+                (uid, int(limit)),
+            ).fetchall()
+            rows = list(reversed(rows))
+        else:
+            rows = conn.execute(
+                "SELECT timing_id, timestamp, query, obs_id, status, model_tier, "
+                "model_id, model_info, total_ms, breakdown FROM query_timings "
+                "WHERE user_id = %s ORDER BY timestamp ASC, timing_id ASC",
+                (uid,),
+            ).fetchall()
+        return [
             {
                 "timing_id": r[0],
                 "timestamp": r[1],
@@ -1068,9 +1200,6 @@ def load_query_timings(limit: int = None) -> list:
             }
             for r in rows
         ]
-        if limit is not None and limit > 0:
-            return entries[-limit:]
-        return entries
 
 
 def _ensure_tool_call_logs_table(conn) -> None:
@@ -1200,12 +1329,12 @@ def clear_all_memory():
 
         uid = get_current_user_id()
         with _get_pg_conn() as conn:
-            for table in ("observations", "candidates", "episodes", "decision_logbook", "user_profiles"):
-                conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (uid,))
             _ensure_tool_call_logs_table(conn)
-            conn.execute("DELETE FROM tool_call_logs WHERE user_id = %s", (uid,))
-            conn.execute(
-                "DELETE FROM id_counters WHERE user_id = %s AND prefix <> 'time'",
-                (uid,),
-            )
+            with conn.transaction():
+                for table in ("observations", "candidates", "episodes", "decision_logbook", "user_profiles", "tool_call_logs"):
+                    conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (uid,))
+                conn.execute(
+                    "DELETE FROM id_counters WHERE user_id = %s AND prefix <> 'time'",
+                    (uid,),
+                )
         bump_tenant_revision()

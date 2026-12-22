@@ -19,6 +19,9 @@ create table if not exists observations (
 create index if not exists idx_observations_user_ts
     on observations (user_id, timestamp);
 
+create index if not exists idx_observations_embedding_hnsw
+    on observations using hnsw (embedding vector_cosine_ops);
+
 create table if not exists episodes (
     user_id text not null default 'default',
     episode_id text not null,
@@ -50,6 +53,9 @@ create table if not exists candidates (
     primary key (user_id, candidate_id)
 );
 
+create index if not exists idx_candidates_user_updated
+    on candidates (user_id, last_updated);
+
 create table if not exists decision_logbook (
     user_id text not null default 'default',
     log_id text not null,
@@ -69,6 +75,9 @@ create table if not exists decision_logbook (
     primary key (user_id, log_id)
 );
 
+create index if not exists idx_decision_logbook_user_ts
+    on decision_logbook (user_id, timestamp desc);
+
 create table if not exists query_timings (
     user_id text not null default 'default',
     timing_id text not null,
@@ -83,6 +92,9 @@ create table if not exists query_timings (
     breakdown jsonb not null default '{}'::jsonb,
     primary key (user_id, timing_id)
 );
+
+create index if not exists idx_query_timings_user_ts
+    on query_timings (user_id, timestamp desc);
 
 create table if not exists id_counters (
     user_id text not null default 'default',
@@ -115,3 +127,6 @@ create table if not exists tool_call_logs (
     status text not null default '',
     primary key (user_id, call_id)
 );
+
+create index if not exists idx_tool_call_logs_user_ts
+    on tool_call_logs (user_id, timestamp desc);
