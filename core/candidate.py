@@ -14,6 +14,7 @@ from core.episode import create_episode, update_episode_with_observation
 from core.observation import is_observation_eligible
 from core.utils import get_current_time
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
+from core.registry import get_active_aliases
 from core.retrieval import (
     token_jaccard_similarity,
     clean_str_list,
@@ -71,14 +72,19 @@ def calculate_score(
     w_entity: float = 0.20,
     w_topic: float = 0.10,
     disjoint_cap: float = CANDIDATE_DISJOINT_CAP,
+    aliases: dict | None = None,
+    obs_vec=None,
 ):
     obs_topics = clean_str_list(observation.get("topics"))
     obs_entities = clean_str_list(observation.get("entities"))
     obs_text = str(observation.get("text") or "")
     obs_time = _parse_ts(observation.get("timestamp", ""))
 
-    obs_repr = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
-    obs_vec = embed_text(obs_repr)
+    if obs_vec is None:
+        obs_repr = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
+        obs_vec = embed_text(obs_repr)
+
+    table = aliases if aliases is not None else get_active_aliases()
 
     cand_topics = clean_str_list(candidate.get("topics"))
     cand_participants = clean_str_list(candidate.get("participants"))
@@ -110,9 +116,9 @@ def calculate_score(
 
     dense_sim = max(meta_dense_sim, summary_dense_sim, member_dense_sim)
     entity_jaccard = token_jaccard_similarity(
-        obs_entities, cand_participants, ignore_generic_entities=True
+        obs_entities, cand_participants, ignore_generic_entities=True, aliases=table
     )
-    topic_jaccard = token_jaccard_similarity(obs_topics, cand_topics)
+    topic_jaccard = token_jaccard_similarity(obs_topics, cand_topics, aliases=table)
 
     # Re-normalize when obs_entities is empty so rush/minimal observations aren't penalized by 0.20
     if obs_entities:
@@ -131,7 +137,9 @@ def calculate_score(
     # instead of silently merging (e.g. Vijay/Suraj drones vs Sneha/Gouri drones, or shared-owner conflicts).
     narrative_sim = max(summary_dense_sim, member_dense_sim)
     obs_remove_entities = clean_str_list((observation.get("metadata") or {}).get("remove_entities"))
-    entity_conflict = has_conflicting_entities(obs_entities, cand_participants, ignore_generic_entities=True)
+    entity_conflict = has_conflicting_entities(
+        obs_entities, cand_participants, ignore_generic_entities=True, aliases=table
+    )
     if entity_conflict and not obs_remove_entities and narrative_sim < 0.58:
         score = min(score, disjoint_cap)
 
@@ -210,6 +218,9 @@ def evaluate_candidate_match(
 
     best_candidate = None
     best_score = 0.0
+    table = get_active_aliases()
+    obs_repr = f"{str(observation.get('text') or '')} {' '.join(clean_str_list(observation.get('topics')))} {' '.join(clean_str_list(observation.get('entities')))}".strip()
+    obs_vec = embed_text(obs_repr)
     for candidate in candidates:
         score = calculate_score(
             observation,
@@ -218,6 +229,8 @@ def evaluate_candidate_match(
             w_entity=w_entity,
             w_topic=w_topic,
             disjoint_cap=disjoint_cap,
+            aliases=table,
+            obs_vec=obs_vec,
         )
         if score > best_score:
             best_score = score
@@ -235,9 +248,12 @@ def evaluate_candidate_match(
 def find_matching_candidate(observation, candidates):
     best_candidate = None
     best_score = 0.0
+    table = get_active_aliases()
+    obs_repr = f"{str(observation.get('text') or '')} {' '.join(clean_str_list(observation.get('topics')))} {' '.join(clean_str_list(observation.get('entities')))}".strip()
+    obs_vec = embed_text(obs_repr)
 
     for candidate in candidates:
-        score = calculate_score(observation, candidate)
+        score = calculate_score(observation, candidate, aliases=table, obs_vec=obs_vec)
         if score > best_score:
             best_score = score
             best_candidate = candidate
@@ -292,8 +308,9 @@ def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool,
 
 # Promotes a candidate into a permanent episode once it accumulates enough coherent observations,
 # generating a concise title from its top topics.
-def promote_candidate(candidate):
-    observations = load_all_observations()
+def promote_candidate(candidate, observations: list | None = None):
+    if observations is None:
+        observations = load_all_observations()
     observation_ids = set(candidate.get("related_observations", []))
 
     candidate_observations = [
@@ -344,9 +361,25 @@ def prune_stale_candidates(max_age_days: int = 14) -> int:
 
 # Routes an observation through the candidate layer: matches an existing candidate or
 # creates a new one, and promotes it to an episode when MIN_OBSERVATIONS_FOR_EPISODE is reached.
-def process_observation(observation, force_new: bool = False):
-    candidates = load_all_candidates()
-    matching_candidate = None if force_new else find_matching_candidate(observation, candidates)
+def process_observation(
+    observation,
+    force_new: bool = False,
+    candidates: list | None = None,
+    pre_evaluated: dict | None = None,
+    observations: list | None = None,
+):
+    if force_new:
+        matching_candidate = None
+    elif pre_evaluated is not None:
+        matching_candidate = (
+            pre_evaluated.get("candidate")
+            if pre_evaluated.get("decision") == "matched"
+            else None
+        )
+    else:
+        if candidates is None:
+            candidates = load_all_candidates()
+        matching_candidate = find_matching_candidate(observation, candidates)
 
     if matching_candidate is None:
         candidate = create_candidate(observation)
@@ -359,7 +392,7 @@ def process_observation(observation, force_new: bool = False):
     candidate = update_candidate_with_observation(matching_candidate, observation)
 
     if len(candidate["related_observations"]) >= MIN_OBSERVATIONS_FOR_EPISODE:
-        episode = promote_candidate(candidate)
+        episode = promote_candidate(candidate, observations=observations)
         return {
             "status": "promoted",
             "candidate": None,

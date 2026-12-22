@@ -6,8 +6,20 @@ Maps common shorthand aliases to canonical tokens and supports per-tenant aliase
 persisted inside user_profiles["aliases"].
 """
 
+from collections import OrderedDict
+import threading
 from typing import Iterable
-from storage.db import load_user_profile, save_user_profile, tenant_lock
+from storage.db import (
+    get_tenant_revision,
+    get_vector_cache_key,
+    load_user_profile,
+    save_user_profile,
+    tenant_lock,
+)
+
+_MAX_CACHED_ALIAS_TENANTS = 64
+_ALIAS_CACHE_LOCK = threading.Lock()
+_ALIAS_CACHE: "OrderedDict[str, tuple[int, dict[str, str]]]" = OrderedDict()
 
 DEFAULT_ALIASES: dict[str, str] = {
     "k8s": "kubernetes",
@@ -28,6 +40,15 @@ DEFAULT_ALIASES: dict[str, str] = {
 
 
 def get_active_aliases() -> dict[str, str]:
+    key = get_vector_cache_key()
+    rev = get_tenant_revision(key)
+    with _ALIAS_CACHE_LOCK:
+        cached = _ALIAS_CACHE.get(key)
+        if cached is not None and cached[0] == rev:
+            _ALIAS_CACHE.move_to_end(key)
+            return cached[1]
+
+    fresh_rev = get_tenant_revision(key)
     merged = dict(DEFAULT_ALIASES)
     try:
         profile = load_user_profile() or {}
@@ -40,6 +61,11 @@ def get_active_aliases() -> dict[str, str]:
                     merged[ck] = cv
     except Exception:
         pass
+    with _ALIAS_CACHE_LOCK:
+        _ALIAS_CACHE[key] = (fresh_rev, merged)
+        _ALIAS_CACHE.move_to_end(key)
+        while len(_ALIAS_CACHE) > _MAX_CACHED_ALIAS_TENANTS:
+            _ALIAS_CACHE.popitem(last=False)
     return merged
 
 
@@ -51,8 +77,12 @@ def canonicalize_term(term: str, aliases: dict[str, str] | None = None) -> str:
     return table.get(clean, clean)
 
 
-def canonicalize_tokens(items: Iterable[str] | None, use_profile: bool = False) -> set[str]:
-    table = get_active_aliases() if use_profile else DEFAULT_ALIASES
+def canonicalize_tokens(
+    items: Iterable[str] | None,
+    use_profile: bool = False,
+    aliases: dict[str, str] | None = None,
+) -> set[str]:
+    table = aliases if aliases is not None else (get_active_aliases() if use_profile else DEFAULT_ALIASES)
     out: set[str] = set()
     for item in (items or []):
         clean = str(item or "").strip().lower()

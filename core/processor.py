@@ -102,6 +102,7 @@ def _supersede_conflicting_observations(
     remove_entities: list | None = None,
     attribute: str = "",
     intent: str = "",
+    all_obs: list[dict] | None = None,
 ) -> list[str]:
     if not container:
         return []
@@ -130,7 +131,8 @@ def _supersede_conflicting_observations(
     new_topics = {str(t).strip().lower() for t in (new_obs.get("topics") or []) if str(t).strip()}
     new_ents = {str(e).strip().lower() for e in (new_obs.get("entities") or []) if str(e).strip()}
 
-    all_obs = load_all_observations()
+    if all_obs is None:
+        all_obs = load_all_observations()
     superseded_ids: list[str] = []
     for obs in all_obs:
         oid = obs.get("id")
@@ -463,6 +465,8 @@ def process_input(
         observation_storage_ms = (time.perf_counter() - t2) * 1000.0
         print(f"[processor] Saved dense vector for {observation['id']} to vectors.npz")
 
+        all_obs_with_new = list(existing_observations) + [observation]
+
         # ── Step 4 & 5: 3-Zone Episode Matching & Candidate Layer ─────────
         t3 = time.perf_counter()
         matched_or_new_episode = None
@@ -500,6 +504,7 @@ def process_input(
                     remove_entities=extracted.get("remove_entities"),
                     attribute=extracted.get("attribute", ""),
                     intent=intent_norm,
+                    all_obs=all_obs_with_new,
                 )
                 matched_or_new_episode = matched
                 status = "matched"
@@ -556,7 +561,12 @@ def process_input(
                         f"(score={match_score}) - awaiting user confirmation"
                     )
                 else:
-                    cand_result = process_observation(observation)
+                    cand_result = process_observation(
+                        observation,
+                        candidates=candidates,
+                        pre_evaluated=cand_eval,
+                        observations=all_obs_with_new,
+                    )
                     status = cand_result["status"]  # "candidate" or "promoted"
                     candidate_obj = cand_result.get("candidate")
                     matched_or_new_episode = cand_result.get("episode")
@@ -566,6 +576,7 @@ def process_input(
                         remove_entities=extracted.get("remove_entities"),
                         attribute=extracted.get("attribute", ""),
                         intent=intent_norm,
+                        all_obs=all_obs_with_new,
                     )
                     if status == "promoted":
                         reason = (

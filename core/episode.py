@@ -14,6 +14,7 @@ from storage.db import (
 from core.observation import validate_observation
 from core.utils import get_current_time
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
+from core.registry import get_active_aliases
 from core.retrieval import (
     token_jaccard_similarity,
     clean_str_list,
@@ -242,6 +243,7 @@ def evaluate_episode_match(
 
     scored_pairs = []
     evaluations = []
+    aliases = get_active_aliases()
 
     for episode in episodes:
         ep_topics = clean_str_list(episode.get("topics"))
@@ -289,9 +291,9 @@ def evaluate_episode_match(
 
         dense_sim = max(meta_dense_sim, summary_dense_sim, member_dense_sim)
         entity_jaccard = token_jaccard_similarity(
-            obs_entities, ep_participants, ignore_generic_entities=True
+            obs_entities, ep_participants, ignore_generic_entities=True, aliases=aliases
         )
-        topic_jaccard = token_jaccard_similarity(obs_topics, ep_topics)
+        topic_jaccard = token_jaccard_similarity(obs_topics, ep_topics, aliases=aliases)
 
         # Re-normalize weights when obs_entities is empty (e.g. rush/minimal messages)
         # so missing entities don't artificially cap the score at 0.80.
@@ -323,7 +325,9 @@ def evaluate_episode_match(
         # New-entity & conflicting-team project isolation guard
         # (fixes WB-4, generic-adjective traps, and EDGE-02 shared-owner conflicting teams):
         narrative_sim = max(summary_dense_sim, member_dense_sim)
-        entity_conflict = has_conflicting_entities(obs_entities, ep_participants, ignore_generic_entities=True)
+        entity_conflict = has_conflicting_entities(
+            obs_entities, ep_participants, ignore_generic_entities=True, aliases=aliases
+        )
         if entity_conflict and not obs_remove_entities and narrative_sim < narrative_override:
             score = min(score, disjoint_cap)
 

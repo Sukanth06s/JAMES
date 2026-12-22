@@ -248,6 +248,7 @@ def james_recall(
             query_or_message=query,
             top_k_episodes=top_k_episodes,
             top_k_observations=top_k_observations,
+            prepared_query=pq,
         )
         stable_matches = retrieve_stable_memory(
             query_tokens=pq.get("tokens", set()),
