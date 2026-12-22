@@ -703,7 +703,7 @@ def remove_stable_memory_for_obs(obs_id: str) -> int:
             if obs_id in src_ids:
                 changed += 1
                 remaining = [oid for oid in src_ids if oid != obs_id]
-                if remaining or item.get("pinned"):
+                if remaining or item.get("evidence_tier") == "explicit_pin":
                     item["source_obs_ids"] = remaining
                     item["updated_at"] = now
                     new_facts.append(item)
