@@ -343,6 +343,10 @@ def evaluate_episode_match(
         if entity_jaccard == 0.0 and topic_jaccard == 0.0:
             score = min(score, 0.44)
 
+        # Require real semantic/topic correlation so additive bonuses alone never auto-link
+        if dense_sim < 0.28 and topic_jaccard < 0.25:
+            score = min(score, 0.45)
+
         obs_tok_topics = set().union(*(tokenize(t, aliases=aliases) for t in obs_topics)) if obs_topics else set()
         ep_tok_topics = set().union(*(tokenize(t, aliases=aliases) for t in ep_topics)) if ep_topics else set()
         obs_tok_ents = set().union(*(tokenize(e, aliases=aliases) for e in obs_entities)) if obs_entities else set()

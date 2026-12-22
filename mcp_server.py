@@ -254,6 +254,7 @@ def james_recall(
             query_tokens=pq.get("tokens", set()),
             query_vec=pq.get("vector"),
             top_k=4,
+            include_history=include_history,
         )
         formatted = format_retrieved_context_for_prompt(
             retrieved,
