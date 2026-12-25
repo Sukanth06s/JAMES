@@ -56,6 +56,21 @@ function App() {
       return 0.45;
     }
   });
+  const [environmentEnabled, setEnvironmentEnabled] = useState(() => {
+    try {
+      return localStorage.getItem("james_env_noise") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [focusMode, setFocusMode] = useState(() => {
+    try {
+      return localStorage.getItem("james_focus_mode") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [musicMenuOpen, setMusicMenuOpen] = useState(false);
   const [musicState, setMusicState] = useState("stopped");
   const [musicTrack, setMusicTrack] = useState(() => spideyGuitar.getTrackInfo());
   const [menuOpen, setMenuOpen] = useState(false);
@@ -86,6 +101,40 @@ function App() {
   useEffect(() => {
     spideyGuitar.setVolume(musicVolume);
   }, [musicVolume]);
+
+  useEffect(() => {
+    spideyGuitar.setEnvironmentEnabled(environmentEnabled);
+  }, [environmentEnabled]);
+
+  useEffect(() => {
+    spideyGuitar.setFocusMode(focusMode);
+  }, [focusMode]);
+
+  function toggleEnvironment() {
+    setEnvironmentEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("james_env_noise", String(next));
+      } catch {}
+      return next;
+    });
+  }
+
+  function toggleFocusMode() {
+    setFocusMode((prev) => {
+      const next = !prev;
+      if (next && !musicEnabled) {
+        setMusicEnabled(true);
+        try {
+          localStorage.setItem("james_spidey_music", "true");
+        } catch {}
+      }
+      try {
+        localStorage.setItem("james_focus_mode", String(next));
+      } catch {}
+      return next;
+    });
+  }
 
   function toggleTheme() {
     setTheme((prev) => {
@@ -144,6 +193,7 @@ function App() {
 
   function handleViewChange(view) {
     setMenuOpen(false);
+    setMusicMenuOpen(false);
     if (view === activeView) return;
     setActiveView(view);
     setTransitionKey((k) => k + 1);
@@ -181,13 +231,15 @@ function App() {
   }
 
   const isScreenLocked = activeView === "chat" || activeView === "visualiser" || activeView === "guide";
+  const showSpidey = marvelMode || focusMode;
 
   return (
     <div
-      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
+      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${focusMode ? "focus-mode-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
       data-theme={theme}
     >
         <PixelTrees theme={theme} />
+        {focusMode && <div className="focus-bg-scrim" aria-hidden="true" />}
 
         <DotMatrixTransition
             title={VIEW_TITLES[activeView] || "JAMES"}
@@ -201,7 +253,13 @@ function App() {
            ================================================= */}
         <div className="app-top-chrome">
             {/* Seated pixel Spider-Man rides cleanly with the sticky header/nav */}
-            <PixelSpidey enabled={marvelMode} theme={theme} musicEnabled={musicEnabled} />
+            <PixelSpidey
+                enabled={showSpidey}
+                theme={theme}
+                musicEnabled={musicEnabled}
+                focusMode={focusMode}
+                environmentEnabled={environmentEnabled}
+            />
 
             <header className="app-header">
 
@@ -240,46 +298,123 @@ function App() {
                         Marvel: {marvelMode ? "On" : "Off"}
                     </button>
 
-                    {marvelMode && (
-                        <div className={`music-control-pill ${musicEnabled ? "on" : ""}`}>
+                    <div className="header-menu-wrap">
+                        <div className={`music-control-pill ${musicEnabled && showSpidey ? "on" : ""} ${focusMode ? "focus" : ""}`}>
                             <button
                                 type="button"
                                 className="music-pill-toggle"
-                                onClick={toggleMusic}
+                                onClick={() => {
+                                    setMenuOpen(false);
+                                    setMusicMenuOpen((o) => !o);
+                                }}
                                 title={
-                                    musicEnabled
-                                        ? musicState === "blocked"
-                                            ? "Click anywhere or here to start Spidey's guitar melody"
-                                            : `Playing: ${musicTrack.title} (${musicTrack.index + 1}/${musicTrack.total}) + wind & chimney crackle — click Spidey to change song, or here to mute`
-                                        : "Play Spidey's smooth acoustic guitar melody"
+                                    focusMode
+                                        ? `Focus Mode · ${musicTrack.title} (${musicTrack.style})`
+                                        : musicEnabled
+                                        ? `Music · ${musicTrack.title} (${musicTrack.style})`
+                                        : "Open music & focus controls"
                                 }
-                                aria-pressed={musicEnabled}
+                                aria-expanded={musicMenuOpen}
                             >
-                                <span aria-hidden="true">{musicEnabled ? "\u266B" : "\u2715"}</span>
-                                {musicEnabled ? (musicState === "blocked" ? "Play" : "Music") : "Muted"}
+                                <span aria-hidden="true">{musicEnabled && showSpidey ? "\u266B" : "\u2715"}</span>
+                                {focusMode ? "Focus" : musicEnabled && showSpidey ? (musicState === "blocked" ? "Play" : "Music") : "Audio"}
+                                <span className="music-caret" aria-hidden="true">&#9662;</span>
                             </button>
-                            <input
-                                type="range"
-                                className="music-vol-slider"
-                                min="0"
-                                max="1"
-                                step="0.05"
-                                value={musicEnabled ? musicVolume : 0}
-                                onChange={(e) => handleVolumeChange(e.target.value)}
-                                aria-label="Guitar melody volume"
-                                title={`Guitar volume: ${Math.round((musicEnabled ? musicVolume : 0) * 100)}%`}
-                            />
-                            <span className="music-vol-pct">
-                                {Math.round((musicEnabled ? musicVolume : 0) * 100)}%
-                            </span>
+                            {showSpidey && (
+                                <>
+                                    <input
+                                        type="range"
+                                        className="music-vol-slider"
+                                        min="0"
+                                        max="1"
+                                        step="0.05"
+                                        value={musicEnabled ? musicVolume : 0}
+                                        onChange={(e) => handleVolumeChange(e.target.value)}
+                                        aria-label="Audio volume"
+                                        title={`Volume: ${Math.round((musicEnabled ? musicVolume : 0) * 100)}%`}
+                                    />
+                                    <span className="music-vol-pct">
+                                        {Math.round((musicEnabled ? musicVolume : 0) * 100)}%
+                                    </span>
+                                </>
+                            )}
                         </div>
-                    )}
+
+                        {musicMenuOpen && (
+                            <div className="header-popover music-popover">
+                                <div className="music-popover-track">
+                                    <div>
+                                        <span className="card-label">{focusMode ? "FOCUS TRACK" : "NOW PLAYING"}</span>
+                                        <div className="music-track-title">{musicTrack.title}</div>
+                                        <div className="music-track-style">{musicTrack.style}</div>
+                                    </div>
+                                    <div className="music-track-nav">
+                                        <button
+                                            type="button"
+                                            className="music-skip-btn"
+                                            onClick={() => spideyGuitar.prevTrack()}
+                                            title="Previous guitar track"
+                                        >
+                                            &#9664;
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="music-skip-btn"
+                                            onClick={() => spideyGuitar.nextTrack()}
+                                            title="Next guitar track"
+                                        >
+                                            &#9654;
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <button
+                                    type="button"
+                                    className="header-popover-item"
+                                    onClick={toggleMusic}
+                                >
+                                    <span>Guitar Music</span>
+                                    <span className={`mini-state ${musicEnabled ? "on" : ""}`}>
+                                        {musicEnabled ? "On" : "Off"}
+                                    </span>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="header-popover-item"
+                                    onClick={toggleEnvironment}
+                                    disabled={focusMode}
+                                    title={focusMode ? "Automatically muted during Focus Mode" : "Toggle wind gust whooshes and chimney crackle"}
+                                >
+                                    <span>Environment Noise</span>
+                                    <span className={`mini-state ${environmentEnabled && !focusMode ? "on" : ""}`}>
+                                        {focusMode ? "Off (Focus)" : environmentEnabled ? "On" : "Off"}
+                                    </span>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="header-popover-item focus-toggle-row"
+                                    onClick={toggleFocusMode}
+                                    title="Blur background, silence wind/fire, play focus guitar, and have Spidey cheer you on"
+                                >
+                                    <span>Focus Mode</span>
+                                    <span className={`mini-state ${focusMode ? "on focus" : ""}`}>
+                                        {focusMode ? "Active" : "Off"}
+                                    </span>
+                                </button>
+                            </div>
+                        )}
+                    </div>
 
                     <div className="header-menu-wrap">
                         <button
                             type="button"
                             className="pill-toggle-btn"
-                            onClick={() => setMenuOpen((o) => !o)}
+                            onClick={() => {
+                                setMusicMenuOpen(false);
+                                setMenuOpen((o) => !o);
+                            }}
                             title="More workspace controls"
                             aria-expanded={menuOpen}
                         >

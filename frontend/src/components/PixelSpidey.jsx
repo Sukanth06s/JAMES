@@ -114,14 +114,32 @@ function BuildingWindowOverlay({ mode = "right" }) {
 
 const WINDOW_MODES = ["off", "right", "full", "left", "off"];
 
+const FOCUS_CHEER_LINES = [
+    "You've got this!",
+    "Deep focus — one step at a time.",
+    "Friendly reminder: hydrate!",
+    "Lock in. I'll handle the guitar.",
+    "Making real progress right now.",
+    "Small wins stack up fast.",
+    "Eyes on the task — we're cooking.",
+    "Take a breath. You're doing great.",
+];
+
 // High-detail pixel Spider-Man v6 (116x136 crisp grid, rendered at 2x = 232x272)
 // with graph-paper-inspired head & eye lens, swinging legs, black-outlined pixel chimney smoke,
 // randomly toggling building window lights, pixel music notes, and smooth acoustic guitar melody.
-function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
+function PixelSpidey({
+    enabled = true,
+    theme = "light",
+    musicEnabled = true,
+    focusMode = false,
+    environmentEnabled = true,
+}) {
     const [strumBurst, setStrumBurst] = useState(0);
     const [navBottom, setNavBottom] = useState(120);
     const [windowMode, setWindowMode] = useState("right");
     const [trackToast, setTrackToast] = useState(null);
+    const [cheerIdx, setCheerIdx] = useState(0);
 
     useEffect(() => {
         if (!enabled) return;
@@ -182,7 +200,25 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
         };
     }, [enabled]);
 
-    // Start / stop rooftop guitar melody smoothly based on Marvel Mode & music toggle
+    // Rotate Spider-Man's encouraging cheer lines gently during Focus Mode
+    useEffect(() => {
+        if (!enabled || !focusMode) return;
+        const id = window.setInterval(() => {
+            setCheerIdx((prev) => (prev + 1) % FOCUS_CHEER_LINES.length);
+        }, 18000);
+        return () => window.clearInterval(id);
+    }, [enabled, focusMode]);
+
+    // Sync Focus Mode & Environment Noise into audio engine
+    useEffect(() => {
+        spideyGuitar.setEnvironmentEnabled(environmentEnabled);
+    }, [environmentEnabled]);
+
+    useEffect(() => {
+        spideyGuitar.setFocusMode(focusMode);
+    }, [focusMode]);
+
+    // Start / stop rooftop guitar melody smoothly based on enabled & music toggle
     useEffect(() => {
         if (enabled && musicEnabled) {
             spideyGuitar.start();
@@ -212,17 +248,26 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
 
     const handleStrum = () => {
         setStrumBurst((b) => b + 1);
+        if (focusMode) {
+            setCheerIdx((prev) => (prev + 1) % FOCUS_CHEER_LINES.length);
+        }
         if (musicEnabled) {
             const info = spideyGuitar.nextTrack();
-            setTrackToast(`${info.title} (${info.index + 1}/${info.total})`);
+            setTrackToast(`${info.title} · ${info.style}`);
         }
     };
 
+    const showSmoke = !focusMode;
+
     return (
         <div
-            className="pixel-spidey-corner"
+            className={`pixel-spidey-corner ${focusMode ? "focus-active" : ""}`}
             style={{ top: `${topPx}px` }}
-            title="Click Spidey to switch to the next rooftop guitar song!"
+            title={
+                focusMode
+                    ? "Focus Mode — click Spidey for the next focus track & encouragement!"
+                    : "Click Spidey to switch to the next guitar style!"
+            }
             onClick={handleStrum}
             role="button"
             tabIndex={0}
@@ -233,27 +278,35 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
                 }
             }}
         >
-            {trackToast && (
+            {trackToast ? (
                 <div className="spidey-track-toast" role="status" aria-live="polite">
                     &#9835; {trackToast}
                 </div>
-            )}
+            ) : focusMode ? (
+                <div className="spidey-cheer-bubble" key={cheerIdx} role="status" aria-live="polite">
+                    {FOCUS_CHEER_LINES[cheerIdx]}
+                </div>
+            ) : null}
             <div className={`pixel-spidey-seat ${strumBurst > 0 ? "strummed" : ""}`} key={strumBurst}>
                 <span className="spidey-sun-disk" aria-hidden="true" />
 
-                {/* Black-outlined pixelated rising chimney smoke puffs from chimney mouth */}
-                <span className="spidey-smoke s1" aria-hidden="true">
-                    <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={22} />
-                </span>
-                <span className="spidey-smoke s2" aria-hidden="true">
-                    <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={26} />
-                </span>
-                <span className="spidey-smoke s3" aria-hidden="true">
-                    <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={30} />
-                </span>
-                <span className="spidey-smoke s4" aria-hidden="true">
-                    <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={24} />
-                </span>
+                {/* Black-outlined pixelated rising chimney smoke puffs (paused in Focus Mode) */}
+                {showSmoke && (
+                    <>
+                        <span className="spidey-smoke s1" aria-hidden="true">
+                            <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={22} />
+                        </span>
+                        <span className="spidey-smoke s2" aria-hidden="true">
+                            <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={26} />
+                        </span>
+                        <span className="spidey-smoke s3" aria-hidden="true">
+                            <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={30} />
+                        </span>
+                        <span className="spidey-smoke s4" aria-hidden="true">
+                            <PixelSmokePuff fill={smokeFill} shade={smokeShade} outline={smokeOutline} size={24} />
+                        </span>
+                    </>
+                )}
 
                 {/* Crisp pixelated musical notes drifting up from guitar (muted fade when music is off) */}
                 {musicEnabled && (
