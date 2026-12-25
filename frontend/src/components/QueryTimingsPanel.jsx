@@ -19,6 +19,7 @@ function QueryTimingsPanel({ lastResult }) {
     const [loading, setLoading] = useState(true);
     const [clearing, setClearing] = useState(false);
     const [expandedId, setExpandedId] = useState(null);
+    const [showAllTimings, setShowAllTimings] = useState(false);
 
     useEffect(() => {
         loadTimings();
@@ -196,7 +197,7 @@ function QueryTimingsPanel({ lastResult }) {
                         <p>Send a message in Conversation to log its processing time.</p>
                     </div>
                 ) : (
-                    timings.map((item, idx) => {
+                    (showAllTimings ? timings : timings.slice(0, 4)).map((item, idx) => {
                         const rowKey = item.timing_id || `${item.timestamp}-${idx}`;
                         const isOpen = expandedId === rowKey;
                         const total = item.total_ms || 0;
@@ -285,6 +286,15 @@ function QueryTimingsPanel({ lastResult }) {
                             </div>
                         );
                     })
+                )}
+                {timings.length > 4 && (
+                    <button
+                        type="button"
+                        className="timings-more-btn"
+                        onClick={() => setShowAllTimings((v) => !v)}
+                    >
+                        {showAllTimings ? "Show fewer" : `Show all ${timings.length} queries`}
+                    </button>
                 )}
             </div>
 
