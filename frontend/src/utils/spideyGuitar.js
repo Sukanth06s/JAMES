@@ -132,7 +132,11 @@ class SpideyGuitarEngine {
         this.master = null;
         this.dryGain = null;
         this.wetGain = null;
+        this.ambienceGain = null;
         this.noiseBuffer = null;
+        this.pinkNoiseBuffer = null;
+        this.emberSource = null;
+        this.crackleTimerId = null;
         this.timerId = null;
         this.trackIdx = 0;
         this.stepIdx = 0;
@@ -231,11 +235,32 @@ class SpideyGuitarEngine {
             nd[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / noiseLen, 2.2);
         }
 
+        // 4-second looping soft pink/warm noise buffer for wind gusts & chimney ember bed
+        const pinkLen = ctx.sampleRate * 4;
+        const pinkBuf = ctx.createBuffer(1, pinkLen, ctx.sampleRate);
+        const pd = pinkBuf.getChannelData(0);
+        let b0 = 0;
+        let b1 = 0;
+        let b2 = 0;
+        for (let i = 0; i < pinkLen; i += 1) {
+            const white = Math.random() * 2 - 1;
+            b0 = 0.997 * b0 + white * 0.029;
+            b1 = 0.985 * b1 + white * 0.032;
+            b2 = 0.95 * b2 + white * 0.048;
+            pd[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + white * 0.14) * 1.4));
+        }
+
+        const ambienceGain = ctx.createGain();
+        ambienceGain.gain.value = 0.0001;
+        ambienceGain.connect(ctx.destination);
+
         this.ctx = ctx;
         this.master = master;
         this.dryGain = dry;
         this.wetGain = convolver;
+        this.ambienceGain = ambienceGain;
         this.noiseBuffer = noiseBuf;
+        this.pinkNoiseBuffer = pinkBuf;
         return ctx;
     }
 
@@ -308,7 +333,153 @@ class SpideyGuitarEngine {
             const now = this.ctx.currentTime;
             this.master.gain.cancelScheduledValues(now);
             this.master.gain.setTargetAtTime(Math.max(0.0001, clamped * 0.85), now, 0.045);
+            if (this.ambienceGain) {
+                this.ambienceGain.gain.cancelScheduledValues(now);
+                this.ambienceGain.gain.setTargetAtTime(Math.max(0.0001, clamped * 0.72), now, 0.06);
+            }
         }
+    }
+
+    // Cozy stereo rooftop chimney hearth: subtle low ember bed + random wood snaps/pops
+    startChimneyCrackle() {
+        const ctx = this.ctx;
+        if (!ctx || !this.ambienceGain || !this.pinkNoiseBuffer) return;
+
+        if (!this.emberSource) {
+            const src = ctx.createBufferSource();
+            src.buffer = this.pinkNoiseBuffer;
+            src.loop = true;
+
+            const lp = ctx.createBiquadFilter();
+            lp.type = "lowpass";
+            lp.frequency.value = 165;
+            lp.Q.value = 0.7;
+
+            const g = ctx.createGain();
+            g.gain.value = 0.055;
+
+            const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+            if (pan) pan.pan.value = -0.62; // matches chimney perched top-left!
+
+            src.connect(lp);
+            lp.connect(g);
+            if (pan) {
+                g.connect(pan);
+                pan.connect(this.ambienceGain);
+            } else {
+                g.connect(this.ambienceGain);
+            }
+            src.start();
+            this.emberSource = src;
+        }
+
+        if (!this.crackleTimerId) {
+            const schedulePop = () => {
+                if (!this.running || !this.ctx || this.ctx.state !== "running") return;
+                this.triggerFirePop();
+                const nextMs = 140 + Math.floor(Math.random() * 1150);
+                this.crackleTimerId = window.setTimeout(schedulePop, nextMs);
+            };
+            this.crackleTimerId = window.setTimeout(schedulePop, 260);
+        }
+    }
+
+    stopChimneyCrackle() {
+        if (this.crackleTimerId) {
+            window.clearTimeout(this.crackleTimerId);
+            this.crackleTimerId = null;
+        }
+    }
+
+    triggerFirePop() {
+        const ctx = this.ctx;
+        if (!ctx || !this.ambienceGain || !this.noiseBuffer) return;
+        const now = ctx.currentTime;
+        const count = Math.random() < 0.32 ? 2 : 1;
+
+        for (let i = 0; i < count; i += 1) {
+            const when = now + i * (0.018 + Math.random() * 0.045);
+            const isWarmPop = Math.random() < 0.35;
+
+            const src = ctx.createBufferSource();
+            src.buffer = this.noiseBuffer;
+
+            const filt = ctx.createBiquadFilter();
+            filt.type = isWarmPop ? "bandpass" : "highpass";
+            filt.frequency.value = isWarmPop ? 520 + Math.random() * 520 : 1900 + Math.random() * 2400;
+            filt.Q.value = isWarmPop ? 2.2 : 1.1;
+
+            const env = ctx.createGain();
+            const peak = isWarmPop ? 0.14 + Math.random() * 0.11 : 0.08 + Math.random() * 0.12;
+            const dur = isWarmPop ? 0.028 : 0.008 + Math.random() * 0.009;
+            env.gain.setValueAtTime(0.0001, when);
+            env.gain.linearRampToValueAtTime(peak, when + 0.0015);
+            env.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+
+            const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+            if (pan) pan.pan.value = -0.68 + Math.random() * 0.18;
+
+            src.connect(filt);
+            filt.connect(env);
+            if (pan) {
+                env.connect(pan);
+                pan.connect(this.ambienceGain);
+            } else {
+                env.connect(this.ambienceGain);
+            }
+            src.start(when);
+            src.stop(when + dur + 0.01);
+        }
+    }
+
+    // Airy stereo rolling breeze synced with each pixelated wind gust!
+    playWindGust(durationSec = 2.9, dir = 1) {
+        if (!this.running || !this.ctx || this.ctx.state !== "running" || !this.ambienceGain || !this.pinkNoiseBuffer) {
+            return;
+        }
+        const ctx = this.ctx;
+        const now = ctx.currentTime;
+        const dur = Math.max(1.8, Math.min(4.2, durationSec));
+
+        const src = ctx.createBufferSource();
+        src.buffer = this.pinkNoiseBuffer;
+        src.loop = true;
+
+        const bp = ctx.createBiquadFilter();
+        bp.type = "bandpass";
+        bp.Q.value = 1.9;
+        bp.frequency.setValueAtTime(210, now);
+        bp.frequency.exponentialRampToValueAtTime(540 + Math.random() * 140, now + dur * 0.42);
+        bp.frequency.exponentialRampToValueAtTime(195, now + dur);
+
+        const lp = ctx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.value = 1300;
+
+        const env = ctx.createGain();
+        env.gain.setValueAtTime(0.0001, now);
+        env.gain.linearRampToValueAtTime(0.24, now + dur * 0.28);
+        env.gain.linearRampToValueAtTime(0.16, now + dur * 0.58);
+        env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+        const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+        if (pan) {
+            pan.pan.setValueAtTime(dir >= 0 ? -0.68 : 0.68, now);
+            pan.pan.linearRampToValueAtTime(dir >= 0 ? 0.68 : -0.68, now + dur);
+        }
+
+        src.connect(bp);
+        bp.connect(lp);
+        lp.connect(env);
+        if (pan) {
+            env.connect(pan);
+            pan.connect(this.ambienceGain);
+        } else {
+            env.connect(this.ambienceGain);
+        }
+
+        src.start(now, Math.random() * 2.5);
+        src.stop(now + dur + 0.08);
     }
 
     getVolume() {
@@ -379,6 +550,11 @@ class SpideyGuitarEngine {
             this.master.gain.cancelScheduledValues(now);
             this.master.gain.setValueAtTime(Math.max(0.0001, this.master.gain.value), now);
             this.master.gain.linearRampToValueAtTime(Math.max(0.0001, this.volume * 0.85), now + 0.35);
+            if (this.ambienceGain) {
+                this.ambienceGain.gain.cancelScheduledValues(now);
+                this.ambienceGain.gain.setValueAtTime(Math.max(0.0001, this.ambienceGain.gain.value), now);
+                this.ambienceGain.gain.linearRampToValueAtTime(Math.max(0.0001, this.volume * 0.72), now + 0.45);
+            }
             if (this.nextNoteTime < now) {
                 this.nextNoteTime = now + 0.06;
             }
@@ -386,6 +562,7 @@ class SpideyGuitarEngine {
                 this.timerId = window.setInterval(() => this.schedule(), 85);
             }
             this.schedule();
+            this.startChimneyCrackle();
             this.setState("playing");
         } else if (this.running) {
             this.setState("blocked");
@@ -407,6 +584,7 @@ class SpideyGuitarEngine {
     stop() {
         this.running = false;
         this.detachUnlockListeners();
+        this.stopChimneyCrackle();
         if (this.timerId) {
             window.clearInterval(this.timerId);
             this.timerId = null;
@@ -416,6 +594,12 @@ class SpideyGuitarEngine {
             this.master.gain.cancelScheduledValues(now);
             this.master.gain.setValueAtTime(Math.max(0.0001, this.master.gain.value), now);
             this.master.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+        }
+        if (this.ctx && this.ambienceGain) {
+            const now = this.ctx.currentTime;
+            this.ambienceGain.gain.cancelScheduledValues(now);
+            this.ambienceGain.gain.setValueAtTime(Math.max(0.0001, this.ambienceGain.gain.value), now);
+            this.ambienceGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
         }
         this.setState("stopped");
     }

@@ -250,7 +250,7 @@ function App() {
                                     musicEnabled
                                         ? musicState === "blocked"
                                             ? "Click anywhere or here to start Spidey's guitar melody"
-                                            : `Playing: ${musicTrack.title} (${musicTrack.index + 1}/${musicTrack.total}) — click Spidey to change song, or here to mute`
+                                            : `Playing: ${musicTrack.title} (${musicTrack.index + 1}/${musicTrack.total}) + wind & chimney crackle — click Spidey to change song, or here to mute`
                                         : "Play Spidey's smooth acoustic guitar melody"
                                 }
                                 aria-pressed={musicEnabled}

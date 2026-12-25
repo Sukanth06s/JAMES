@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { spideyGuitar } from "../utils/spideyGuitar";
 
 function hexToRgb(hex) {
     const clean = hex.replace("#", "");
@@ -622,6 +623,7 @@ function PixelTrees({ theme = "light" }) {
                 { xOffset: -dir * Math.round(randRange(40, 110)), y: Math.round(bandY + randRange(36, 78)), steps: Math.floor(randRange(14, 24)), phase: 1.8, curl: Math.random() < 0.7, curlDir: -1 },
                 { xOffset: -dir * Math.round(randRange(10, 80)), y: Math.round(bandY - randRange(30, 68)), steps: Math.floor(randRange(12, 20)), phase: 3.4, curl: true, curlDir: 1 },
             ];
+            const gustMaxLife = (vw + 680) / 380;
             windGusts.push({
                 id: gustSeq++,
                 x: startX,
@@ -629,10 +631,12 @@ function PixelTrees({ theme = "light" }) {
                 speed: randRange(340, 520),
                 alpha: 0,
                 life: 0,
-                maxLife: (vw + 680) / 380,
+                maxLife: gustMaxLife,
                 wavePhase: Math.random() * Math.PI * 2,
                 ribbons,
             });
+            // Synced stereo breeze whoosh (respects mute toggle & volume slider)
+            spideyGuitar.playWindGust(Math.min(3.8, gustMaxLife * 0.85), dir);
         };
 
         const spawnBlossomPetal = () => {
