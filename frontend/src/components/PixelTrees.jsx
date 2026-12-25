@@ -178,15 +178,78 @@ function generateTreeBlueprint(kind, seed) {
     return { W, H, grid, leafMeta, leafCells };
 }
 
+function randRange(min, max) {
+    return min + Math.random() * (max - min);
+}
+
+function randomizeTreeDurations(t) {
+    t.bloomDur = randRange(3.2, 8.8);
+    t.aliveDur = randRange(11.0, 32.0);
+    t.fallDur = randRange(4.8, 10.5);
+    t.bareDur = randRange(1.6, 5.8);
+    t.ambientLeafTimer = randRange(1.2, 4.5);
+}
+
+function generateHangingBush(side, seed) {
+    const rng = mulberry32(seed);
+    const W = side === "left" ? 30 : 24;
+    const H = side === "left" ? 16 : 13;
+    const grid = Array.from({ length: H }, () => Array(W).fill("."));
+
+    // Dense rounded foliage hugs row 0 (tucked flush beneath .app-nav border)
+    const clusters =
+        side === "left"
+            ? [
+                  { x: 4, y: 1, rx: 6.5, ry: 5.5 },
+                  { x: 11, y: 0, rx: 6.0, ry: 4.2 },
+                  { x: 19, y: 0, rx: 5.5, ry: 3.1 },
+                  { x: 2, y: 6, rx: 4.0, ry: 3.8 },
+                  { x: 8, y: 4, rx: 4.2, ry: 3.2 },
+              ]
+            : [
+                  { x: 20, y: 1, rx: 6.0, ry: 5.0 },
+                  { x: 13, y: 0, rx: 5.6, ry: 3.8 },
+                  { x: 7, y: 0, rx: 4.5, ry: 2.6 },
+                  { x: 21, y: 6, rx: 3.5, ry: 3.4 },
+              ];
+
+    for (const c of clusters) {
+        drawLeafPuff(grid, W, H, c.x, c.y, c.rx, c.ry, rng);
+    }
+
+    // Delicate trailing pixel vines dangling unevenly below the bush clusters
+    const vines = side === "left" ? [2, 6, 11, 16, 22] : [19, 14, 9];
+    const vineCells = [];
+    for (const vx of vines) {
+        let startY = 0;
+        for (let y = H - 1; y >= 0; y--) {
+            if (grid[y][vx] !== ".") {
+                startY = y;
+                break;
+            }
+        }
+        const len = Math.floor(randRange(2, 6));
+        for (let k = 1; k <= len; k++) {
+            const vy = startY + k;
+            if (vy >= H) break;
+            const tone = k === len ? "3" : k % 2 === 0 ? "1" : "2";
+            grid[vy][vx] = tone;
+            vineCells.push({ x: vx, y: vy, depth: k, tone });
+        }
+    }
+
+    return { side, W, H, grid, vineCells, swaySeed: rng() * Math.PI * 2 };
+}
+
 function getGroundY(vh) {
     const footer = document.querySelector(".app-footer");
     if (footer) {
         const rect = footer.getBoundingClientRect();
-        if (rect.top > 120 && rect.top <= vh + 2) {
-            return Math.round(rect.top);
+        if (rect.top > 120) {
+            return Math.min(Math.round(rect.top), vh);
         }
     }
-    return vh - 38;
+    return vh;
 }
 
 function getNavBottom() {
@@ -216,31 +279,47 @@ function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
         ? Math.max(-Math.round(drawW * 0.04), 8)
         : Math.min(vw - drawW + Math.round(drawW * 0.04), vw - drawW - 10);
 
-    return {
+    // Pick an independent, staggered starting phase so both trees NEVER move in lockstep
+    const startOptions = isHero ? ["alive", "alive", "bloom"] : ["alive", "bloom", "fall"];
+    const startPhase = startOptions[Math.floor(Math.random() * startOptions.length)];
+    const tree = {
         kind,
         bp,
         px,
         leftX,
         groundY,
         seasonIdx,
-        // Start alive so the user immediately sees full lush grounded trees!
-        phase: "alive",
-        timer: isHero ? 4.0 : 0.0,
-        bloomDur: 4.0,
-        aliveDur: isHero ? 22.0 : 18.0,
-        fallDur: 7.5,
+        phase: startPhase,
+        timer: 0,
+        bloomDur: 5.0,
+        aliveDur: 18.0,
+        fallDur: 7.0,
         bareDur: 3.0,
-        ambientLeafTimer: isHero ? 1.8 : 2.8,
-        swaySeed: isHero ? 0.4 : 2.1,
+        ambientLeafTimer: 2.0,
+        swaySeed: Math.random() * Math.PI * 2,
         fallingLeaves: [],
         fallenPile: [],
     };
+    randomizeTreeDurations(tree);
+    if (startPhase === "alive") {
+        tree.timer = randRange(0, tree.aliveDur * 0.65);
+    } else if (startPhase === "bloom") {
+        tree.timer = randRange(tree.bloomDur * 0.25, tree.bloomDur * 0.72);
+    } else if (startPhase === "fall") {
+        tree.timer = randRange(0, tree.fallDur * 0.35);
+    }
+    return tree;
 }
 
 function resetLeavesForNextSeason(t) {
     t.seasonIdx = (t.seasonIdx + 1) % SEASON_PALETTES.length;
+    randomizeTreeDurations(t);
     for (const k of Object.keys(t.bp.leafMeta)) {
-        t.bp.leafMeta[k].dropped = false;
+        const lm = t.bp.leafMeta[k];
+        lm.dropped = false;
+        // Re-jitter bloom & fall order slightly every season so growth never repeats identically
+        lm.bloomOrder = Math.min(1, Math.max(0, lm.bloomOrder * 0.65 + Math.random() * 0.35));
+        lm.fallOrder = Math.min(1, Math.max(0, Math.random() * 0.85 + lm.fallOrder * 0.15));
     }
     t.fallenPile = [];
 }
@@ -285,6 +364,40 @@ function PixelTrees({ theme = "light" }) {
             createGroundedTree("hero", 0, 4201, vw, vh),
             createGroundedTree("companion", 1, 7733, vw, vh),
         ];
+
+        const topBushes = [
+            generateHangingBush("left", 1903),
+            generateHangingBush("right", 6029),
+        ];
+
+        let navBottomY = getNavBottom();
+        const navEl = document.querySelector(".app-nav");
+        const footerEl = document.querySelector(".app-footer");
+
+        const drawHangingBush = (bush, seasonIdx, nowSec) => {
+            const px = Math.max(4, Math.min(7, Math.floor(vw / 240)));
+            const season = SEASON_PALETTES[seasonIdx];
+            const palette = themeRef.current === "dark" ? season.dark : season.light;
+            const startX = bush.side === "left" ? -px : vw - bush.W * px + px;
+            const startY = navBottomY;
+
+            ctx.save();
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.46 : 0.54;
+            for (let y = 0; y < bush.H; y++) {
+                const row = bush.grid[y];
+                const sway =
+                    !prefersReduced && y >= 5
+                        ? Math.round(Math.sin(nowSec * 0.9 + bush.swaySeed + y * 0.25) * 0.65) * Math.max(1, Math.round(px * 0.2))
+                        : 0;
+                for (let x = 0; x < bush.W; x++) {
+                    const ch = row[x];
+                    if (ch === ".") continue;
+                    ctx.fillStyle = palette[ch] || palette[2];
+                    ctx.fillRect(Math.round(startX + x * px + sway), Math.round(startY + y * px), px, px);
+                }
+            }
+            ctx.restore();
+        };
 
         const spawnLeaf = (t, gx, gy, ch, windBias = 1) => {
             const sx = t.leftX + gx * t.px;
@@ -398,16 +511,28 @@ function PixelTrees({ theme = "light" }) {
             const nowSec = now / 1000;
 
             // Keep trees strictly grounded if footer height or viewport shifts
+            // Track nav & footer positions smoothly so bushes & trees stay glued during scroll
+            if (navEl) {
+                navBottomY = Math.max(0, Math.round(navEl.getBoundingClientRect().bottom));
+            }
+            const curGroundY = footerEl
+                ? Math.min(Math.round(footerEl.getBoundingClientRect().top), vh)
+                : vh;
+            for (const t of trees) {
+                t.groundY = Math.max(navBottomY + 180, curGroundY);
+            }
             layoutTimer += dt;
             if (layoutTimer > 0.35) {
                 layoutTimer = 0;
-                const gY = getGroundY(vh);
-                for (const t of trees) {
-                    t.groundY = gY;
-                }
             }
 
             ctx.clearRect(0, 0, vw, vh);
+
+            // Top corner hanging pixel bushes tucked cleanly under .app-nav border
+            if (vw >= 960) {
+                drawHangingBush(topBushes[0], trees[0].seasonIdx, nowSec);
+                drawHangingBush(topBushes[1], trees[1].seasonIdx, nowSec);
+            }
 
             // Only show grounded side trees when screen has breathing room
             if (vw >= 960) {
