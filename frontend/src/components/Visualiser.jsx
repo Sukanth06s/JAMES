@@ -23,12 +23,12 @@ const HEALTH_META_LIGHT = {
 };
 
 const HEALTH_META_DARK = {
-    healthy: { label: "Healthy", color: "#34d399", soft: "#123326", border: "#2c6d52" },
-    conflict: { label: "Conflict", color: "#f87171", soft: "#351719", border: "#7f1d1d" },
-    weak: { label: "Weak link", color: "#fbbf24", soft: "#332512", border: "#92400e" },
-    orphan: { label: "Unlinked / Stuck", color: "#94a3b8", soft: "#1e2a30", border: "#334155" },
-    superseded: { label: "Outdated", color: "#94a3b8", soft: "#192320", border: "#2e3d38" },
-    ineligible: { label: "Ignored", color: "#94a3b8", soft: "#192320", border: "#2e3d38" },
+    healthy: { label: "Healthy", color: "#34d399", soft: "#121815", border: "#275844" },
+    conflict: { label: "Conflict", color: "#f87171", soft: "#241214", border: "#7f1d1d" },
+    weak: { label: "Weak link", color: "#fbbf24", soft: "#241a0d", border: "#92400e" },
+    orphan: { label: "Unlinked / Stuck", color: "#a1a1aa", soft: "#19191c", border: "#323238" },
+    superseded: { label: "Outdated", color: "#a1a1aa", soft: "#141416", border: "#2a2a30" },
+    ineligible: { label: "Ignored", color: "#a1a1aa", soft: "#141416", border: "#2a2a30" },
 };
 
 const TYPE_LABELS = {
@@ -209,31 +209,31 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         () =>
             isDark
                 ? {
-                      gridDot: "#244035",
-                      epFill: "#12241d",
-                      epSelected: "#184433",
+                      gridDot: "#232328",
+                      epFill: "#0e0e10",
+                      epSelected: "#15261f",
                       epStroke: "#34d399",
-                      candFill: "#14221c",
-                      candSelected: "#3a2e16",
-                      candStroke: "#7d9689",
-                      stableFill: "#2a2212",
-                      stablePinnedFill: "#372b14",
-                      stableSelected: "#4d3816",
+                      candFill: "#111113",
+                      candSelected: "#2b2110",
+                      candStroke: "#71717a",
+                      stableFill: "#1c160b",
+                      stablePinnedFill: "#261d0d",
+                      stableSelected: "#3d2c12",
                       stableStroke: "#f59e0b",
                       stableText: "#fcd34d",
-                      obsFill: "#143025",
-                      obsConflictFill: "#351719",
-                      obsWeakFill: "#332512",
-                      obsOrphanFill: "#1d2930",
-                      obsSupFill: "#162020",
+                      obsFill: "#111814",
+                      obsConflictFill: "#241214",
+                      obsWeakFill: "#241a0d",
+                      obsOrphanFill: "#19191c",
+                      obsSupFill: "#131316",
                       selectedStroke: marvelMode ? "#fbbf24" : "#a7f3d0",
                       edgeDefault: "#3e6e59",
-                      edgeCand: "#526c60",
+                      edgeCand: "#52525b",
                       edgeRel: "#34d399",
-                      edgeSup: "#64748b",
+                      edgeSup: "#52525b",
                       edgeStable: "#f59e0b",
                       edgeSelected: marvelMode ? "#fbbf24" : "#a7f3d0",
-                      badgeBg: "#0c1512",
+                      badgeBg: "#000000",
                   }
                 : {
                       gridDot: "#d2cbb9",

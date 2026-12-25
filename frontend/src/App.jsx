@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import Chat from "./components/Chat";
 import SignalPanel from "./components/SignalPanel";
@@ -10,6 +10,7 @@ import Visualiser from "./components/Visualiser";
 import Tutorial from "./components/Tutorial";
 import QueryTimingsPanel from "./components/QueryTimingsPanel";
 import DotMatrixTransition from "./components/DotMatrixTransition";
+import { spideyGuitar } from "./utils/spideyGuitar";
 import { clearAllMemory } from "./services/api";
 
 import "./App.css";
@@ -40,6 +41,14 @@ function App() {
       return true;
     }
   });
+  const [musicEnabled, setMusicEnabled] = useState(() => {
+    try {
+      return localStorage.getItem("james_spidey_music") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [musicState, setMusicState] = useState("stopped");
   const [menuOpen, setMenuOpen] = useState(false);
   const [transitionsEnabled, setTransitionsEnabled] = useState(() => {
     try {
@@ -52,6 +61,14 @@ function App() {
   const [conversation, setConversation] = useState([]);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [memoryVersion, setMemoryVersion] = useState(0);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    return spideyGuitar.onStateChange(setMusicState);
+  }, []);
 
   function toggleTheme() {
     setTheme((prev) => {
@@ -68,6 +85,16 @@ function App() {
       const next = !prev;
       try {
         localStorage.setItem("james_marvel_mode", String(next));
+      } catch {}
+      return next;
+    });
+  }
+
+  function toggleMusic() {
+    setMusicEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("james_spidey_music", String(next));
       } catch {}
       return next;
     });
@@ -119,7 +146,7 @@ function App() {
         <PixelTrees theme={theme} />
 
         {/* Seated pixel Spider-Man perched on top-left nav ledge with legs hanging down */}
-        <PixelSpidey enabled={marvelMode} theme={theme} />
+        <PixelSpidey enabled={marvelMode} theme={theme} musicEnabled={musicEnabled} />
 
         <DotMatrixTransition
             title={VIEW_TITLES[activeView] || "JAMES"}
@@ -153,7 +180,7 @@ function App() {
                         type="button"
                         className={`pill-toggle-btn theme-btn ${theme === "dark" ? "on" : ""}`}
                         onClick={toggleTheme}
-                        title="Switch between Cream Light and Forest Dark themes"
+                        title="Switch between Cream Light and Pure Black Night themes"
                     >
                         <span aria-hidden="true">{theme === "dark" ? "\u263E" : "\u2600"}</span>
                         {theme === "dark" ? "Dark" : "Cream"}
@@ -168,6 +195,25 @@ function App() {
                         <span className="marvel-dot"></span>
                         Marvel: {marvelMode ? "On" : "Off"}
                     </button>
+
+                    {marvelMode && (
+                        <button
+                            type="button"
+                            className={`pill-toggle-btn music-btn ${musicEnabled ? "on" : ""}`}
+                            onClick={toggleMusic}
+                            title={
+                                musicEnabled
+                                    ? musicState === "blocked"
+                                        ? "Click anywhere or here to start Spidey's guitar melody"
+                                        : "Turn off Spidey's acoustic guitar melody"
+                                    : "Play Spidey's smooth acoustic guitar melody"
+                            }
+                            aria-pressed={musicEnabled}
+                        >
+                            <span aria-hidden="true">{musicEnabled ? "\u266B" : "\u2715"}</span>
+                            {musicEnabled ? (musicState === "blocked" ? "Play" : "Music: On") : "Music: Off"}
+                        </button>
+                    )}
 
                     <div className="header-menu-wrap">
                         <button

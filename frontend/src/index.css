@@ -18,6 +18,16 @@ body {
   color: #162b21;
 }
 
+html[data-theme="dark"] {
+  color-scheme: dark;
+  background: #000000;
+}
+
+html[data-theme="dark"] body {
+  background: #000000;
+  color: #f0eee9;
+}
+
 #root {
   width: 100%;
   min-height: 100vh;

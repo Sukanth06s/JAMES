@@ -38,36 +38,36 @@
 
 [data-theme="dark"] {
     color-scheme: dark;
-    --bg: #0c1512;
-    --surface: #12201b;
-    --surface-soft: #172922;
-    --surface-tint: #1d352c;
+    --bg: #000000;
+    --surface: #0b0b0c;
+    --surface-soft: #121214;
+    --surface-tint: #1b1b1e;
 
-    --border: #253d33;
-    --border-strong: #355446;
+    --border: #232327;
+    --border-strong: #34343a;
 
-    --text: #efe9dc;
-    --text-dark: #fbf7ee;
-    --text-muted: #a6b9ae;
-    --text-light: #7c9688;
+    --text: #f0eee9;
+    --text-dark: #ffffff;
+    --text-muted: #9a9aa2;
+    --text-light: #6e6e77;
 
     --primary: #2bb67e;
     --primary-dark: #34d399;
     --primary-deep: #a7f3d0;
-    --primary-soft: #123326;
-    --primary-tint: #1b4735;
+    --primary-soft: #121715;
+    --primary-tint: #18211d;
 
     --accent-sage: #34d399;
     --success: #4ade80;
-    --success-soft: #13311f;
+    --success-soft: #101914;
 
     --danger: #f87171;
-    --danger-soft: #311719;
+    --danger-soft: #261214;
 
     --marvel-accent: #f59e0b;
-    --marvel-soft: #33250f;
+    --marvel-soft: #1f1608;
 
-    --shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+    --shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
 }
 
 
@@ -768,7 +768,8 @@ textarea {
 .md-code-block {
     margin: 4px 0;
     padding: 11px 14px;
-    background: #0d2118;
+    background: #0d0d0f;
+    border: 1px solid #26262b;
     color: #e6f4ec;
     border-radius: 8px;
     overflow-x: auto;
@@ -3298,9 +3299,15 @@ textarea {
 }
 
 .pill-toggle-btn.theme-btn.on {
-    background: #1d352c;
-    border-color: #34d399;
-    color: #fbf7ee;
+    background: #141416;
+    border-color: #3a3a42;
+    color: #f5f5f5;
+}
+
+.pill-toggle-btn.music-btn.on {
+    background: var(--surface-soft);
+    border-color: var(--marvel-accent);
+    color: var(--marvel-accent);
 }
 
 .pill-toggle-btn.marvel-btn.on {
@@ -3445,7 +3452,7 @@ textarea {
     pointer-events: none;
     image-rendering: pixelated;
     image-rendering: crisp-edges;
-    transform-origin: 54% 48.5%;
+    transform-origin: 53.5% 48.5%;
     animation: spideyLegVibe 2.9s ease-in-out infinite;
 }
 
@@ -3494,10 +3501,31 @@ textarea {
     50% { transform: translateX(3px); }
 }
 
+.spidey-window-overlay {
+    position: absolute;
+    left: 20px;
+    top: 194px;
+    width: 28px;
+    height: 36px;
+    z-index: 3;
+    pointer-events: none;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    transition: filter 0.14s ease;
+}
+
+.spidey-window-overlay.lit {
+    filter: drop-shadow(0 0 6px rgba(252, 214, 118, 0.45));
+}
+
+.spidey-window-overlay.dark {
+    filter: none;
+}
+
 .spidey-smoke {
     position: absolute;
-    left: 10px;
-    top: 50px;
+    left: 8px;
+    top: 46px;
     z-index: 1;
     opacity: 0;
     pointer-events: none;
@@ -3505,16 +3533,16 @@ textarea {
     animation: spideySmokeRise 5.2s steps(12, end) infinite;
 }
 
-.spidey-smoke.s1 { animation-delay: 0s; left: 9px; }
-.spidey-smoke.s2 { animation-delay: 1.3s; left: 11px; }
-.spidey-smoke.s3 { animation-delay: 2.6s; left: 8px; }
-.spidey-smoke.s4 { animation-delay: 3.9s; left: 12px; }
+.spidey-smoke.s1 { animation-delay: 0s; left: 7px; }
+.spidey-smoke.s2 { animation-delay: 1.3s; left: 10px; }
+.spidey-smoke.s3 { animation-delay: 2.6s; left: 6px; }
+.spidey-smoke.s4 { animation-delay: 3.9s; left: 11px; }
 
 @keyframes spideySmokeRise {
-    0% { opacity: 0; transform: translate(0px, 6px) scale(0.55); }
-    18% { opacity: 0.72; }
-    55% { opacity: 0.45; transform: translate(14px, -24px) scale(1.0); }
-    100% { opacity: 0; transform: translate(32px, -54px) scale(1.32); }
+    0% { opacity: 0; transform: translate(0px, 6px) scale(0.6); }
+    16% { opacity: 0.92; }
+    58% { opacity: 0.65; transform: translate(14px, -24px) scale(1.02); }
+    100% { opacity: 0; transform: translate(32px, -54px) scale(1.28); }
 }
 
 .spidey-sun-disk {
@@ -4177,11 +4205,11 @@ textarea {
 }
 
 /* =========================================================
-   FULL-SITE DARK THEME OVERRIDES (CREAM INK ON DEEP PINE)
+   FULL-SITE DARK THEME OVERRIDES (PURE BLACK NIGHT MODE)
    ========================================================= */
 
 [data-theme="dark"] .dot-matrix-overlay {
-    background: rgba(12, 21, 18, 0.94);
+    background: rgba(0, 0, 0, 0.95);
 }
 
 [data-theme="dark"] .dot-matrix-bold-word {
@@ -4190,6 +4218,7 @@ textarea {
 }
 
 [data-theme="dark"] .nav-item.active {
+    background: #141416;
     border-color: #2f7d5d;
 }
 
@@ -4230,7 +4259,7 @@ textarea {
 [data-theme="dark"] .ollama-bar,
 [data-theme="dark"] .stable-item-card.inactive,
 [data-theme="dark"] .stable-item-reason {
-    background: #14241e;
+    background: #0f0f11;
     border-color: var(--border);
     color: var(--text);
 }
@@ -4248,8 +4277,8 @@ textarea {
 [data-theme="dark"] .voice-icon-btn.state-speaking,
 [data-theme="dark"] .stable-badge.category,
 [data-theme="dark"] .tut-tip-banner {
-    background: #123326;
-    border-color: #2c6d52;
+    background: #121815;
+    border-color: #275844;
     color: #a7f3d0;
 }
 
@@ -4258,7 +4287,7 @@ textarea {
 [data-theme="dark"] .vis-review-btn,
 [data-theme="dark"] .vis-confirm-box,
 [data-theme="dark"] .stable-badge.status-old {
-    background: #351719;
+    background: #241214;
     border-color: #7f1d1d;
     color: #fca5a5;
 }
@@ -4269,18 +4298,18 @@ textarea {
 [data-theme="dark"] .receipt-status.warn,
 [data-theme="dark"] .stable-badge.pinned,
 [data-theme="dark"] .vis-review-banner {
-    background: #332512;
+    background: #241a0d;
     border-color: #92400e;
     color: #fcd34d;
 }
 
 [data-theme="dark"] .stable-badge {
-    background: #243630;
-    color: #cbd5d1;
+    background: #1c1c20;
+    color: #d4d4d8;
 }
 
 [data-theme="dark"] .stable-badge.audn {
-    background: #172d4a;
+    background: #132238;
     color: #93c5fd;
 }
 
@@ -4298,15 +4327,15 @@ textarea {
 }
 
 [data-theme="dark"] .vis-node-count-sm {
-    fill: #e2e8f0;
+    fill: #e4e4e7;
 }
 
 [data-theme="dark"] .vis-node-label {
-    fill: #fbf7ee;
+    fill: #fafafa;
 }
 
 [data-theme="dark"] .vis-node-label.muted {
-    fill: #b6c7bd;
+    fill: #a1a1aa;
 }
 
 [data-theme="dark"] .vis-node-label.stable {
@@ -4314,47 +4343,47 @@ textarea {
 }
 
 [data-theme="dark"] .vis-obs-label {
-    fill: #cbd5d1;
+    fill: #d4d4d8;
 }
 
-[data-theme="dark"] .leg-ep { background: #12241d; border-color: #34d399; }
-[data-theme="dark"] .leg-cand { background: #14221c; border-color: #7d9689; }
-[data-theme="dark"] .leg-stable { background: #372b14; border-color: #f59e0b; }
-[data-theme="dark"] .leg-obs { background: #143025; border-color: #34d399; }
+[data-theme="dark"] .leg-ep { background: #0e0e10; border-color: #34d399; }
+[data-theme="dark"] .leg-cand { background: #101012; border-color: #71717a; }
+[data-theme="dark"] .leg-stable { background: #21190b; border-color: #f59e0b; }
+[data-theme="dark"] .leg-obs { background: #121815; border-color: #34d399; }
 
 [data-theme="dark"] .vis-tag {
-    background: #123326;
-    border-color: #2c6d52;
+    background: #121815;
+    border-color: #275844;
     color: #a7f3d0;
 }
 
 [data-theme="dark"] .vis-tag.removed {
-    background: #1c2824;
-    border-color: #364941;
-    color: #8fa399;
+    background: #161618;
+    border-color: #303036;
+    color: #9a9aa2;
 }
 
 [data-theme="dark"] .tut-step-chip.move {
-    background: #172d4a;
+    background: #132238;
     color: #93c5fd;
 }
 
 [data-theme="dark"] .system-status,
 [data-theme="dark"] .view-indicator {
-    background: #123326;
-    border-color: #2c6d52;
+    background: #121715;
+    border-color: #275844;
     color: #a7f3d0;
 }
 
 [data-theme="dark"] .memory-error {
-    background: #351719;
+    background: #241214;
     border-color: #7f1d1d;
     color: #fca5a5;
 }
 
 [data-theme="dark"] .vis-notice {
-    background: #123326;
-    border-color: #2c6d52;
+    background: #121715;
+    border-color: #275844;
     color: #a7f3d0;
 }
 
@@ -4370,12 +4399,13 @@ textarea {
 }
 
 [data-theme="dark"] .side-model-proof-card {
-    background: linear-gradient(180deg, #132820 0%, #101e19 100%);
-    border-color: #284b3c;
+    background: linear-gradient(180deg, #101012 0%, #080809 100%);
+    border-color: #26262b;
 }
 
 [data-theme="dark"] .md-inline-code {
-    background: #1b362b;
+    background: #18181b;
+    border-color: #2e2e34;
     color: #a7f3d0;
 }
 
@@ -4388,10 +4418,10 @@ textarea {
 
 [data-theme="dark"] .brand-badge {
     background: linear-gradient(135deg, #2bb67e 0%, #0b5b3d 100%);
-    color: #fbf7ee;
+    color: #ffffff;
 }
 
 [data-theme="dark"] .vis-tooltip {
-    background: rgba(6, 12, 10, 0.96);
-    border: 1px solid #2b4a3c;
+    background: rgba(5, 5, 6, 0.96);
+    border: 1px solid #2c2c32;
 }
