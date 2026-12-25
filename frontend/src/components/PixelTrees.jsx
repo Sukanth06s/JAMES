@@ -62,15 +62,15 @@ function drawLeafPuff(grid, W, H, cx, cy, rx, ry, rng) {
             const nx = (x - cx) / rx;
             const ny = (y - cy) / ry;
             const dist = nx * nx + ny * ny;
-            if (dist > 1.0 + (rng() - 0.5) * 0.28) continue;
-            // Subtle organic edge breaks so silhouettes look hand-pixelated & airy
-            if (dist > 0.78 && rng() < 0.22) continue;
+            if (dist > 1.04 + (rng() - 0.5) * 0.22) continue;
+            // Gentle edge breaks strictly on outer rim so interiors stay lush & dense
+            if (dist > 0.88 && rng() < 0.12) continue;
 
             // Directional top-left sunlit shading into strictly 3 tones (1 shadow, 2 mid, 3 highlight)
-            const shade = nx * 0.35 + ny * 0.65 + (rng() - 0.5) * 0.22;
+            const shade = nx * 0.35 + ny * 0.65 + (rng() - 0.5) * 0.2;
             const existing = grid[y][x];
-            // Let inner lower branches peek softly beneath the foliage
-            if (existing === "B" && shade > 0.15 && rng() < 0.55) continue;
+            // Let just a hint of inner branch bark peek beneath shaded lower foliage
+            if (existing === "B" && shade > 0.28 && rng() < 0.38) continue;
 
             const tone = shade < -0.22 ? "3" : shade < 0.24 ? "2" : "1";
             // Brighter tones overwrite darker shadows naturally for layered depth
@@ -127,30 +127,33 @@ function generateTreeBlueprint(kind, seed) {
         // Lower-right dramatic bough
         drawPixelLine(grid, W, H, midX + 2, midY - 5, 32, 27, 1.1, 0.6, "B");
 
-        // Lush layered canopy puffs following branch tips
+        // Lush, dense layered canopy puffs following branch tips
         puffs.push(
-            { x: 18, y: 9, rx: 10.5, ry: 7.0 },
-            { x: 29, y: 12, rx: 11.0, ry: 7.5 },
-            { x: 42, y: 16, rx: 9.5, ry: 6.2 },
-            { x: 10, y: 16, rx: 8.5, ry: 6.2 },
-            { x: 21, y: 19, rx: 9.0, ry: 5.8 },
-            { x: 32, y: 24, rx: 8.2, ry: 5.0 },
-            { x: 8, y: 24, rx: 6.5, ry: 4.5 },
-            { x: 38, y: 21, rx: 6.8, ry: 4.4 }
+            { x: 18, y: 8, rx: 12.2, ry: 8.0 },
+            { x: 29, y: 11, rx: 12.6, ry: 8.4 },
+            { x: 42, y: 15, rx: 11.2, ry: 7.4 },
+            { x: 10, y: 15, rx: 10.2, ry: 7.2 },
+            { x: 22, y: 18, rx: 11.2, ry: 7.0 },
+            { x: 33, y: 23, rx: 9.8, ry: 6.2 },
+            { x: 8, y: 23, rx: 8.2, ry: 5.6 },
+            { x: 39, y: 20, rx: 8.6, ry: 5.6 },
+            { x: 27, y: 15, rx: 9.5, ry: 6.5 },
+            { x: 15, y: 13, rx: 9.2, ry: 6.2 }
         );
     } else {
-        // Companion tree on the right — smaller, balanced, leaning subtly left
-        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 10, 12, 1.2, 0.65, "B");
-        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 21, 9, 1.2, 0.65, "B");
-        drawPixelLine(grid, W, H, midX, midY - 4, 27, 15, 0.95, 0.55, "B");
-        drawPixelLine(grid, W, H, trunkTopX - 1, trunkTopY + 1, 7, 17, 0.85, 0.5, "B");
+        // Companion tree on the right — fuller, balanced, leaning subtly left
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 10, 12, 1.3, 0.7, "B");
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 21, 9, 1.3, 0.7, "B");
+        drawPixelLine(grid, W, H, midX, midY - 4, 27, 15, 1.0, 0.6, "B");
+        drawPixelLine(grid, W, H, trunkTopX - 1, trunkTopY + 1, 7, 17, 0.9, 0.55, "B");
 
         puffs.push(
-            { x: 19, y: 8, rx: 8.0, ry: 5.6 },
-            { x: 10, y: 11, rx: 7.6, ry: 5.2 },
-            { x: 26, y: 14, rx: 6.8, ry: 4.8 },
-            { x: 16, y: 15, rx: 6.8, ry: 4.4 },
-            { x: 8, y: 16, rx: 5.2, ry: 3.8 }
+            { x: 19, y: 7, rx: 9.4, ry: 6.4 },
+            { x: 10, y: 10, rx: 9.0, ry: 6.2 },
+            { x: 26, y: 13, rx: 8.4, ry: 5.8 },
+            { x: 17, y: 14, rx: 8.6, ry: 5.4 },
+            { x: 8, y: 16, rx: 6.8, ry: 4.8 },
+            { x: 22, y: 11, rx: 7.2, ry: 5.2 }
         );
     }
 
@@ -192,25 +195,31 @@ function randomizeTreeDurations(t) {
 
 function generateHangingBush(side, seed) {
     const rng = mulberry32(seed);
-    const W = side === "left" ? 30 : 24;
-    const H = side === "left" ? 16 : 13;
+    const W = side === "left" ? 48 : 44;
+    const H = side === "left" ? 22 : 19;
     const grid = Array.from({ length: H }, () => Array(W).fill("."));
 
-    // Dense rounded foliage hugs row 0 (tucked flush beneath .app-nav border)
+    // Rich, cascading canopy clusters tucked flush beneath .app-nav border
     const clusters =
         side === "left"
             ? [
-                  { x: 4, y: 1, rx: 6.5, ry: 5.5 },
-                  { x: 11, y: 0, rx: 6.0, ry: 4.2 },
-                  { x: 19, y: 0, rx: 5.5, ry: 3.1 },
-                  { x: 2, y: 6, rx: 4.0, ry: 3.8 },
-                  { x: 8, y: 4, rx: 4.2, ry: 3.2 },
+                  { x: 5, y: 2, rx: 8.2, ry: 7.2 },
+                  { x: 14, y: 0, rx: 8.5, ry: 5.6 },
+                  { x: 24, y: 0, rx: 8.2, ry: 4.4 },
+                  { x: 35, y: 0, rx: 7.6, ry: 3.4 },
+                  { x: 42, y: 0, rx: 5.0, ry: 2.3 },
+                  { x: 3, y: 8, rx: 5.4, ry: 5.0 },
+                  { x: 11, y: 5, rx: 5.8, ry: 4.2 },
+                  { x: 21, y: 3, rx: 5.2, ry: 3.2 },
               ]
             : [
-                  { x: 20, y: 1, rx: 6.0, ry: 5.0 },
-                  { x: 13, y: 0, rx: 5.6, ry: 3.8 },
-                  { x: 7, y: 0, rx: 4.5, ry: 2.6 },
-                  { x: 21, y: 6, rx: 3.5, ry: 3.4 },
+                  { x: 38, y: 2, rx: 7.8, ry: 6.8 },
+                  { x: 29, y: 0, rx: 8.0, ry: 5.2 },
+                  { x: 19, y: 0, rx: 7.4, ry: 4.0 },
+                  { x: 10, y: 0, rx: 6.8, ry: 3.0 },
+                  { x: 4, y: 0, rx: 4.4, ry: 2.1 },
+                  { x: 40, y: 8, rx: 4.8, ry: 4.6 },
+                  { x: 32, y: 5, rx: 5.2, ry: 3.8 },
               ];
 
     for (const c of clusters) {
@@ -218,7 +227,7 @@ function generateHangingBush(side, seed) {
     }
 
     // Delicate trailing pixel vines dangling unevenly below the bush clusters
-    const vines = side === "left" ? [2, 6, 11, 16, 22] : [19, 14, 9];
+    const vines = side === "left" ? [3, 8, 13, 19, 25, 31, 37, 43] : [40, 35, 29, 23, 17, 11, 6];
     const vineCells = [];
     for (const vx of vines) {
         let startY = 0;
@@ -228,7 +237,7 @@ function generateHangingBush(side, seed) {
                 break;
             }
         }
-        const len = Math.floor(randRange(2, 6));
+        const len = Math.floor(randRange(3, 8));
         for (let k = 1; k <= len; k++) {
             const vy = startY + k;
             if (vy >= H) break;
@@ -270,8 +279,8 @@ function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
     const isHero = kind === "hero";
     // Crisp pixel scale fitted proportionally to viewport height so trunk sits on ground
     // and crown stays comfortably below the top nav bar (zero weird cutoffs!)
-    const targetH = isHero ? availH * 0.78 : availH * 0.50;
-    const px = Math.max(4, Math.min(isHero ? 9 : 7, Math.floor(targetH / bp.H)));
+    const targetH = isHero ? availH * 0.92 : availH * 0.68;
+    const px = Math.max(5, Math.min(isHero ? 11 : 9, Math.floor(targetH / bp.H)));
 
     // Position tightly anchored at the bottom-left / bottom-right corners
     const drawW = bp.W * px;
@@ -375,14 +384,14 @@ function PixelTrees({ theme = "light" }) {
         const footerEl = document.querySelector(".app-footer");
 
         const drawHangingBush = (bush, seasonIdx, nowSec) => {
-            const px = Math.max(4, Math.min(7, Math.floor(vw / 240)));
+            const px = Math.max(5, Math.min(8, Math.floor(vw / 195)));
             const season = SEASON_PALETTES[seasonIdx];
             const palette = themeRef.current === "dark" ? season.dark : season.light;
             const startX = bush.side === "left" ? -px : vw - bush.W * px + px;
             const startY = navBottomY;
 
             ctx.save();
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.46 : 0.54;
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.54 : 0.62;
             for (let y = 0; y < bush.H; y++) {
                 const row = bush.grid[y];
                 const sway =
