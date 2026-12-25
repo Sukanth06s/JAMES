@@ -3433,9 +3433,29 @@ textarea {
     animation: spideyHop 0.34s ease;
 }
 
+.pixel-spidey-legs {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 2;
+    display: block;
+    width: 232px;
+    height: 272px;
+    opacity: 0.9;
+    pointer-events: none;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    transform-origin: 54% 48.5%;
+    animation: spideyLegVibe 2.9s ease-in-out infinite;
+}
+
+[data-theme="dark"] .pixel-spidey-legs {
+    opacity: 0.95;
+}
+
 .pixel-spidey-img {
     position: relative;
-    z-index: 2;
+    z-index: 3;
     display: block;
     width: 232px;
     height: 272px;
@@ -3462,9 +3482,39 @@ textarea {
     animation: spideyCloudDrift 9s ease-in-out infinite;
 }
 
+@keyframes spideyLegVibe {
+    0%, 100% { transform: rotate(-1.5deg); }
+    25% { transform: rotate(2.4deg); }
+    50% { transform: rotate(-0.8deg); }
+    75% { transform: rotate(2.8deg); }
+}
+
 @keyframes spideyCloudDrift {
     0%, 100% { transform: translateX(0px); }
     50% { transform: translateX(3px); }
+}
+
+.spidey-smoke {
+    position: absolute;
+    left: 10px;
+    top: 50px;
+    z-index: 1;
+    opacity: 0;
+    pointer-events: none;
+    line-height: 0;
+    animation: spideySmokeRise 5.2s steps(12, end) infinite;
+}
+
+.spidey-smoke.s1 { animation-delay: 0s; left: 9px; }
+.spidey-smoke.s2 { animation-delay: 1.3s; left: 11px; }
+.spidey-smoke.s3 { animation-delay: 2.6s; left: 8px; }
+.spidey-smoke.s4 { animation-delay: 3.9s; left: 12px; }
+
+@keyframes spideySmokeRise {
+    0% { opacity: 0; transform: translate(0px, 6px) scale(0.55); }
+    18% { opacity: 0.72; }
+    55% { opacity: 0.45; transform: translate(14px, -24px) scale(1.0); }
+    100% { opacity: 0; transform: translate(32px, -54px) scale(1.32); }
 }
 
 .spidey-sun-disk {
@@ -3495,20 +3545,19 @@ textarea {
     );
 }
 
-.spidey-note {
+.spidey-px-note {
     position: absolute;
-    z-index: 3;
-    font-size: 14px;
-    font-weight: 800;
-    color: var(--marvel-accent);
+    z-index: 5;
     opacity: 0;
     pointer-events: none;
-    animation: spideyNoteFloat 3.6s ease-out infinite;
+    line-height: 0;
+    image-rendering: pixelated;
+    animation: spideyNoteFloat 3.6s steps(14, end) infinite;
 }
 
-.spidey-note.n1 { left: 162px; top: 68px; animation-delay: 0s; }
-.spidey-note.n2 { left: 184px; top: 52px; animation-delay: 1.2s; font-size: 16px; }
-.spidey-note.n3 { left: 152px; top: 82px; animation-delay: 2.4s; }
+.spidey-px-note.n1 { left: 162px; top: 72px; animation-delay: 0s; }
+.spidey-px-note.n2 { left: 184px; top: 56px; animation-delay: 1.2s; }
+.spidey-px-note.n3 { left: 152px; top: 86px; animation-delay: 2.4s; }
 
 @keyframes spideyHop {
     0%, 100% { transform: translateY(0px); }
@@ -3516,9 +3565,9 @@ textarea {
 }
 
 @keyframes spideyNoteFloat {
-    0% { opacity: 0; transform: translate(0, 6px) scale(0.8); }
-    20% { opacity: 0.92; }
-    100% { opacity: 0; transform: translate(20px, -28px) scale(1.08); }
+    0% { opacity: 0; transform: translate(0, 6px) scale(0.9); }
+    20% { opacity: 0.95; }
+    100% { opacity: 0; transform: translate(22px, -30px) scale(1.1); }
 }
 
 @media (max-width: 1380px) {
@@ -3536,8 +3585,10 @@ textarea {
 
 @media (prefers-reduced-motion: reduce) {
     .pixel-spidey-seat,
+    .pixel-spidey-legs,
     .pixel-spidey-cloud,
-    .spidey-note,
+    .spidey-smoke,
+    .spidey-px-note,
     .vis-pulse-ring {
         animation: none !important;
     }
