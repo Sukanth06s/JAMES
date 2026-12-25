@@ -5004,16 +5004,25 @@ textarea {
 
 .header-inner {
     width: 100%;
-    max-width: min(1320px, 94vw);
+    max-width: min(1360px, 96vw);
     margin: 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 10px;
     height: 100%;
+    flex-wrap: nowrap;
 }
 
-/* Shared exact left & right edges across every view + footer */
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+}
+
+/* Shared exact left & right edges across every view + footer — guarantees clean side gutters for Spidey! */
 .page-header,
 .chat-workspace-grid,
 .signals-view,
@@ -5023,11 +5032,39 @@ textarea {
 .tut-view,
 .footer-inner {
     width: 100%;
-    max-width: min(1320px, 94vw);
+    max-width: min(1260px, calc(100vw - 260px));
     margin-left: auto;
     margin-right: auto;
     padding-left: 0;
     padding-right: 0;
+}
+
+@media (max-width: 1199px) {
+    .header-inner,
+    .page-header,
+    .chat-workspace-grid,
+    .signals-view,
+    .episode-view,
+    .memory-view,
+    .vis-view,
+    .tut-view,
+    .footer-inner {
+        max-width: 94vw;
+    }
+}
+
+@media (min-width: 1600px) {
+    .header-inner,
+    .page-header,
+    .chat-workspace-grid,
+    .signals-view,
+    .episode-view,
+    .memory-view,
+    .vis-view,
+    .tut-view,
+    .footer-inner {
+        max-width: min(1260px, calc(100vw - 380px));
+    }
 }
 
 .chat-workspace-grid {
@@ -5071,8 +5108,8 @@ textarea {
 }
 
 .header-nav-inline .nav-item {
-    padding: 6px 11px;
-    font-size: 12.5px;
+    padding: 5px 9px;
+    font-size: 12px;
     border-radius: 8px;
     white-space: nowrap;
 }
@@ -5173,6 +5210,7 @@ textarea {
     font-size: 11.5px;
     font-weight: 600;
     color: var(--text-muted);
+    white-space: nowrap;
 }
 
 .music-pop-vol-row .music-vol-slider {
@@ -5597,60 +5635,92 @@ textarea {
     line-height: 1.45;
 }
 
+.mem-detail-surface {
+    border: none;
+    background: var(--surface);
+    padding: 14px 20px;
+    gap: 10px;
+}
+
+.mem-summary-plain {
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: 9px;
+    background: var(--surface-soft);
+    font-size: 12.5px;
+    line-height: 1.42;
+    color: var(--text-dark);
+}
+
+.mem-meta-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 8px 16px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+}
+
 .mem-timeline-wrap {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 10px;
 }
 
 .mem-day-heading {
     font-size: 12px;
     font-weight: 750;
     color: var(--primary-dark);
-    margin-bottom: 8px;
+    margin-bottom: 6px;
 }
 
 .mem-timeline-list {
     position: relative;
-    padding-left: 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    padding-left: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
 }
 
 .mem-timeline-list::before {
-    content: "";
-    position: absolute;
-    left: 5px;
-    top: 8px;
-    bottom: 8px;
-    width: 2px;
-    background: var(--border-strong);
-    border-radius: 2px;
+    display: none;
 }
 
 .mem-timeline-item {
     position: relative;
     display: flex;
-    align-items: flex-start;
+    align-items: stretch;
 }
 
 .mem-timeline-dot {
     position: absolute;
-    left: -19px;
-    top: 12px;
-    width: 10px;
-    height: 10px;
+    left: 10px;
+    top: 13px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--primary);
-    border: 2px solid var(--surface);
+    z-index: 1;
 }
 
 .mem-timeline-content {
     flex: 1;
-    padding: 10px 14px;
-    border-radius: 10px;
+    padding: 8px 12px 8px 26px;
+    border-radius: 9px;
     background: var(--surface-soft);
+    border-left: 2px solid color-mix(in srgb, var(--primary) 42%, transparent);
+}
+
+.mem-timeline-content p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.38;
+    color: var(--text);
+}
+
+@media (max-width: 960px) {
+    .mem-timeline-list {
+        grid-template-columns: 1fr;
+    }
 }
 
 .mem-timeline-top {
@@ -5665,15 +5735,8 @@ textarea {
     display: inline-flex;
     align-items: baseline;
     gap: 8px;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--text-dark);
-}
-
-.mem-timeline-content p {
-    margin: 0;
-    font-size: 13.5px;
-    line-height: 1.48;
-    color: var(--text);
 }
 
 .mem-note-delete {
@@ -5848,7 +5911,7 @@ textarea {
    ========================================================= */
 .pixel-spidey-corner.restored-corner {
     position: fixed;
-    left: 0;
+    left: 2px;
     top: 54px;
     z-index: 30;
     cursor: pointer;
@@ -5856,7 +5919,7 @@ textarea {
     line-height: 0;
     pointer-events: auto;
     transform-origin: top left;
-    transform: scale(0.84);
+    transform: scale(0.76);
 }
 
 .pixel-spidey-corner.restored-corner.thinking .pixel-spidey-seat {
@@ -5876,13 +5939,27 @@ textarea {
     animation: spideyPulseDot 1.1s ease-in-out infinite;
 }
 
-@media (max-width: 1479px) {
-    .pixel-spidey-corner.restored-corner {
-        transform: scale(0.72);
+@media (max-width: 1380px) {
+    .hdr-btn.hdr-icon-cmd kbd {
+        display: none;
     }
 }
 
-@media (max-width: 1180px) {
+/* On laptops (1200px - 1599px), gutter is >= 130px -> scale(0.49) = 114px max, 16px+ clean gap! */
+@media (min-width: 1200px) and (max-width: 1599px) {
+    .pixel-spidey-corner.restored-corner {
+        top: 56px;
+        transform: scale(0.49);
+    }
+
+    .pixel-spidey-corner.restored-corner .spidey-track-toast,
+    .pixel-spidey-corner.restored-corner .spidey-cheer-bubble {
+        font-size: 17px;
+        max-width: 280px;
+    }
+}
+
+@media (max-width: 1199px) {
     .pixel-spidey-corner.restored-corner {
         display: none;
     }
@@ -5900,4 +5977,90 @@ textarea {
 
 [data-theme="dark"] .app-footer {
     border-top-color: rgba(255, 255, 255, 0.06);
+}
+
+
+/* =========================================================
+   DARK MODE CHAT BUBBLE FIX + ROOMIER COMPACT CHAT TOOLBAR
+   + OVERFLOW-SAFE SIDE TELEMETRY PANEL
+   ========================================================= */
+[data-theme="dark"] .message-bubble,
+[data-theme="dark"] .james-message .message-bubble {
+    background: #141416;
+    border: 1px solid #26262c;
+    color: #f3f2ee;
+}
+
+[data-theme="dark"] .user-message .message-bubble {
+    background: #12211a;
+    border: 1px solid #2c6d52;
+    color: #d8f8e8;
+}
+
+[data-theme="dark"] .thinking-bubble {
+    background: #141416;
+    border: 1px solid #26262c;
+    color: #b6b6c0;
+}
+
+[data-theme="dark"] .md-heading {
+    color: #a7f3d0;
+}
+
+[data-theme="dark"] .md-table-wrap {
+    background: #111113;
+    border-color: #26262c;
+}
+
+[data-theme="dark"] .md-table td {
+    color: #e8e6e0;
+    border-color: #232327;
+}
+
+.chat-header.chat-header-compact {
+    padding: 8px 14px;
+    gap: 8px 12px;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+}
+
+.chat-header-status-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+}
+
+.view-indicator.view-indicator-compact {
+    padding: 4px 10px;
+    font-size: 11.5px;
+    gap: 6px;
+}
+
+@media (max-width: 1320px) {
+    .chat-header.chat-header-compact {
+        flex-wrap: wrap;
+    }
+}
+
+.chat-workspace-grid > *,
+.timings-panel,
+.live-memory-card,
+.live-memory-block,
+.timing-card {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: hidden;
+}
+
+.live-block-main,
+.live-retrieved-top,
+.live-retrieved-obs span {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.chat-messages {
+    padding: 16px 20px;
+    gap: 14px;
 }

@@ -60,7 +60,19 @@ function App() {
   });
   const [musicVolume, setMusicVolume] = useState(() => {
     try {
-      const saved = Number(localStorage.getItem("james_spidey_volume"));
+      const raw = localStorage.getItem("james_spidey_volume");
+      if (raw === null) return 0.45;
+      const saved = Number(raw);
+      return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.45;
+    } catch {
+      return 0.45;
+    }
+  });
+  const [envVolume, setEnvVolume] = useState(() => {
+    try {
+      const raw = localStorage.getItem("james_env_volume");
+      if (raw === null) return 0.45;
+      const saved = Number(raw);
       return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.45;
     } catch {
       return 0.45;
@@ -114,8 +126,12 @@ function App() {
   }, []);
 
   useEffect(() => {
-    spideyGuitar.setVolume(musicVolume);
+    spideyGuitar.setGuitarVolume(musicVolume);
   }, [musicVolume]);
+
+  useEffect(() => {
+    spideyGuitar.setEnvVolume(envVolume);
+  }, [envVolume]);
 
   useEffect(() => {
     spideyGuitar.setEnvironmentEnabled(environmentEnabled);
@@ -200,9 +216,34 @@ function App() {
     }
   }
 
+  function handleEnvVolumeChange(val) {
+    const num = Math.max(0, Math.min(1, Number(val)));
+    setEnvVolume(num);
+    try {
+      localStorage.setItem("james_env_volume", String(num));
+    } catch {}
+    if (num > 0 && !environmentEnabled) {
+      setEnvironmentEnabled(true);
+      try {
+        localStorage.setItem("james_env_noise", "true");
+      } catch {}
+    } else if (num === 0 && environmentEnabled) {
+      setEnvironmentEnabled(false);
+      try {
+        localStorage.setItem("james_env_noise", "false");
+      } catch {}
+    }
+  }
+
   function toggleEnvironment() {
     setEnvironmentEnabled((prev) => {
       const next = !prev;
+      if (next && envVolume <= 0.01) {
+        setEnvVolume(0.45);
+        try {
+          localStorage.setItem("james_env_volume", "0.45");
+        } catch {}
+      }
       try {
         localStorage.setItem("james_env_noise", String(next));
       } catch {}
@@ -431,8 +472,15 @@ function App() {
                     </div>
                   </div>
 
+                  <button type="button" className="header-popover-item" onClick={toggleMusic}>
+                    <span>Guitar Music</span>
+                    <span className={`mini-state ${musicEnabled ? "on" : ""}`}>
+                      {musicEnabled ? "On" : "Off"}
+                    </span>
+                  </button>
+
                   <div className="music-pop-vol-row">
-                    <span className="music-pop-vol-label">Volume</span>
+                    <span className="music-pop-vol-label">Guitar vol</span>
                     <input
                       type="range"
                       className="music-vol-slider"
@@ -441,17 +489,10 @@ function App() {
                       step="0.05"
                       value={musicEnabled ? musicVolume : 0}
                       onChange={(e) => handleVolumeChange(e.target.value)}
-                      aria-label="Audio volume"
+                      aria-label="Guitar music volume"
                     />
                     <span className="music-vol-pct">{Math.round((musicEnabled ? musicVolume : 0) * 100)}%</span>
                   </div>
-
-                  <button type="button" className="header-popover-item" onClick={toggleMusic}>
-                    <span>Guitar Music</span>
-                    <span className={`mini-state ${musicEnabled ? "on" : ""}`}>
-                      {musicEnabled ? "On" : "Off"}
-                    </span>
-                  </button>
 
                   <button
                     type="button"
@@ -465,6 +506,22 @@ function App() {
                       {focusMode ? "Off (Focus)" : environmentEnabled ? "On" : "Off"}
                     </span>
                   </button>
+
+                  <div className="music-pop-vol-row">
+                    <span className="music-pop-vol-label">Env vol</span>
+                    <input
+                      type="range"
+                      className="music-vol-slider"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      disabled={focusMode}
+                      value={environmentEnabled && !focusMode ? envVolume : 0}
+                      onChange={(e) => handleEnvVolumeChange(e.target.value)}
+                      aria-label="Environment noise volume"
+                    />
+                    <span className="music-vol-pct">{Math.round((environmentEnabled && !focusMode ? envVolume : 0) * 100)}%</span>
+                  </div>
 
                   <button
                     type="button"

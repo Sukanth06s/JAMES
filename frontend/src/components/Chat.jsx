@@ -298,27 +298,9 @@ function Chat({
     return (
     <section className="chat-view">
 
-        <div className="page-header">
-            <div>
-                <h2>Conversation</h2>
-                <p>Chat with JAMES and see which memories are saved or recalled.</p>
-            </div>
-
-            <div className="view-indicator">
-                <span className="indicator-dot"></span>
-                {loading ? loadingStep : "Active"}
-            </div>
-        </div>
-
-
         <div className="chat-container">
 
-            <div className="chat-header">
-                <div className="chat-header-title">
-                    <strong>Conversation</strong>
-                    <span>JAMES interaction history</span>
-                </div>
-
+            <div className="chat-header chat-header-compact">
                 <div className="chat-header-controls">
                     <div className="provider-switch" role="group" aria-label="LLM Mode">
                         <button
@@ -373,15 +355,21 @@ function Chat({
                         }
                     >
                         <span className={`wake-dot ${voiceActive ? `state-${voiceState}` : ""}`}></span>
-                        {voiceActive ? "Hey JAMES: ON" : "Enable Hey JAMES"}
+                        {voiceActive ? "Voice: ON" : "Hey Voice"}
                     </button>
+                </div>
 
+                <div className="chat-header-status-right">
                     <span className="message-count">
                         {conversation.length}{" "}
                         {conversation.length === 1
-                            ? "message"
-                            : "messages"}
+                            ? "msg"
+                            : "msgs"}
                     </span>
+                    <div className="view-indicator view-indicator-compact">
+                        <span className="indicator-dot"></span>
+                        {loading ? loadingStep : "Active"}
+                    </div>
                 </div>
             </div>
 
@@ -462,10 +450,10 @@ function Chat({
                             J
                         </div>
 
-                        <h3>Ask JAMES anything</h3>
+                        <h3>Ask anything</h3>
 
                         <p>
-                            Start a conversation or try one of these prompts to test persistent memory.
+                            Try a prompt below or type a message to test persistent memory.
                         </p>
 
                         <div className="starter-prompt-row">
@@ -670,7 +658,7 @@ function Chat({
                     onKeyDown={handleKeyDown}
                     placeholder={
                         canPrompt
-                            ? "Enter a message for JAMES..."
+                            ? "Type a message..."
                             : "Load a local Ollama model into GPU above before prompting..."
                     }
                     rows={3}

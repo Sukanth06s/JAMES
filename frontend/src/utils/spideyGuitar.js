@@ -169,7 +169,8 @@ class SpideyGuitarEngine {
         this.running = false;
         this.environmentEnabled = true;
         this.focusMode = false;
-        this.volume = 0.45;
+        this.guitarVolume = 0.45;
+        this.envVolume = 0.45;
         this.unlockAttached = false;
         this.state = "stopped"; // "playing" | "blocked" | "stopped"
         this.listeners = new Set();
@@ -240,8 +241,8 @@ class SpideyGuitarEngine {
         if (!this.ctx || !this.ambienceGain) return;
         const now = this.ctx.currentTime;
         this.ambienceGain.gain.cancelScheduledValues(now);
-        if (this.isAmbienceAudible() && this.ctx.state === "running") {
-            this.ambienceGain.gain.setTargetAtTime(Math.max(0.0001, this.volume * 0.72), now, 0.08);
+        if (this.isAmbienceAudible() && this.ctx.state === "running" && this.envVolume > 0.001) {
+            this.ambienceGain.gain.setTargetAtTime(Math.max(0.0001, this.envVolume * 0.72), now, 0.08);
             this.startChimneyCrackle();
         } else {
             this.stopChimneyCrackle();
@@ -433,16 +434,26 @@ class SpideyGuitarEngine {
         osc2.stop(when + effDur + 0.05);
     }
 
-    setVolume(nextVol) {
+    setGuitarVolume(nextVol) {
         const clamped = Math.max(0, Math.min(1, Number(nextVol)));
         if (Number.isNaN(clamped)) return;
-        this.volume = clamped;
+        this.guitarVolume = clamped;
         if (this.ctx && this.master && this.running && this.ctx.state === "running") {
             const now = this.ctx.currentTime;
             this.master.gain.cancelScheduledValues(now);
             this.master.gain.setTargetAtTime(Math.max(0.0001, clamped * 0.85), now, 0.045);
-            this.syncAmbienceGain();
         }
+    }
+
+    setEnvVolume(nextVol) {
+        const clamped = Math.max(0, Math.min(1, Number(nextVol)));
+        if (Number.isNaN(clamped)) return;
+        this.envVolume = clamped;
+        this.syncAmbienceGain();
+    }
+
+    setVolume(nextVol) {
+        this.setGuitarVolume(nextVol);
     }
 
     startChimneyCrackle() {
@@ -656,7 +667,7 @@ class SpideyGuitarEngine {
             const now = ctx.currentTime;
             this.master.gain.cancelScheduledValues(now);
             this.master.gain.setValueAtTime(Math.max(0.0001, this.master.gain.value), now);
-            this.master.gain.linearRampToValueAtTime(Math.max(0.0001, this.volume * 0.85), now + 0.3);
+            this.master.gain.linearRampToValueAtTime(Math.max(0.0001, this.guitarVolume * 0.85), now + 0.3);
             if (this.nextNoteTime < now) this.nextNoteTime = now + 0.05;
             if (!this.timerId) {
                 this.timerId = window.setInterval(() => this.schedule(), 80);
@@ -739,7 +750,7 @@ class SpideyGuitarEngine {
             if (!this.running && this.master) {
                 const now = ctx.currentTime;
                 this.master.gain.cancelScheduledValues(now);
-                this.master.gain.setValueAtTime(Math.max(0.0001, this.volume * 0.8), now);
+                this.master.gain.setValueAtTime(Math.max(0.0001, this.guitarVolume * 0.8), now);
             }
             const list = this.getPlaylist();
             const track = list[this.trackIdx % list.length];
