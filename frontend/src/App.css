@@ -3534,6 +3534,32 @@ textarea {
     pointer-events: auto;
 }
 
+.spidey-track-toast {
+    position: absolute;
+    left: 54px;
+    top: 2px;
+    z-index: 30;
+    white-space: nowrap;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--marvel-accent);
+    color: var(--marvel-accent);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.2;
+    box-shadow: var(--shadow);
+    pointer-events: none;
+    animation: spideyToastPop 2.4s ease forwards;
+}
+
+@keyframes spideyToastPop {
+    0% { opacity: 0; transform: translateY(6px) scale(0.96); }
+    12% { opacity: 1; transform: translateY(0) scale(1); }
+    78% { opacity: 1; transform: translateY(-2px) scale(1); }
+    100% { opacity: 0; transform: translateY(-8px) scale(0.98); }
+}
+
 .pixel-spidey-seat {
     position: relative;
     width: 232px;

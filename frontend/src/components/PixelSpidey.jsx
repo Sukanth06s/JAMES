@@ -121,6 +121,7 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
     const [strumBurst, setStrumBurst] = useState(0);
     const [navBottom, setNavBottom] = useState(120);
     const [windowMode, setWindowMode] = useState("right");
+    const [trackToast, setTrackToast] = useState(null);
 
     useEffect(() => {
         if (!enabled) return;
@@ -193,6 +194,12 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
         };
     }, [enabled, musicEnabled]);
 
+    useEffect(() => {
+        if (!trackToast) return;
+        const t = window.setTimeout(() => setTrackToast(null), 2400);
+        return () => window.clearTimeout(t);
+    }, [trackToast]);
+
     if (!enabled) return null;
 
     const topPx = Math.max(2, navBottom - 106);
@@ -206,7 +213,8 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
     const handleStrum = () => {
         setStrumBurst((b) => b + 1);
         if (musicEnabled) {
-            spideyGuitar.playStrumChord();
+            const info = spideyGuitar.nextTrack();
+            setTrackToast(`${info.title} (${info.index + 1}/${info.total})`);
         }
     };
 
@@ -214,7 +222,7 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
         <div
             className="pixel-spidey-corner"
             style={{ top: `${topPx}px` }}
-            title="Marvel Mode is on — click Spidey to strum!"
+            title="Click Spidey to switch to the next rooftop guitar song!"
             onClick={handleStrum}
             role="button"
             tabIndex={0}
@@ -225,6 +233,11 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
                 }
             }}
         >
+            {trackToast && (
+                <div className="spidey-track-toast" role="status" aria-live="polite">
+                    &#9835; {trackToast}
+                </div>
+            )}
             <div className={`pixel-spidey-seat ${strumBurst > 0 ? "strummed" : ""}`} key={strumBurst}>
                 <span className="spidey-sun-disk" aria-hidden="true" />
 

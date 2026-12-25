@@ -1,47 +1,112 @@
 // Smooth ambient rooftop acoustic guitar synthesizer using Web Audio API.
-// Zero external audio assets — gentle fingerpicked Am7 -> Fmaj7 -> Cmaj7 -> G6 loop
-// with warm plucked body filtering, subtle reverb, graceful autoplay recovery, and click-to-strum.
+// Zero external audio assets — 4 distinct fingerpicked acoustic tracks; clicking Spidey
+// switches smoothly to the next song with a warm strum chord in the new key.
 
 const NOTE_HZ = {
     A2: 110.0,
+    Bb2: 116.54,
     B2: 123.47,
     C3: 130.81,
     D3: 146.83,
     E3: 164.81,
     F3: 174.61,
+    Fs3: 185.0,
     G3: 196.0,
     A3: 220.0,
+    Bb3: 233.08,
     B3: 246.94,
     C4: 261.63,
+    Cs4: 277.18,
     D4: 293.66,
     E4: 329.63,
     F4: 349.23,
+    Fs4: 369.99,
     G4: 392.0,
     A4: 440.0,
+    Bb4: 466.16,
     B4: 493.88,
     C5: 523.25,
     D5: 587.33,
     E5: 659.25,
 };
 
-// Two gentle 4-bar fingerpicking phrases (~72 BPM, eighth-note spacing ~0.415s)
-const BAR_STEP_SEC = 0.41;
-
-const CHORD_BARS = [
-    // Phrase A: warm & spacious
-    [
-        { notes: ["A2", "E3", "G3", "C4", "E4", "C4", "G3", "B3"], strum: ["A2", "E3", "G3", "C4", "E4"] }, // Am7
-        { notes: ["F3", "C4", "E4", "A4", "E4", "C4", "E4", "A3"], strum: ["F3", "C4", "E4", "A4"] },       // Fmaj7
-        { notes: ["C3", "G3", "B3", "E4", "B3", "G3", "B3", "D4"], strum: ["C3", "G3", "B3", "E4"] },       // Cmaj7
-        { notes: ["G3", "D4", "E4", "B3", "A3", "B3", "D4", "G3"], strum: ["G3", "B3", "D4", "E4"] },       // G6
-    ],
-    // Phrase B: subtle soaring rooftop melody on top strings
-    [
-        { notes: ["A2", "E3", "C4", "G4", "E4", "C4", "D4", "B3"], strum: ["A2", "E3", "C4", "E4", "G4"] }, // Am7
-        { notes: ["F3", "C4", "A4", "E4", "C4", "G4", "E4", "C4"], strum: ["F3", "C4", "E4", "A4"] },       // Fmaj7
-        { notes: ["C3", "G3", "E4", "C5", "B4", "G4", "E4", "G3"], strum: ["C3", "G3", "B3", "E4", "G4"] }, // Cmaj7
-        { notes: ["G3", "B3", "D4", "E4", "D4", "B3", "A3", "B3"], strum: ["G3", "B3", "D4", "E4"] },       // G6
-    ],
+const TRACKS = [
+    {
+        id: "rooftop-dusk",
+        title: "Rooftop Dusk",
+        stepSec: 0.41,
+        phrases: [
+            [
+                { notes: ["A2", "E3", "G3", "C4", "E4", "C4", "G3", "B3"], strum: ["A2", "E3", "G3", "C4", "E4"] }, // Am7
+                { notes: ["F3", "C4", "E4", "A4", "E4", "C4", "E4", "A3"], strum: ["F3", "C4", "E4", "A4"] },       // Fmaj7
+                { notes: ["C3", "G3", "B3", "E4", "B3", "G3", "B3", "D4"], strum: ["C3", "G3", "B3", "E4"] },       // Cmaj7
+                { notes: ["G3", "D4", "E4", "B3", "A3", "B3", "D4", "G3"], strum: ["G3", "B3", "D4", "E4"] },       // G6
+            ],
+            [
+                { notes: ["A2", "E3", "C4", "G4", "E4", "C4", "D4", "B3"], strum: ["A2", "E3", "C4", "E4", "G4"] },
+                { notes: ["F3", "C4", "A4", "E4", "C4", "G4", "E4", "C4"], strum: ["F3", "C4", "E4", "A4"] },
+                { notes: ["C3", "G3", "E4", "C5", "B4", "G4", "E4", "G3"], strum: ["C3", "G3", "B3", "E4", "G4"] },
+                { notes: ["G3", "B3", "D4", "E4", "D4", "B3", "A3", "B3"], strum: ["G3", "B3", "D4", "E4"] },
+            ],
+        ],
+    },
+    {
+        id: "neon-rain",
+        title: "Neon Rain",
+        stepSec: 0.44,
+        phrases: [
+            [
+                { notes: ["E3", "B3", "Fs4", "G4", "B3", "E4", "Fs4", "D4"], strum: ["E3", "B3", "E4", "Fs4", "G4"] }, // Em9
+                { notes: ["C3", "G3", "B3", "E4", "G4", "E4", "B3", "G3"], strum: ["C3", "G3", "B3", "E4"] },          // Cmaj7
+                { notes: ["G3", "D4", "Fs4", "B4", "Fs4", "D4", "G4", "D4"], strum: ["G3", "D4", "Fs4", "B4"] },       // Gmaj7
+                { notes: ["D3", "A3", "B3", "Fs4", "E4", "D4", "A3", "B3"], strum: ["D3", "A3", "B3", "Fs4"] },        // D6
+            ],
+            [
+                { notes: ["E3", "B3", "G4", "B4", "Fs4", "E4", "B3", "G3"], strum: ["E3", "B3", "G4", "B4"] },
+                { notes: ["C3", "G3", "E4", "B4", "G4", "E4", "D4", "B3"], strum: ["C3", "G3", "B3", "E4", "G4"] },
+                { notes: ["G3", "D4", "B4", "D5", "B4", "Fs4", "G4", "D4"], strum: ["G3", "D4", "Fs4", "B4"] },
+                { notes: ["D3", "A3", "Fs4", "E4", "D4", "B3", "A3", "Fs3"], strum: ["D3", "A3", "D4", "Fs4"] },
+            ],
+        ],
+    },
+    {
+        id: "golden-hour",
+        title: "Golden Hour",
+        stepSec: 0.37,
+        phrases: [
+            [
+                { notes: ["C3", "G3", "B3", "E4", "D4", "E4", "G4", "E4"], strum: ["C3", "G3", "B3", "E4"] },       // Cmaj7
+                { notes: ["A2", "E3", "G3", "B3", "C4", "E4", "B3", "G3"], strum: ["A2", "E3", "G3", "B3", "C4"] }, // Am9
+                { notes: ["F3", "C4", "E4", "G4", "A4", "G4", "E4", "C4"], strum: ["F3", "C4", "E4", "A4"] },       // Fmaj9
+                { notes: ["G3", "D4", "E4", "F4", "E4", "D4", "B3", "G3"], strum: ["G3", "B3", "D4", "E4"] },       // G13
+            ],
+            [
+                { notes: ["C3", "E4", "G4", "C5", "B4", "G4", "E4", "B3"], strum: ["C3", "G3", "E4", "G4", "C5"] },
+                { notes: ["A2", "E3", "C4", "G4", "E4", "C4", "D4", "E4"], strum: ["A2", "E3", "C4", "G4"] },
+                { notes: ["F3", "C4", "A4", "C5", "A4", "G4", "E4", "C4"], strum: ["F3", "C4", "E4", "A4"] },
+                { notes: ["G3", "B3", "E4", "G4", "F4", "E4", "D4", "B3"], strum: ["G3", "B3", "D4", "E4", "G4"] },
+            ],
+        ],
+    },
+    {
+        id: "sakura-midnight",
+        title: "Sakura Midnight",
+        stepSec: 0.46,
+        phrases: [
+            [
+                { notes: ["D3", "A3", "C4", "E4", "F4", "E4", "C4", "A3"], strum: ["D3", "A3", "C4", "E4", "F4"] },   // Dm9
+                { notes: ["Bb2", "F3", "A3", "D4", "F4", "D4", "A3", "F3"], strum: ["Bb2", "F3", "A3", "D4"] },       // Bbmaj7
+                { notes: ["F3", "C4", "E4", "A4", "G4", "E4", "C4", "A3"], strum: ["F3", "C4", "E4", "A4"] },         // Fmaj7
+                { notes: ["A2", "E3", "G3", "D4", "Cs4", "A3", "E3", "G3"], strum: ["A2", "E3", "G3", "Cs4"] },       // A7sus4->A7
+            ],
+            [
+                { notes: ["D3", "A3", "F4", "A4", "G4", "F4", "E4", "C4"], strum: ["D3", "A3", "C4", "F4", "A4"] },
+                { notes: ["Bb2", "F3", "D4", "A4", "F4", "D4", "C4", "A3"], strum: ["Bb2", "F3", "A3", "D4", "F4"] },
+                { notes: ["F3", "C4", "A4", "C5", "A4", "E4", "F4", "C4"], strum: ["F3", "C4", "E4", "A4"] },
+                { notes: ["A2", "E3", "D4", "G4", "E4", "Cs4", "E4", "A3"], strum: ["A2", "E3", "G3", "Cs4"] },
+            ],
+        ],
+    },
 ];
 
 function createSoftReverbImpulse(ctx, durationSec = 1.9, decay = 2.6) {
@@ -54,7 +119,6 @@ function createSoftReverbImpulse(ctx, durationSec = 1.9, decay = 2.6) {
             const t = i / length;
             const env = Math.pow(1 - t, decay);
             const white = Math.random() * 2 - 1;
-            // One-pole lowpass so the tail feels woody & cozy, never metallic
             lp = lp * 0.72 + white * 0.28;
             data[i] = lp * env * 0.55;
         }
@@ -70,6 +134,7 @@ class SpideyGuitarEngine {
         this.wetGain = null;
         this.noiseBuffer = null;
         this.timerId = null;
+        this.trackIdx = 0;
         this.stepIdx = 0;
         this.barIdx = 0;
         this.phraseIdx = 0;
@@ -79,6 +144,7 @@ class SpideyGuitarEngine {
         this.unlockAttached = false;
         this.state = "stopped"; // "playing" | "blocked" | "stopped"
         this.listeners = new Set();
+        this.trackListeners = new Set();
         this.boundUnlock = () => {
             if (!this.running) return;
             this.resumeIfNeeded();
@@ -89,6 +155,32 @@ class SpideyGuitarEngine {
         this.listeners.add(cb);
         cb(this.state);
         return () => this.listeners.delete(cb);
+    }
+
+    onTrackChange(cb) {
+        this.trackListeners.add(cb);
+        cb(this.getTrackInfo());
+        return () => this.trackListeners.delete(cb);
+    }
+
+    getTrackInfo() {
+        return {
+            index: this.trackIdx,
+            total: TRACKS.length,
+            title: TRACKS[this.trackIdx].title,
+            id: TRACKS[this.trackIdx].id,
+        };
+    }
+
+    emitTrack() {
+        const info = this.getTrackInfo();
+        for (const cb of this.trackListeners) {
+            try {
+                cb(info);
+            } catch {
+                // ignore listener error
+            }
+        }
     }
 
     setState(next) {
@@ -132,7 +224,6 @@ class SpideyGuitarEngine {
         masterFilter.connect(master);
         master.connect(ctx.destination);
 
-        // Short soft finger-pluck noise burst buffer
         const noiseLen = Math.floor(ctx.sampleRate * 0.04);
         const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
         const nd = noiseBuf.getChannelData(0);
@@ -152,7 +243,6 @@ class SpideyGuitarEngine {
         const ctx = this.ctx;
         if (!ctx || !this.dryGain || !this.wetGain || !freq) return;
 
-        // Fundamental (warm triangle) + gentle upper harmonic (sine) for acoustic body
         const osc1 = ctx.createOscillator();
         const osc2 = ctx.createOscillator();
         osc1.type = "triangle";
@@ -160,7 +250,6 @@ class SpideyGuitarEngine {
         osc1.frequency.setValueAtTime(freq, when);
         osc2.frequency.setValueAtTime(freq * 2, when);
 
-        // Subtle pitch settle on attack (feels like real finger-plucked nylon string)
         osc1.detune.setValueAtTime(3.2, when);
         osc1.detune.exponentialRampToValueAtTime(0.2, when + 0.09);
 
@@ -168,7 +257,6 @@ class SpideyGuitarEngine {
         osc2Gain.gain.setValueAtTime(0.18, when);
         osc2Gain.gain.exponentialRampToValueAtTime(0.02, when + duration * 0.48);
 
-        // Plucked lowpass filter sweep: bright attack -> warm woody decay
         const filter = ctx.createBiquadFilter();
         filter.type = "lowpass";
         filter.Q.value = 1.2;
@@ -176,7 +264,6 @@ class SpideyGuitarEngine {
         filter.frequency.setValueAtTime(brightPeak, when);
         filter.frequency.exponentialRampToValueAtTime(Math.max(460, freq * 2.1), when + 0.34);
 
-        // Natural exponential amplitude decay
         const env = ctx.createGain();
         env.gain.setValueAtTime(0.0001, when);
         env.gain.linearRampToValueAtTime(velocity, when + 0.011);
@@ -190,7 +277,6 @@ class SpideyGuitarEngine {
         env.connect(this.dryGain);
         env.connect(this.wetGain);
 
-        // Soft finger-nail / flesh transient
         if (this.noiseBuffer) {
             const noise = ctx.createBufferSource();
             noise.buffer = this.noiseBuffer;
@@ -245,14 +331,14 @@ class SpideyGuitarEngine {
 
     schedule() {
         if (!this.running || !this.ctx || this.ctx.state !== "running") return;
+        const track = TRACKS[this.trackIdx];
         const lookAhead = 0.28;
         while (this.nextNoteTime < this.ctx.currentTime + lookAhead) {
-            const phrase = CHORD_BARS[this.phraseIdx];
+            const phrase = track.phrases[this.phraseIdx];
             const bar = phrase[this.barIdx];
             const noteName = bar.notes[this.stepIdx];
             const freq = NOTE_HZ[noteName];
 
-            // Gentle dynamic phrasing: bass note on beat 1 slightly fuller, soft human swing
             const isBass = this.stepIdx === 0;
             const isAccent = this.stepIdx === 3;
             const vel = isBass ? 0.26 : isAccent ? 0.19 : 0.13 + (this.stepIdx % 2 === 0 ? 0.02 : 0);
@@ -261,14 +347,14 @@ class SpideyGuitarEngine {
 
             this.pluckString(freq, Math.max(this.ctx.currentTime, this.nextNoteTime + humanize), dur, vel);
 
-            this.nextNoteTime += BAR_STEP_SEC;
+            this.nextNoteTime += track.stepSec;
             this.stepIdx += 1;
             if (this.stepIdx >= bar.notes.length) {
                 this.stepIdx = 0;
                 this.barIdx += 1;
                 if (this.barIdx >= phrase.length) {
                     this.barIdx = 0;
-                    this.phraseIdx = (this.phraseIdx + 1) % CHORD_BARS.length;
+                    this.phraseIdx = (this.phraseIdx + 1) % track.phrases.length;
                 }
             }
         }
@@ -334,6 +420,25 @@ class SpideyGuitarEngine {
         this.setState("stopped");
     }
 
+    // Switch to the next song in the acoustic playlist & strum its opening chord!
+    nextTrack() {
+        this.trackIdx = (this.trackIdx + 1) % TRACKS.length;
+        this.phraseIdx = 0;
+        this.barIdx = 0;
+        this.stepIdx = 0;
+        this.emitTrack();
+
+        const ctx = this.ensureGraph();
+        if (ctx) {
+            this.nextNoteTime = ctx.currentTime + 0.55;
+            this.playStrumChord();
+            if (this.running && ctx.state !== "running") {
+                this.resumeIfNeeded();
+            }
+        }
+        return this.getTrackInfo();
+    }
+
     playStrumChord() {
         const ctx = this.ensureGraph();
         if (!ctx) return;
@@ -343,8 +448,8 @@ class SpideyGuitarEngine {
                 this.master.gain.cancelScheduledValues(now);
                 this.master.gain.setValueAtTime(Math.max(0.0001, this.volume * 0.8), now);
             }
-            const phrase = CHORD_BARS[this.phraseIdx];
-            const bar = phrase[this.barIdx];
+            const track = TRACKS[this.trackIdx];
+            const bar = track.phrases[this.phraseIdx][this.barIdx];
             const now = ctx.currentTime + 0.01;
             bar.strum.forEach((n, i) => {
                 this.pluckString(NOTE_HZ[n], now + i * 0.042, 2.4, 0.22 - i * 0.015);

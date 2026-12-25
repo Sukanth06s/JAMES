@@ -57,6 +57,7 @@ function App() {
     }
   });
   const [musicState, setMusicState] = useState("stopped");
+  const [musicTrack, setMusicTrack] = useState(() => spideyGuitar.getTrackInfo());
   const [menuOpen, setMenuOpen] = useState(false);
   const [transitionsEnabled, setTransitionsEnabled] = useState(() => {
     try {
@@ -76,6 +77,10 @@ function App() {
 
   useEffect(() => {
     return spideyGuitar.onStateChange(setMusicState);
+  }, []);
+
+  useEffect(() => {
+    return spideyGuitar.onTrackChange(setMusicTrack);
   }, []);
 
   useEffect(() => {
@@ -245,7 +250,7 @@ function App() {
                                     musicEnabled
                                         ? musicState === "blocked"
                                             ? "Click anywhere or here to start Spidey's guitar melody"
-                                            : "Mute Spidey's acoustic guitar melody"
+                                            : `Playing: ${musicTrack.title} (${musicTrack.index + 1}/${musicTrack.total}) — click Spidey to change song, or here to mute`
                                         : "Play Spidey's smooth acoustic guitar melody"
                                 }
                                 aria-pressed={musicEnabled}
