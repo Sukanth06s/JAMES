@@ -118,6 +118,9 @@ function App() {
     >
         <PixelTrees theme={theme} />
 
+        {/* Seated pixel Spider-Man perched on top-left nav ledge with legs hanging down */}
+        <PixelSpidey enabled={marvelMode} />
+
         <DotMatrixTransition
             title={VIEW_TITLES[activeView] || "JAMES"}
             triggerKey={transitionKey}
@@ -144,9 +147,6 @@ function App() {
                     </div>
 
                 </div>
-
-                {/* Floating pixelated stool + Spidey guitarist perched on top when Marvel Mode is ON */}
-                <PixelSpidey enabled={marvelMode} />
 
                 <div className="header-actions">
                     <button
