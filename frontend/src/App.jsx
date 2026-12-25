@@ -283,6 +283,16 @@ function App() {
       <PixelTrees theme={theme} paused={isTyping} />
       {focusMode && <div className="focus-bg-scrim" aria-hidden="true" />}
 
+      {/* Full original Spidey rooftop scene perched cleanly below the header bar (zero header shift!) */}
+      <PixelSpidey
+        enabled={showSpidey}
+        theme={theme}
+        musicEnabled={musicEnabled}
+        focusMode={focusMode}
+        environmentEnabled={environmentEnabled}
+        isProcessing={isProcessing}
+      />
+
       <DotMatrixTransition
         title={VIEW_TITLES[activeView] || "JAMES"}
         triggerKey={transitionKey}
@@ -314,15 +324,6 @@ function App() {
       <header className="app-header app-header-single">
         <div className="header-inner">
           <div className="brand-anchor">
-            {/* Spidey is anchored directly left of the J logo — zero layout shift when toggled! */}
-            <PixelSpidey
-              enabled={showSpidey}
-              theme={theme}
-              musicEnabled={musicEnabled}
-              focusMode={focusMode}
-              environmentEnabled={environmentEnabled}
-              isProcessing={isProcessing}
-            />
             <div className="brand-mark">
               <span className="brand-badge">J</span>
               <div>

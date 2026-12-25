@@ -5841,3 +5841,63 @@ textarea {
     color: var(--text-muted);
     font-size: 13px;
 }
+
+
+/* =========================================================
+   RESTORED FULL SPIDEY ROOFTOP CORNER + BORDERLESS DARK POLISH
+   ========================================================= */
+.pixel-spidey-corner.restored-corner {
+    position: fixed;
+    left: 0;
+    top: 54px;
+    z-index: 30;
+    cursor: pointer;
+    user-select: none;
+    line-height: 0;
+    pointer-events: auto;
+    transform-origin: top left;
+    transform: scale(0.84);
+}
+
+.pixel-spidey-corner.restored-corner.thinking .pixel-spidey-seat {
+    animation: spideyThinkBob 0.72s ease-in-out infinite;
+}
+
+.spidey-corner-thinking-dot {
+    position: absolute;
+    left: 112px;
+    top: 22px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--primary);
+    border: 2px solid var(--surface);
+    z-index: 40;
+    animation: spideyPulseDot 1.1s ease-in-out infinite;
+}
+
+@media (max-width: 1479px) {
+    .pixel-spidey-corner.restored-corner {
+        transform: scale(0.72);
+    }
+}
+
+@media (max-width: 1180px) {
+    .pixel-spidey-corner.restored-corner {
+        display: none;
+    }
+}
+
+/* Remove harsh stark black/grey box border on empty states and soften header seam */
+.page-empty-card {
+    border-color: transparent;
+    background: var(--surface);
+}
+
+[data-theme="dark"] .app-header.app-header-single {
+    border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="dark"] .app-footer {
+    border-top-color: rgba(255, 255, 255, 0.06);
+}
