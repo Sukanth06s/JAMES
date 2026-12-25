@@ -296,67 +296,46 @@ function generateHangingBush(slot, seed) {
     let clusters = [];
     let vines = [];
 
-    // Thicker, fuller overhanging foliage canopy clusters tucked flush under .app-nav
+    // Strictly 3 cohesive top bushes: 2 BIG thick ones on left & right, 1 small-to-medium in the center
     if (slot === "left") {
-        W = 60;
-        H = 29;
+        W = 64;
+        H = 30;
         clusters = [
-            { x: 6, y: 4, rx: 10.5, ry: 9.2 },
-            { x: 18, y: 2, rx: 10.8, ry: 8.2 },
-            { x: 31, y: 1, rx: 10.2, ry: 6.8 },
-            { x: 43, y: 1, rx: 9.6, ry: 5.6 },
-            { x: 54, y: 0, rx: 7.4, ry: 4.0 },
-            { x: 4, y: 11, rx: 7.2, ry: 6.4 },
-            { x: 15, y: 9, rx: 7.8, ry: 5.8 },
-            { x: 26, y: 6, rx: 7.2, ry: 4.8 },
+            { x: 6, y: 4, rx: 11.2, ry: 9.8 },
+            { x: 19, y: 2, rx: 11.6, ry: 8.6 },
+            { x: 33, y: 1, rx: 10.8, ry: 7.2 },
+            { x: 46, y: 1, rx: 10.0, ry: 5.8 },
+            { x: 57, y: 0, rx: 7.8, ry: 4.2 },
+            { x: 4, y: 12, rx: 7.6, ry: 6.8 },
+            { x: 16, y: 10, rx: 8.2, ry: 6.2 },
+            { x: 28, y: 7, rx: 7.6, ry: 5.2 },
         ];
-        vines = [3, 8, 13, 19, 25, 31, 38, 45, 52];
-    } else if (slot === "midLeft") {
+        vines = [3, 9, 15, 21, 28, 35, 42, 50, 56];
+    } else if (slot === "center") {
         W = 46;
         H = 20;
         clusters = [
-            { x: 8, y: 1, rx: 9.0, ry: 6.0 },
-            { x: 21, y: 2, rx: 10.4, ry: 7.2 },
-            { x: 35, y: 1, rx: 9.2, ry: 5.8 },
-            { x: 16, y: 6, rx: 6.8, ry: 4.4 },
-            { x: 28, y: 5, rx: 6.6, ry: 4.0 },
+            { x: 9, y: 1, rx: 9.2, ry: 5.8 },
+            { x: 23, y: 2, rx: 10.6, ry: 7.2 },
+            { x: 37, y: 1, rx: 9.0, ry: 5.6 },
+            { x: 17, y: 6, rx: 6.8, ry: 4.2 },
+            { x: 29, y: 6, rx: 6.8, ry: 4.2 },
         ];
-        vines = [6, 12, 18, 25, 31, 38];
-    } else if (slot === "center") {
-        W = 44;
-        H = 18;
-        clusters = [
-            { x: 9, y: 1, rx: 8.8, ry: 5.4 },
-            { x: 22, y: 1, rx: 9.8, ry: 6.4 },
-            { x: 35, y: 1, rx: 8.6, ry: 5.2 },
-            { x: 22, y: 5, rx: 6.8, ry: 3.8 },
-        ];
-        vines = [7, 15, 22, 29, 36];
-    } else if (slot === "midRight") {
-        W = 48;
-        H = 21;
-        clusters = [
-            { x: 9, y: 1, rx: 9.4, ry: 6.2 },
-            { x: 24, y: 2, rx: 10.6, ry: 7.4 },
-            { x: 38, y: 1, rx: 9.2, ry: 6.0 },
-            { x: 18, y: 6, rx: 6.6, ry: 4.2 },
-            { x: 30, y: 6, rx: 6.8, ry: 4.2 },
-        ];
-        vines = [6, 13, 20, 27, 34, 41];
+        vines = [7, 14, 22, 30, 38];
     } else {
-        W = 58;
-        H = 28;
+        W = 62;
+        H = 30;
         clusters = [
-            { x: 52, y: 4, rx: 10.4, ry: 9.0 },
-            { x: 40, y: 2, rx: 10.6, ry: 8.0 },
-            { x: 27, y: 1, rx: 9.8, ry: 6.6 },
-            { x: 15, y: 1, rx: 9.2, ry: 5.4 },
-            { x: 5, y: 0, rx: 6.8, ry: 3.8 },
-            { x: 53, y: 11, rx: 7.0, ry: 6.2 },
-            { x: 42, y: 9, rx: 7.6, ry: 5.6 },
-            { x: 30, y: 6, rx: 6.8, ry: 4.6 },
+            { x: 56, y: 4, rx: 11.0, ry: 9.6 },
+            { x: 43, y: 2, rx: 11.4, ry: 8.4 },
+            { x: 29, y: 1, rx: 10.6, ry: 7.0 },
+            { x: 16, y: 1, rx: 9.8, ry: 5.6 },
+            { x: 5, y: 0, rx: 7.4, ry: 4.0 },
+            { x: 57, y: 12, rx: 7.4, ry: 6.6 },
+            { x: 45, y: 10, rx: 8.0, ry: 6.0 },
+            { x: 33, y: 7, rx: 7.2, ry: 5.0 },
         ];
-        vines = [54, 48, 42, 35, 28, 21, 14, 7];
+        vines = [58, 52, 45, 38, 31, 24, 17, 10, 5];
     }
 
     const grid = Array.from({ length: H }, () => Array(W).fill("."));
@@ -567,12 +546,10 @@ function PixelTrees({ theme = "light" }) {
             createGroundedTree("saplingB", 0, 9871, vw, vh),
         ];
 
-        // 5 thick, lush trailing top bushes tucked seamlessly under .app-nav across the width
+        // 3 thick trailing top bushes: 2 BIG on left & right sides, 1 small-to-medium in the middle
         const topBushes = [
             generateHangingBush("left", 1903),
-            generateHangingBush("midLeft", 3181),
             generateHangingBush("center", 4019),
-            generateHangingBush("midRight", 4423),
             generateHangingBush("right", 6029),
         ];
 
@@ -580,9 +557,9 @@ function PixelTrees({ theme = "light" }) {
         const navEl = document.querySelector(".app-nav");
         const footerEl = document.querySelector(".app-footer");
 
-        // Random ambient rolling wind gusts + drifting cherry blossom petal showers
+        // Frequent rolling wind gusts + drifting cherry blossom petal showers
         let windGusts = [];
-        let nextWindTimer = randRange(5.5, 11.5);
+        let nextWindTimer = randRange(2.0, 4.5);
         let gustSeq = 1;
 
         let blossomPetals = [];
@@ -682,9 +659,7 @@ function PixelTrees({ theme = "light" }) {
             const drawW = bush.W * px;
             let startX = -px;
             if (bush.slot === "left") startX = -px;
-            else if (bush.slot === "midLeft") startX = Math.round(vw * 0.28 - drawW / 2);
             else if (bush.slot === "center") startX = Math.round(vw * 0.50 - drawW / 2);
-            else if (bush.slot === "midRight") startX = Math.round(vw * 0.72 - drawW / 2);
             else startX = vw - drawW + px;
 
             const startY = navBottomY;
@@ -836,19 +811,17 @@ function PixelTrees({ theme = "light" }) {
             ctx.clearRect(0, 0, vw, vh);
 
             if (vw >= 960) {
-                // 5 thick hanging pixel bushes tucked cleanly under .app-nav
+                // 3 thick hanging pixel bushes: big left, small-to-medium center, big right
                 drawHangingBush(topBushes[0], trees[0].seasonIdx, trees[0].colorPhase, nowSec);
-                drawHangingBush(topBushes[1], trees[2].seasonIdx, trees[2].colorPhase, nowSec);
-                drawHangingBush(topBushes[2], trees[4].seasonIdx, trees[4].colorPhase, nowSec);
-                drawHangingBush(topBushes[3], trees[3].seasonIdx, trees[3].colorPhase, nowSec);
-                drawHangingBush(topBushes[4], trees[1].seasonIdx, trees[1].colorPhase, nowSec);
+                drawHangingBush(topBushes[1], trees[4].seasonIdx, trees[4].colorPhase, nowSec);
+                drawHangingBush(topBushes[2], trees[1].seasonIdx, trees[1].colorPhase, nowSec);
 
-                // Spawn & advance random pixelated rolling wind gusts
+                // Spawn & advance frequent pixelated rolling wind gusts
                 if (!prefersReduced) {
                     nextWindTimer -= dt;
-                    if (nextWindTimer <= 0 && windGusts.length < 2) {
+                    if (nextWindTimer <= 0 && windGusts.length < 3) {
                         spawnWindGust();
-                        nextWindTimer = randRange(11.0, 22.0);
+                        nextWindTimer = randRange(4.8, 9.5);
                     }
                 }
 
