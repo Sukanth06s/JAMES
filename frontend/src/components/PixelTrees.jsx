@@ -1,6 +1,35 @@
 import { useEffect, useRef } from "react";
 
-// 3 seasonal palettes — strictly 1 bark color + 3 leaf shades per tree
+function hexToRgb(hex) {
+    const clean = hex.replace("#", "");
+    const n = parseInt(clean, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function lerpHex(hexA, hexB, t) {
+    const clamped = Math.max(0, Math.min(1, t));
+    const [r1, g1, b1] = hexToRgb(hexA);
+    const [r2, g2, b2] = hexToRgb(hexB);
+    const r = Math.round(r1 + (r2 - r1) * clamped);
+    const g = Math.round(g1 + (g2 - g1) * clamped);
+    const b = Math.round(b1 + (b2 - b1) * clamped);
+    return `rgb(${r}, ${g}, ${b})`;
+}
+
+function getBlendedPalette(seasonIdx, blendT, isDark) {
+    const mode = isDark ? "dark" : "light";
+    const cur = SEASON_PALETTES[seasonIdx % SEASON_PALETTES.length][mode];
+    if (blendT <= 0.001) return cur;
+    const nxt = SEASON_PALETTES[(seasonIdx + 1) % SEASON_PALETTES.length][mode];
+    return {
+        B: lerpHex(cur.B, nxt.B, blendT),
+        1: lerpHex(cur[1], nxt[1], blendT),
+        2: lerpHex(cur[2], nxt[2], blendT),
+        3: lerpHex(cur[3], nxt[3], blendT),
+    };
+}
+
+// 4 seasonal palettes — smooth RGB morphing across maple -> emerald -> golden -> sakura-rose
 const SEASON_PALETTES = [
     {
         name: "maple",
@@ -16,6 +45,11 @@ const SEASON_PALETTES = [
         name: "golden",
         light: { B: "#473326", 1: "#9c4b22", 2: "#d8872d", 3: "#f2c66d" },
         dark: { B: "#5b4232", 1: "#b85c29", 2: "#e89a3b", 3: "#f8d882" },
+    },
+    {
+        name: "blossom",
+        light: { B: "#4a3335", 1: "#9c3b56", 2: "#d66b85", 3: "#f5b8c7" },
+        dark: { B: "#5c4043", 1: "#b64867", 2: "#e8829a", 3: "#f9c6d2" },
     },
 ];
 
@@ -176,13 +210,21 @@ function generateTreeBlueprint(kind, seed) {
         drawLeafPuff(grid, W, H, p.x, p.y, p.rx, p.ry, rng);
     }
 
-    // Precompute organic bloom & fall orders for every leaf cell
+    // Precompute organic bloom & fall orders for every leaf cell,
+    // plus root-to-tip growth/wither order for every bark cell!
     const leafMeta = {};
+    const branchMeta = {};
     const leafCells = [];
+    const maxBranchDist = Math.hypot(W * 0.65, H);
     for (let y = 0; y < H; y++) {
         for (let x = 0; x < W; x++) {
             const ch = grid[y][x];
-            if (ch === "1" || ch === "2" || ch === "3") {
+            if (ch === "B") {
+                // Distance from root center at ground row (H - 1): roots=0, outer branch tips=1
+                const rootDist = Math.hypot((x - baseX) * 0.85, (H - 1 - y) * 1.15);
+                const growOrder = Math.min(1, Math.max(0, rootDist / maxBranchDist));
+                branchMeta[`${y},${x}`] = { growOrder };
+            } else if (ch === "1" || ch === "2" || ch === "3") {
                 const dist = Math.hypot(x - trunkTopX, y - trunkTopY);
                 const bloomOrder = Math.min(1, Math.max(0, (dist / (isHero ? 26 : 16)) * 0.7 + rng() * 0.3));
                 const fallOrder = Math.min(1, Math.max(0, (1 - y / H) * 0.25 + rng() * 0.75));
@@ -192,7 +234,7 @@ function generateTreeBlueprint(kind, seed) {
         }
     }
 
-    return { W, H, grid, leafMeta, leafCells };
+    return { W, H, grid, leafMeta, branchMeta, leafCells, baseX };
 }
 
 function randRange(min, max) {
@@ -200,11 +242,36 @@ function randRange(min, max) {
 }
 
 function randomizeTreeDurations(t) {
-    t.bloomDur = randRange(3.2, 8.8);
-    t.aliveDur = randRange(11.0, 32.0);
-    t.fallDur = randRange(4.8, 10.5);
-    t.bareDur = randRange(1.6, 5.8);
-    t.ambientLeafTimer = randRange(1.2, 4.5);
+    t.bloomDur = randRange(3.2, 6.8);
+    t.aliveDur = randRange(8.5, 16.5);
+    t.fallDur = randRange(3.8, 7.2);
+    t.bareDur = randRange(1.0, 2.6);
+    t.witherDur = randRange(3.6, 5.2);
+    t.growDur = randRange(4.8, 7.0);
+    t.ambientLeafTimer = randRange(1.1, 3.6);
+}
+
+function pickNewTreeX(kind, drawW, vw, prevLeftX) {
+    let minX = 8;
+    let maxX = Math.max(minX + 10, vw - drawW - 10);
+    if (kind === "hero") {
+        minX = -Math.round(drawW * 0.05);
+        maxX = Math.max(minX + 40, Math.round(vw * 0.24));
+    } else if (kind === "sapling") {
+        minX = Math.round(vw * 0.30);
+        maxX = Math.max(minX + 40, Math.round(vw * 0.68 - drawW));
+    } else {
+        minX = Math.max(8, Math.round(vw * 0.72 - drawW * 0.15));
+        maxX = Math.max(minX + 40, vw - drawW + Math.round(drawW * 0.05));
+    }
+    const minJump = Math.max(36, Math.round(vw * 0.07));
+    for (let attempt = 0; attempt < 12; attempt++) {
+        const candidate = Math.round(randRange(minX, maxX));
+        if (prevLeftX == null || Math.abs(candidate - prevLeftX) >= minJump) {
+            return candidate;
+        }
+    }
+    return Math.round(randRange(minX, maxX));
 }
 
 function generateHangingBush(side, seed) {
@@ -314,12 +381,17 @@ function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
         leftX,
         groundY,
         seasonIdx,
+        cyclesCompleted: 0,
+        cyclesBeforeMove: 4,
         phase: startPhase,
         timer: 0,
+        colorPhase: 0,
         bloomDur: 5.0,
-        aliveDur: 18.0,
-        fallDur: 7.0,
-        bareDur: 3.0,
+        aliveDur: 12.0,
+        fallDur: 5.5,
+        bareDur: 1.8,
+        witherDur: 4.4,
+        growDur: 5.6,
         ambientLeafTimer: 2.0,
         swaySeed: Math.random() * Math.PI * 2,
         fallingLeaves: [],
@@ -400,10 +472,9 @@ function PixelTrees({ theme = "light" }) {
         const navEl = document.querySelector(".app-nav");
         const footerEl = document.querySelector(".app-footer");
 
-        const drawHangingBush = (bush, seasonIdx, nowSec) => {
+        const drawHangingBush = (bush, seasonIdx, colorBlend, nowSec) => {
             const px = Math.max(5, Math.min(8, Math.floor(vw / 195)));
-            const season = SEASON_PALETTES[seasonIdx];
-            const palette = themeRef.current === "dark" ? season.dark : season.light;
+            const palette = getBlendedPalette(seasonIdx, colorBlend, themeRef.current === "dark");
             const startX = bush.side === "left" ? -px : vw - bush.W * px + px;
             const startY = navBottomY;
 
@@ -445,8 +516,7 @@ function PixelTrees({ theme = "light" }) {
 
         const drawTree = (t, nowSec) => {
             const { bp, px, leftX, groundY } = t;
-            const season = SEASON_PALETTES[t.seasonIdx];
-            const palette = themeRef.current === "dark" ? season.dark : season.light;
+            const palette = getBlendedPalette(t.seasonIdx, t.colorPhase, themeRef.current === "dark");
 
             // Softer, lighter editorial opacity so the trees breathe gently behind cards
             const baseAlpha = themeRef.current === "dark" ? 0.36 : 0.42;
@@ -454,20 +524,29 @@ function PixelTrees({ theme = "light" }) {
 
             let bloomProgress = 1;
             let fallProgress = 0;
+            let branchVisible = 1;
             if (t.phase === "bloom") {
                 bloomProgress = Math.min(1, t.timer / t.bloomDur);
             } else if (t.phase === "fall") {
                 fallProgress = Math.min(1, t.timer / t.fallDur);
             } else if (t.phase === "bare") {
                 bloomProgress = 0;
+            } else if (t.phase === "wither") {
+                bloomProgress = 0;
+                // Slowly shrink branches from outer tips down to root base (1 -> 0)
+                branchVisible = Math.max(0, 1 - t.timer / t.witherDur);
+            } else if (t.phase === "grow_trunk") {
+                bloomProgress = 0;
+                // Smoothly grow new tree upward from small sprout at groundY to full height (0 -> 1)
+                branchVisible = Math.min(1, Math.pow(t.timer / t.growDur, 0.85));
             }
 
             // Grounded soil shadow strip hugging the footer top edge right under the trunk
-            const trunkAnchorX = leftX + (t.kind === "hero" ? 15 : t.kind === "sapling" ? 14 : 22) * px;
+            const trunkAnchorX = leftX + (bp.baseX ?? 15) * px;
             ctx.save();
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.22 : 0.14;
+            ctx.globalAlpha = (themeRef.current === "dark" ? 0.22 : 0.14) * Math.max(0.25, branchVisible);
             ctx.fillStyle = palette.B;
-            const stripW = (t.kind === "hero" ? 26 : t.kind === "sapling" ? 12 : 18) * px;
+            const stripW = (t.kind === "hero" ? 26 : t.kind === "sapling" ? 12 : 18) * px * Math.max(0.3, branchVisible);
             ctx.fillRect(Math.round(trunkAnchorX - stripW / 2), groundY - Math.round(px * 0.5), stripW, Math.round(px * 0.65));
 
             // Main tree pixels (rooted firmly at groundY)
@@ -486,6 +565,8 @@ function PixelTrees({ theme = "light" }) {
                     if (ch === ".") continue;
 
                     if (ch === "B") {
+                        const bm = bp.branchMeta[`${y},${x}`];
+                        if (bm && bm.growOrder > branchVisible) continue;
                         ctx.fillStyle = palette.B;
                         ctx.fillRect(Math.round(leftX + x * px), Math.round(drawY), px, px);
                         continue;
@@ -494,7 +575,7 @@ function PixelTrees({ theme = "light" }) {
                     // Leaf pixel
                     const lm = bp.leafMeta[`${y},${x}`];
                     if (!lm) continue;
-                    if (t.phase === "bare") continue;
+                    if (t.phase === "bare" || t.phase === "wither" || t.phase === "grow_trunk") continue;
                     if (t.phase === "bloom" && lm.bloomOrder > bloomProgress) continue;
                     if (t.phase === "fall") {
                         if (lm.dropped) continue;
@@ -557,8 +638,8 @@ function PixelTrees({ theme = "light" }) {
 
             // Top corner hanging pixel bushes tucked cleanly under .app-nav border
             if (vw >= 960) {
-                drawHangingBush(topBushes[0], trees[0].seasonIdx, nowSec);
-                drawHangingBush(topBushes[1], trees[1].seasonIdx, nowSec);
+                drawHangingBush(topBushes[0], trees[0].seasonIdx, trees[0].colorPhase, nowSec);
+                drawHangingBush(topBushes[1], trees[1].seasonIdx, trees[1].colorPhase, nowSec);
             }
 
             // Only show grounded side trees when screen has breathing room
@@ -589,12 +670,23 @@ function PixelTrees({ theme = "light" }) {
                             }
                         }
 
-                        // Slowly fade settled ground leaves during bare winter rest
-                        if (t.phase === "bare") {
-                            for (const p of t.fallenPile) p.alpha = Math.max(0, p.alpha - dt * 0.25);
+                        // Smooth color morphing across seasons while tree is alive & shedding
+                        if (t.phase === "alive") {
+                            t.colorPhase = Math.min(0.65, (t.timer / t.aliveDur) * 0.65);
+                        } else if (t.phase === "fall") {
+                            t.colorPhase = Math.min(1, 0.65 + (t.timer / t.fallDur) * 0.35);
+                        } else if (t.phase === "grow_trunk" || t.phase === "bloom") {
+                            t.colorPhase = 0;
                         }
 
-                        // Unhurried seasonal cycle (always rooted firmly in the same spot!)
+                        // Slowly fade settled ground leaves during bare winter rest & branch wither
+                        if (t.phase === "bare" || t.phase === "wither") {
+                            for (const p of t.fallenPile) p.alpha = Math.max(0, p.alpha - dt * 0.35);
+                        }
+
+                        // Unhurried seasonal cycle:
+                        // After 4 full seasonal cycles -> branches slowly disappear (wither) ->
+                        // relocate X position (same groundY!) with a brand new tree growing small -> tall!
                         if (t.phase === "alive" && t.timer >= t.aliveDur) {
                             t.phase = "fall";
                             t.timer = 0;
@@ -602,7 +694,32 @@ function PixelTrees({ theme = "light" }) {
                             t.phase = "bare";
                             t.timer = 0;
                         } else if (t.phase === "bare" && t.timer >= t.bareDur) {
-                            resetLeavesForNextSeason(t);
+                            t.cyclesCompleted += 1;
+                            if (t.cyclesCompleted >= t.cyclesBeforeMove) {
+                                t.phase = "wither";
+                                t.timer = 0;
+                            } else {
+                                resetLeavesForNextSeason(t);
+                                t.colorPhase = 0;
+                                t.phase = "bloom";
+                                t.timer = 0;
+                            }
+                        } else if (t.phase === "wither" && t.timer >= t.witherDur) {
+                            // Tree completely disappeared: plant a brand-new tree at a different X on the same groundY!
+                            const newSeed = Math.floor(Math.random() * 90000) + 1000;
+                            const nextSeason = (t.seasonIdx + 1) % SEASON_PALETTES.length;
+                            const newBp = generateTreeBlueprint(t.kind, newSeed);
+                            t.bp = newBp;
+                            t.seasonIdx = nextSeason;
+                            t.colorPhase = 0;
+                            t.cyclesCompleted = 0;
+                            t.fallenPile = [];
+                            t.fallingLeaves = [];
+                            t.leftX = pickNewTreeX(t.kind, newBp.W * t.px, vw, t.leftX);
+                            randomizeTreeDurations(t);
+                            t.phase = "grow_trunk";
+                            t.timer = 0;
+                        } else if (t.phase === "grow_trunk" && t.timer >= t.growDur) {
                             t.phase = "bloom";
                             t.timer = 0;
                         } else if (t.phase === "bloom" && t.timer >= t.bloomDur) {

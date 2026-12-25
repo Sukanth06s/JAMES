@@ -179,7 +179,7 @@ textarea {
 
 .brand-row {
     width: 100%;
-    max-width: 1220px;
+    max-width: min(1480px, 94vw);
     margin: 0 auto;
     display: flex;
     justify-content: space-between;
@@ -356,8 +356,8 @@ textarea {
 
 .page-header {
     width: 100%;
-    max-width: 1220px;
-    margin: 0 auto 16px;
+    max-width: min(1480px, 94vw);
+    margin: 0 auto 12px;
     display: flex;
     justify-content: space-between;
     align-items: flex-end;
@@ -522,11 +522,11 @@ textarea {
 
 .chat-workspace-grid {
     width: 100%;
-    max-width: 1220px;
+    max-width: min(1480px, 94vw);
     margin: 0 auto;
-    padding: 20px 20px 24px;
+    padding: 14px 24px 16px;
     display: grid;
-    grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.9fr);
+    grid-template-columns: minmax(0, 1.6fr) minmax(320px, 0.85fr);
     gap: 20px;
     align-items: start;
 }
@@ -543,9 +543,8 @@ textarea {
 }
 
 .chat-container {
-    height: calc(100vh - 215px);
-    min-height: 490px;
-    max-height: 760px;
+    height: calc(100vh - 268px);
+    min-height: 430px;
     width: 100%;
     display: flex;
     flex-direction: column;
@@ -988,9 +987,8 @@ textarea {
     display: flex;
     flex-direction: column;
     gap: 12px;
-    height: calc(100vh - 148px);
-    min-height: 560px;
-    max-height: 825px;
+    height: calc(100vh - 210px);
+    min-height: 460px;
     overflow: hidden;
 }
 
@@ -1306,9 +1304,9 @@ textarea {
 .episode-view,
 .memory-view {
     width: 100%;
-    max-width: 1220px;
+    max-width: min(1480px, 94vw);
     margin: 0 auto;
-    padding: 20px 20px 28px;
+    padding: 16px 24px 24px;
 }
 
 .bento-2x2 {
@@ -2486,9 +2484,9 @@ textarea {
 
 .vis-view {
     width: 100%;
-    max-width: 1220px;
+    max-width: min(1480px, 94vw);
     margin: 0 auto;
-    padding: 20px 20px 28px;
+    padding: 14px 24px 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -2719,8 +2717,8 @@ textarea {
     background: #f9fcfa;
     border: 1px solid var(--border);
     border-radius: 14px;
-    min-height: 580px;
-    height: calc(100vh - 295px);
+    min-height: 400px;
+    height: calc(100vh - 285px);
     overflow: hidden;
     box-shadow: var(--shadow);
 }
@@ -2876,8 +2874,8 @@ textarea {
     border-radius: 14px;
     padding: 16px;
     box-shadow: var(--shadow);
-    min-height: 580px;
-    height: calc(100vh - 295px);
+    min-height: 400px;
+    height: calc(100vh - 285px);
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -3304,10 +3302,117 @@ textarea {
     color: #f5f5f5;
 }
 
-.pill-toggle-btn.music-btn.on {
+.music-control-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px 4px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
     background: var(--surface-soft);
+    transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.music-control-pill.on {
     border-color: var(--marvel-accent);
+}
+
+.music-pill-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 2px 4px;
+    white-space: nowrap;
+}
+
+.music-control-pill.on .music-pill-toggle {
     color: var(--marvel-accent);
+}
+
+.music-vol-slider {
+    width: 64px;
+    height: 4px;
+    margin: 0;
+    cursor: pointer;
+    accent-color: var(--marvel-accent);
+}
+
+.music-vol-pct {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--text-light);
+    min-width: 28px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Lock outer page scrollbar cleanly on desktop single-screen tabs */
+@media (min-width: 1025px) and (min-height: 600px) {
+    .app-shell.screen-locked {
+        height: 100vh;
+        overflow: hidden;
+    }
+
+    .app-shell.screen-locked .main-content {
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+    }
+
+    .app-shell.screen-locked .chat-workspace-grid {
+        height: 100%;
+        min-height: 0;
+        align-items: stretch;
+        padding: 14px 24px 16px;
+    }
+
+    .app-shell.screen-locked .chat-workspace-grid .chat-view {
+        height: 100%;
+        min-height: 0;
+        overflow: hidden;
+    }
+
+    .app-shell.screen-locked .chat-container {
+        flex: 1;
+        height: auto;
+        min-height: 0;
+        max-height: none;
+    }
+
+    .app-shell.screen-locked .timings-panel {
+        height: 100%;
+        min-height: 0;
+        max-height: none;
+    }
+
+    .app-shell.screen-locked .vis-view {
+        height: 100%;
+        min-height: 0;
+        overflow: hidden;
+    }
+
+    .app-shell.screen-locked .vis-workspace {
+        flex: 1;
+        min-height: 0;
+    }
+
+    .app-shell.screen-locked .vis-canvas-card,
+    .app-shell.screen-locked .vis-inspector {
+        height: 100%;
+        min-height: 0;
+    }
+
+    .app-shell.screen-locked .tut-view {
+        height: 100%;
+        min-height: 0;
+        overflow: hidden;
+    }
 }
 
 .pill-toggle-btn.marvel-btn.on {
@@ -3814,17 +3919,22 @@ textarea {
 }
 
 /* =========================================================
-   INTERACTIVE TUTORIAL / GUIDE PAGE
+   INTERACTIVE TUTORIAL / GUIDE PAGE (FULL-SCREEN STEPPER)
    ========================================================= */
 
 .tut-view {
     width: 100%;
-    max-width: 1220px;
+    max-width: min(1480px, 94vw);
     margin: 0 auto;
-    padding: 20px 20px 36px;
+    padding: 14px 24px 16px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
+}
+
+.tut-page-header {
+    margin-bottom: 0;
+    max-width: none;
 }
 
 .tut-cta-btn {
@@ -3861,95 +3971,209 @@ textarea {
     color: var(--text-dark);
 }
 
-.tut-layout {
-    width: 100%;
-    max-width: 1220px;
-    margin: 0 auto;
-    display: grid;
-    grid-template-columns: 200px minmax(0, 1fr);
-    gap: 18px;
-    align-items: start;
-}
-
-.tut-toc {
-    position: sticky;
-    top: 16px;
+.tut-stepper-shell {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 14px;
-    padding: 14px;
+    padding: 10px 14px 8px;
+    box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
     gap: 8px;
 }
 
-.tut-toc a {
+.tut-stepper-row {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.tut-step-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: var(--surface-soft);
+    color: var(--text-muted);
     font-size: 12.5px;
     font-weight: 600;
-    color: var(--text-muted);
-    text-decoration: none;
-    padding: 5px 8px;
-    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
 }
 
-.tut-toc a:hover {
+.tut-step-pill:hover {
     background: var(--surface-tint);
-    color: var(--primary-deep);
-}
-
-.tut-content {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-}
-
-.tut-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 22px 24px;
-    box-shadow: var(--shadow);
-}
-
-.tut-card h3 {
-    margin: 4px 0 6px;
-    font-size: 19px;
     color: var(--text-dark);
 }
 
+.tut-step-pill.active {
+    background: var(--primary-soft);
+    border-color: var(--primary);
+    color: var(--primary-deep);
+}
+
+.tut-step-pill.done {
+    color: var(--primary-dark);
+}
+
+.tut-step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.tut-step-pill.active .tut-step-num {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+}
+
+.tut-step-pill.done .tut-step-num {
+    background: var(--primary-soft);
+    border-color: var(--primary);
+    color: var(--primary-dark);
+}
+
+.tut-progress-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--surface-soft);
+    overflow: hidden;
+}
+
+.tut-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--primary);
+    transition: width 0.28s ease;
+}
+
+.tut-stage-card {
+    flex: 1;
+    min-height: 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 22px 26px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 16px;
+    animation: tutStepIn 0.24s ease-out;
+}
+
+@keyframes tutStepIn {
+    from {
+        opacity: 0;
+        transform: translateY(6px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.tut-stage-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.tut-stage-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 14px;
+}
+
+.tut-stage-head h3 {
+    margin: 4px 0 0;
+    font-size: 22px;
+    color: var(--text-dark);
+}
+
+.tut-step-content {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
 .tut-lead {
-    margin: 0 0 16px;
-    font-size: 13.5px;
+    margin: 0;
+    font-size: 14px;
     color: var(--text-muted);
     line-height: 1.5;
 }
 
-.tut-pipeline-row {
+.tut-stage-footer {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-bottom: 14px;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+}
+
+.tut-step-counter {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-light);
+}
+
+.tut-pipeline-row {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+    align-items: stretch;
 }
 
 .tut-pipe-cell {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
+    min-width: 0;
 }
 
 .tut-pipe-btn {
+    flex: 1;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 2px;
-    padding: 10px 14px;
-    border-radius: 11px;
+    justify-content: center;
+    gap: 4px;
+    padding: 14px 16px;
+    border-radius: 12px;
     border: 1px solid var(--border-strong);
     background: var(--surface-soft);
     color: var(--text);
     cursor: pointer;
-    font-size: 13px;
+    font-size: 13.5px;
+    text-align: left;
+    min-height: 76px;
+    transition: all 0.16s ease;
+}
+
+.tut-pipe-btn:hover {
+    border-color: var(--primary);
 }
 
 .tut-pipe-btn.active {
@@ -3968,51 +4192,52 @@ textarea {
 .tut-pipe-arrow {
     color: var(--text-light);
     font-weight: 700;
+    flex-shrink: 0;
 }
 
 .tut-pipe-explain {
-    padding: 14px 16px;
-    border-radius: 12px;
+    padding: 18px 22px;
+    border-radius: 14px;
     background: var(--surface-soft);
     border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 12px;
 }
 
 .tut-pipe-summary {
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 16px;
+    font-weight: 650;
     color: var(--text-dark);
 }
 
 .tut-example-box {
-    padding: 9px 12px;
-    border-radius: 9px;
+    padding: 12px 15px;
+    border-radius: 10px;
     background: var(--surface);
     border: 1px solid var(--border);
-    font-size: 13px;
+    font-size: 14px;
     color: var(--text);
 }
 
 .tut-note-text {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--text-muted);
-    line-height: 1.45;
+    line-height: 1.5;
 }
 
-.tut-shape-grid {
+.tut-shape-grid.tut-grid-2x2 {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
 }
 
 .tut-shape-item {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 12px;
-    border-radius: 12px;
+    gap: 16px;
+    padding: 18px 20px;
+    border-radius: 14px;
     background: var(--surface-soft);
     border: 1px solid var(--border);
 }
@@ -4022,33 +4247,33 @@ textarea {
 }
 
 .tut-shape-item strong {
-    font-size: 13.5px;
+    font-size: 15px;
     color: var(--text-dark);
 }
 
 .tut-shape-item p {
-    margin: 4px 0 0;
-    font-size: 12.5px;
+    margin: 6px 0 0;
+    font-size: 13.5px;
     color: var(--text-muted);
-    line-height: 1.45;
+    line-height: 1.5;
 }
 
 .tut-color-strip {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 14px;
+    gap: 10px;
+    margin-top: 2px;
 }
 
 .tut-color-pill {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 6px 11px;
+    gap: 8px;
+    padding: 8px 14px;
     border-radius: 999px;
     background: var(--surface-soft);
     border: 1px solid var(--border);
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--text);
 }
 
@@ -4059,74 +4284,77 @@ textarea {
     display: inline-block;
 }
 
-.tut-lines-grid {
+.tut-lines-grid.tut-grid-3x2 {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
 }
 
 .tut-line-card {
-    padding: 12px 14px;
-    border-radius: 12px;
+    padding: 14px 16px;
+    border-radius: 13px;
     background: var(--surface-soft);
     border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
 }
 
 .tut-mini-svg {
     width: 100%;
-    height: 56px;
+    height: 60px;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 9px;
 }
 
 .tut-line-card strong {
-    font-size: 13px;
+    font-size: 13.5px;
     color: var(--text-dark);
 }
 
 .tut-line-card p {
     margin: 0;
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--text-muted);
-    line-height: 1.45;
+    line-height: 1.48;
 }
 
 .tut-action-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
 }
 
 .tut-action-box {
-    padding: 14px;
-    border-radius: 12px;
+    padding: 18px 20px;
+    border-radius: 14px;
     background: var(--surface-soft);
     border: 1px solid var(--border);
 }
 
 .tut-action-box h4 {
-    margin: 8px 0 6px;
+    margin: 10px 0 8px;
     color: var(--text-dark);
-    font-size: 14.5px;
+    font-size: 16px;
 }
 
 .tut-action-box ul {
     margin: 0;
     padding-left: 18px;
-    font-size: 12.5px;
+    font-size: 13.5px;
     color: var(--text-muted);
-    line-height: 1.55;
+    line-height: 1.62;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
 }
 
 .tut-step-chip {
     display: inline-block;
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 800;
-    padding: 2px 8px;
+    padding: 3px 10px;
     border-radius: 999px;
     letter-spacing: 0.05em;
 }
@@ -4136,71 +4364,69 @@ textarea {
 .tut-step-chip.flush { background: var(--danger-soft); color: var(--danger); }
 
 .tut-tip-banner {
-    margin-top: 14px;
-    padding: 11px 14px;
-    border-radius: 10px;
+    padding: 13px 16px;
+    border-radius: 11px;
     background: var(--primary-soft);
     border: 1px solid #a7f3d0;
     color: var(--primary-deep);
-    font-size: 12.5px;
-    line-height: 1.45;
-}
-
-.tut-sandbox-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-    flex-wrap: wrap;
+    font-size: 13.5px;
+    line-height: 1.5;
 }
 
 .tut-sandbox-grid {
+    flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1.3fr) minmax(240px, 0.9fr);
-    gap: 14px;
+    grid-template-columns: minmax(0, 1.5fr) minmax(280px, 0.85fr);
+    gap: 18px;
     align-items: stretch;
 }
 
 .tut-sandbox-svg {
     width: 100%;
-    height: auto;
+    height: 100%;
+    max-height: 390px;
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: 14px;
     background: var(--surface-soft);
 }
 
 .tut-sandbox-panel {
-    padding: 16px;
-    border-radius: 12px;
+    padding: 20px 22px;
+    border-radius: 14px;
     background: var(--surface-soft);
     border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 11px;
 }
 
 .tut-sandbox-panel h4 {
     margin: 0;
-    font-size: 16px;
+    font-size: 18px;
     color: var(--text-dark);
 }
 
 .tut-sandbox-panel p {
     margin: 0;
-    font-size: 13px;
+    font-size: 13.5px;
     color: var(--text-muted);
-    line-height: 1.5;
+    line-height: 1.55;
 }
 
-@media (max-width: 900px) {
-    .tut-layout,
+@media (max-width: 1024px) {
+    .tut-stepper-row,
+    .tut-pipeline-row,
+    .tut-lines-grid.tut-grid-3x2,
+    .tut-action-grid,
+    .tut-shape-grid.tut-grid-2x2,
     .tut-sandbox-grid {
         grid-template-columns: 1fr;
     }
-    .tut-toc {
-        position: static;
-        flex-direction: row;
-        flex-wrap: wrap;
+    .tut-pipe-arrow {
+        display: none;
+    }
+    .tut-step-pill {
+        justify-content: flex-start;
     }
 }
 

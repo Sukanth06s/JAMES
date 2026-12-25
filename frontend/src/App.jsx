@@ -48,6 +48,14 @@ function App() {
       return true;
     }
   });
+  const [musicVolume, setMusicVolume] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem("james_spidey_volume"));
+      return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.45;
+    } catch {
+      return 0.45;
+    }
+  });
   const [musicState, setMusicState] = useState("stopped");
   const [menuOpen, setMenuOpen] = useState(false);
   const [transitionsEnabled, setTransitionsEnabled] = useState(() => {
@@ -69,6 +77,10 @@ function App() {
   useEffect(() => {
     return spideyGuitar.onStateChange(setMusicState);
   }, []);
+
+  useEffect(() => {
+    spideyGuitar.setVolume(musicVolume);
+  }, [musicVolume]);
 
   function toggleTheme() {
     setTheme((prev) => {
@@ -93,11 +105,36 @@ function App() {
   function toggleMusic() {
     setMusicEnabled((prev) => {
       const next = !prev;
+      if (next && musicVolume <= 0.01) {
+        setMusicVolume(0.45);
+        try {
+          localStorage.setItem("james_spidey_volume", "0.45");
+        } catch {}
+      }
       try {
         localStorage.setItem("james_spidey_music", String(next));
       } catch {}
       return next;
     });
+  }
+
+  function handleVolumeChange(val) {
+    const num = Math.max(0, Math.min(1, Number(val)));
+    setMusicVolume(num);
+    try {
+      localStorage.setItem("james_spidey_volume", String(num));
+    } catch {}
+    if (num > 0 && !musicEnabled) {
+      setMusicEnabled(true);
+      try {
+        localStorage.setItem("james_spidey_music", "true");
+      } catch {}
+    } else if (num === 0 && musicEnabled) {
+      setMusicEnabled(false);
+      try {
+        localStorage.setItem("james_spidey_music", "false");
+      } catch {}
+    }
   }
 
   function handleViewChange(view) {
@@ -138,9 +175,11 @@ function App() {
     }
   }
 
+  const isScreenLocked = activeView === "chat" || activeView === "visualiser" || activeView === "guide";
+
   return (
     <div
-      className={`app-shell ${marvelMode ? "marvel-active" : ""}`}
+      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
       data-theme={theme}
     >
         <PixelTrees theme={theme} />
@@ -197,22 +236,38 @@ function App() {
                     </button>
 
                     {marvelMode && (
-                        <button
-                            type="button"
-                            className={`pill-toggle-btn music-btn ${musicEnabled ? "on" : ""}`}
-                            onClick={toggleMusic}
-                            title={
-                                musicEnabled
-                                    ? musicState === "blocked"
-                                        ? "Click anywhere or here to start Spidey's guitar melody"
-                                        : "Turn off Spidey's acoustic guitar melody"
-                                    : "Play Spidey's smooth acoustic guitar melody"
-                            }
-                            aria-pressed={musicEnabled}
-                        >
-                            <span aria-hidden="true">{musicEnabled ? "\u266B" : "\u2715"}</span>
-                            {musicEnabled ? (musicState === "blocked" ? "Play" : "Music: On") : "Music: Off"}
-                        </button>
+                        <div className={`music-control-pill ${musicEnabled ? "on" : ""}`}>
+                            <button
+                                type="button"
+                                className="music-pill-toggle"
+                                onClick={toggleMusic}
+                                title={
+                                    musicEnabled
+                                        ? musicState === "blocked"
+                                            ? "Click anywhere or here to start Spidey's guitar melody"
+                                            : "Mute Spidey's acoustic guitar melody"
+                                        : "Play Spidey's smooth acoustic guitar melody"
+                                }
+                                aria-pressed={musicEnabled}
+                            >
+                                <span aria-hidden="true">{musicEnabled ? "\u266B" : "\u2715"}</span>
+                                {musicEnabled ? (musicState === "blocked" ? "Play" : "Music") : "Muted"}
+                            </button>
+                            <input
+                                type="range"
+                                className="music-vol-slider"
+                                min="0"
+                                max="1"
+                                step="0.05"
+                                value={musicEnabled ? musicVolume : 0}
+                                onChange={(e) => handleVolumeChange(e.target.value)}
+                                aria-label="Guitar melody volume"
+                                title={`Guitar volume: ${Math.round((musicEnabled ? musicVolume : 0) * 100)}%`}
+                            />
+                            <span className="music-vol-pct">
+                                {Math.round((musicEnabled ? musicVolume : 0) * 100)}%
+                            </span>
+                        </div>
                     )}
 
                     <div className="header-menu-wrap">

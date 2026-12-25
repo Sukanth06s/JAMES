@@ -75,6 +75,7 @@ class SpideyGuitarEngine {
         this.phraseIdx = 0;
         this.nextNoteTime = 0;
         this.running = false;
+        this.volume = 0.45;
         this.unlockAttached = false;
         this.state = "stopped"; // "playing" | "blocked" | "stopped"
         this.listeners = new Set();
@@ -213,6 +214,21 @@ class SpideyGuitarEngine {
         osc2.stop(when + duration + 0.04);
     }
 
+    setVolume(nextVol) {
+        const clamped = Math.max(0, Math.min(1, Number(nextVol)));
+        if (Number.isNaN(clamped)) return;
+        this.volume = clamped;
+        if (this.ctx && this.master && this.running && this.ctx.state === "running") {
+            const now = this.ctx.currentTime;
+            this.master.gain.cancelScheduledValues(now);
+            this.master.gain.setTargetAtTime(Math.max(0.0001, clamped * 0.85), now, 0.045);
+        }
+    }
+
+    getVolume() {
+        return this.volume;
+    }
+
     attachUnlockListeners() {
         if (this.unlockAttached || typeof window === "undefined") return;
         this.unlockAttached = true;
@@ -276,7 +292,7 @@ class SpideyGuitarEngine {
             const now = ctx.currentTime;
             this.master.gain.cancelScheduledValues(now);
             this.master.gain.setValueAtTime(Math.max(0.0001, this.master.gain.value), now);
-            this.master.gain.linearRampToValueAtTime(0.42, now + 0.35);
+            this.master.gain.linearRampToValueAtTime(Math.max(0.0001, this.volume * 0.85), now + 0.35);
             if (this.nextNoteTime < now) {
                 this.nextNoteTime = now + 0.06;
             }
@@ -325,7 +341,7 @@ class SpideyGuitarEngine {
             if (!this.running && this.master) {
                 const now = ctx.currentTime;
                 this.master.gain.cancelScheduledValues(now);
-                this.master.gain.setValueAtTime(0.36, now);
+                this.master.gain.setValueAtTime(Math.max(0.0001, this.volume * 0.8), now);
             }
             const phrase = CHORD_BARS[this.phraseIdx];
             const bar = phrase[this.barIdx];
