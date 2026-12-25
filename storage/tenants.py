@@ -11,15 +11,17 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from config import MEMORY_PATH
 from storage.db import (
+    clear_all_memory,
     ensure_pg_schema,
     reset_current_database_url,
     reset_current_user_id,
@@ -27,6 +29,8 @@ from storage.db import (
     set_current_database_url,
     set_current_user_id,
 )
+
+RETENTION_DAYS = 30
 
 _TENANTS_FILE = os.path.join(MEMORY_PATH, "_tenants.json")
 _SECRET_FILE = os.path.join(MEMORY_PATH, ".oracle_secret")
@@ -224,11 +228,121 @@ def create_tenant(
     }
 
 
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _compute_days_remaining(retention_until: str | None, now: datetime | None = None) -> int | None:
+    dt = _parse_iso_dt(retention_until)
+    if dt is None:
+        return None
+    ref = now or datetime.now(timezone.utc)
+    secs = (dt - ref).total_seconds()
+    if secs <= 0:
+        return 0
+    return int(math.ceil(secs / 86400.0))
+
+
+def _has_other_active_token_for_user(
+    tenants: dict[str, dict],
+    exclude_tok_hash: str,
+    user_id: str,
+    storage_mode: str,
+) -> bool:
+    for other_hash, other_rec in tenants.items():
+        if other_hash == exclude_tok_hash or not isinstance(other_rec, dict):
+            continue
+        if other_rec.get("revoked"):
+            continue
+        if (other_rec.get("user_id") or "") == user_id and (other_rec.get("storage_mode") or "local") == storage_mode:
+            return True
+    return False
+
+
+def _wipe_tenant_memory(rec: dict) -> None:
+    """Wipe all stored memory (observations, episodes, candidates, stable memory, logs, vectors) for a tenant."""
+    mode = rec.get("storage_mode", "local")
+    db_url = _decrypt_str(rec.get("database_url_enc", "")) if mode == "postgres" else ""
+    uid = rec.get("user_id", "")
+    if not uid:
+        return
+    t_uid = set_current_user_id(uid)
+    t_db = set_current_database_url(db_url)
+    try:
+        clear_all_memory()
+        try:
+            from core.embeddings import reset_in_memory_vectors
+            reset_in_memory_vectors()
+        except Exception as exc:
+            logging.warning("Could not reset in-memory vectors for user_id=%s: %s", uid, exc)
+    finally:
+        reset_current_database_url(t_db)
+        reset_current_user_id(t_uid)
+
+
+def _derive_memory_status(rec: dict) -> str:
+    if not rec.get("revoked"):
+        return "active"
+    return rec.get("memory_status") or "retained_30d"
+
+
+def purge_expired_retained_tenants() -> int:
+    """Purge memory and encrypted credentials for any revoked tenant past its 30-day retention window."""
+    now = datetime.now(timezone.utc)
+    purged = 0
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        changed = False
+        for tok_hash, rec in tenants.items():
+            if not isinstance(rec, dict) or not rec.get("revoked"):
+                continue
+            if rec.get("memory_status") != "retained_30d":
+                continue
+            ret_dt = _parse_iso_dt(rec.get("retention_until"))
+            if ret_dt is None or ret_dt > now:
+                continue
+            uid = rec.get("user_id", "")
+            mode = rec.get("storage_mode", "local")
+            if _has_other_active_token_for_user(tenants, tok_hash, uid, mode):
+                rec["token_enc"] = ""
+                rec["database_url_enc"] = ""
+                rec["memory_status"] = "retained_shared"
+                rec["retention_until"] = None
+                changed = True
+                continue
+            try:
+                _wipe_tenant_memory(rec)
+            except Exception as exc:
+                logging.warning("Retention purge failed for user_id=%s token_id=%s: %s", uid, rec.get("token_id"), exc)
+                continue
+            rec["token_enc"] = ""
+            rec["database_url_enc"] = ""
+            rec["memory_status"] = "deleted"
+            rec["memory_deleted_at"] = now.isoformat()
+            rec["retention_until"] = None
+            changed = True
+            purged += 1
+            logging.info("Purged expired retained memory for user_id=%s token_id=%s", uid, rec.get("token_id"))
+        if changed:
+            _save_tenants(tenants)
+    return purged
+
+
 def list_tenants_for_owner(owner_auth_id: str) -> list[dict]:
     """Return masked tenant token metadata owned by the given authenticated Supabase user."""
     owner = (owner_auth_id or "").strip()
     if not owner:
         return []
+    purge_expired_retained_tenants()
+    now = datetime.now(timezone.utc)
     with _TENANTS_LOCK:
         tenants = _load_tenants()
 
@@ -238,6 +352,9 @@ def list_tenants_for_owner(owner_auth_id: str) -> list[dict]:
             continue
         if (rec.get("owner_auth_id") or "") != owner:
             continue
+        mem_status = _derive_memory_status(rec)
+        ret_until = rec.get("retention_until")
+        days_left = _compute_days_remaining(ret_until, now) if mem_status == "retained_30d" else None
         items.append(
             {
                 "token_id": rec.get("token_id") or tok_hash[:12],
@@ -245,9 +362,13 @@ def list_tenants_for_owner(owner_auth_id: str) -> list[dict]:
                 "label": rec.get("label", "user"),
                 "storage_mode": rec.get("storage_mode", "local"),
                 "token_preview": rec.get("token_preview") or "jm_...",
-                "recoverable": bool(rec.get("token_enc")),
+                "recoverable": bool(rec.get("token_enc")) and not rec.get("revoked"),
                 "created_at": rec.get("created_at", ""),
                 "revoked": bool(rec.get("revoked", False)),
+                "revoked_at": rec.get("revoked_at"),
+                "memory_status": mem_status,
+                "retention_until": ret_until,
+                "days_remaining": days_left,
             }
         )
     items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
@@ -285,24 +406,183 @@ def reveal_tenant_token(token_id: str, owner_auth_id: str) -> dict | None:
     return None
 
 
-def revoke_tenant(token_id: str, owner_auth_id: str) -> bool:
-    """Revoke a tenant MCP token owned by the given authenticated Supabase user."""
+def revoke_tenant(
+    token_id: str,
+    owner_auth_id: str,
+    delete_mode: str = "retain_30d",
+) -> dict | None:
+    """Revoke a tenant MCP token and either retain memory for 30 days or delete it immediately."""
     clean_tid = (token_id or "").strip()
     owner = (owner_auth_id or "").strip()
+    mode_choice = (delete_mode or "retain_30d").strip().lower()
+    if mode_choice not in ("retain_30d", "delete_now"):
+        raise ValueError("Invalid delete_mode; expected 'retain_30d' or 'delete_now'.")
     if not clean_tid or not owner:
-        return False
+        return None
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
     with _TENANTS_LOCK:
         tenants = _load_tenants()
         for tok_hash, rec in tenants.items():
             if not isinstance(rec, dict):
                 continue
             rec_tid = rec.get("token_id") or tok_hash[:12]
-            if rec_tid == clean_tid and (rec.get("owner_auth_id") or "") == owner:
-                rec["revoked"] = True
-                rec["revoked_at"] = datetime.now(timezone.utc).isoformat()
+            if rec_tid != clean_tid or (rec.get("owner_auth_id") or "") != owner:
+                continue
+
+            uid = rec.get("user_id", "")
+            storage_mode = rec.get("storage_mode", "local")
+            shared_active = _has_other_active_token_for_user(tenants, tok_hash, uid, storage_mode)
+            rec["revoked"] = True
+            rec["revoked_at"] = rec.get("revoked_at") or now_iso
+            rec["token_enc"] = ""
+
+            if mode_choice == "delete_now":
+                if shared_active:
+                    rec["database_url_enc"] = ""
+                    rec["memory_status"] = "retained_shared"
+                    rec["retention_until"] = None
+                    _save_tenants(tenants)
+                    return {
+                        "token_id": rec_tid,
+                        "user_id": uid,
+                        "memory_status": "retained_shared",
+                        "retention_until": None,
+                        "days_remaining": None,
+                        "shared_active": True,
+                        "message": (
+                            f"Endpoint revoked. Memory for '{uid}' was NOT deleted because another "
+                            "active endpoint still uses the same User ID."
+                        ),
+                    }
+                _wipe_tenant_memory(rec)
+                rec["database_url_enc"] = ""
+                rec["memory_status"] = "deleted"
+                rec["memory_deleted_at"] = now_iso
+                rec["retention_until"] = None
                 _save_tenants(tenants)
-                return True
-    return False
+                return {
+                    "token_id": rec_tid,
+                    "user_id": uid,
+                    "memory_status": "deleted",
+                    "retention_until": None,
+                    "days_remaining": None,
+                    "shared_active": False,
+                    "message": f"Endpoint revoked and all stored memory for '{uid}' was permanently deleted.",
+                }
+
+            # retain_30d
+            if shared_active:
+                rec["memory_status"] = "retained_shared"
+                rec["retention_until"] = None
+                _save_tenants(tenants)
+                return {
+                    "token_id": rec_tid,
+                    "user_id": uid,
+                    "memory_status": "retained_shared",
+                    "retention_until": None,
+                    "days_remaining": None,
+                    "shared_active": True,
+                    "message": (
+                        f"Endpoint revoked. Memory for '{uid}' remains active because another "
+                        "endpoint shares this User ID."
+                    ),
+                }
+            ret_until = (now + timedelta(days=RETENTION_DAYS)).isoformat()
+            rec["memory_status"] = "retained_30d"
+            rec["retention_until"] = ret_until
+            _save_tenants(tenants)
+            return {
+                "token_id": rec_tid,
+                "user_id": uid,
+                "memory_status": "retained_30d",
+                "retention_until": ret_until,
+                "days_remaining": RETENTION_DAYS,
+                "shared_active": False,
+                "message": (
+                    f"Endpoint revoked. Memory for '{uid}' is retained read-only for {RETENTION_DAYS} days. "
+                    f"You can view it using token ID '{rec_tid}'."
+                ),
+            }
+    return None
+
+
+def resolve_token_for_inspect(identifier: str | None, owner_auth_id: str | None = None) -> dict | None:
+    """Resolve an active token OR an owner's revoked retained token_id for read-only Memory Explorer inspection."""
+    ident = (identifier or "").strip()
+    owner = (owner_auth_id or "").strip()
+    if not ident:
+        return None
+    purge_expired_retained_tenants()
+    now = datetime.now(timezone.utc)
+
+    # 1. Try active env-configured tokens first
+    active = resolve_token(ident)
+    if active is not None:
+        tok_hash = _hash_token(ident)
+        with _TENANTS_LOCK:
+            tenants = _load_tenants()
+            rec = tenants.get(tok_hash)
+        if rec:
+            active["token_id"] = rec.get("token_id") or tok_hash[:12]
+        active["revoked"] = False
+        active["memory_status"] = "active"
+        active["retention_until"] = None
+        active["days_remaining"] = None
+        return active
+
+    # 2. Match _tenants.json by raw token hash OR by token_id (for revoked/retained inspection)
+    tok_hash = _hash_token(ident)
+    ident_low = ident.lower()
+    matched_hash = None
+    matched_rec = None
+    with _TENANTS_LOCK:
+        tenants = _load_tenants()
+        if tok_hash in tenants and isinstance(tenants[tok_hash], dict):
+            matched_hash = tok_hash
+            matched_rec = tenants[tok_hash]
+        else:
+            for th, rec in tenants.items():
+                if not isinstance(rec, dict):
+                    continue
+                rec_tid = (rec.get("token_id") or th[:12]).lower()
+                if rec_tid == ident_low:
+                    matched_hash = th
+                    matched_rec = rec
+                    break
+
+    if not matched_rec or matched_hash is None:
+        return None
+
+    rec_owner = matched_rec.get("owner_auth_id") or ""
+    if rec_owner and owner and rec_owner != owner:
+        raise PermissionError("This MCP key or token ID belongs to a different account.")
+    if matched_rec.get("revoked") and rec_owner and not owner:
+        raise PermissionError("Sign in with the owning account to view revoked memory.")
+
+    mem_status = _derive_memory_status(matched_rec)
+    if mem_status == "deleted":
+        raise ValueError("This endpoint's memory has been permanently deleted.")
+    if mem_status == "retained_30d":
+        days_left = _compute_days_remaining(matched_rec.get("retention_until"), now)
+        if days_left is not None and days_left <= 0:
+            raise ValueError("The 30-day retention period for this endpoint has expired.")
+    else:
+        days_left = None
+
+    mode = matched_rec.get("storage_mode", "local")
+    db_url = _decrypt_str(matched_rec.get("database_url_enc", "")) if mode == "postgres" else ""
+    return {
+        "token_id": matched_rec.get("token_id") or matched_hash[:12],
+        "user_id": matched_rec["user_id"],
+        "storage_mode": mode,
+        "database_url": db_url,
+        "owner_auth_id": rec_owner,
+        "revoked": bool(matched_rec.get("revoked", False)),
+        "memory_status": mem_status,
+        "retention_until": matched_rec.get("retention_until"),
+        "days_remaining": days_left,
+    }
 
 
 def resolve_token(raw_token: str | None) -> dict | None:

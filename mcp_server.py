@@ -94,7 +94,15 @@ with contextlib.redirect_stdout(sys.stderr):
         verify_access_token,
         verify_login_otp,
     )
-    from storage.tenants import create_tenant, list_tenants_for_owner, resolve_token, reveal_tenant_token, revoke_tenant
+    from storage.tenants import (
+        create_tenant,
+        list_tenants_for_owner,
+        purge_expired_retained_tenants,
+        resolve_token,
+        resolve_token_for_inspect,
+        reveal_tenant_token,
+        revoke_tenant,
+    )
 
 _LOCAL_USER_ID = (os.getenv("JAMES_USER_ID") or "default").strip() or "default"
 set_current_user_id(_LOCAL_USER_ID)
@@ -1055,19 +1063,31 @@ _SETUP_HTML = """<!doctype html>
             <div id="revealErr" class="err"></div>
             <div id="revealOut" class="box"></div>
           </div>
+          <div id="revokeModal" class="reveal-box" style="border-color:#fecaca;background:#fffafa">
+            <b id="revokeTitle">Revoke MCP Endpoint</b>
+            <p class="muted" style="margin:6px 0 8px">Revoking immediately blocks Gemini &amp; ChatGPT from using this endpoint URL. Choose what to do with the stored memory:</p>
+            <div class="row-actions">
+              <button type="button" class="btn-secondary btn-sm" onclick="confirmRevoke('retain_30d')">Keep Memory for 30 Days</button>
+              <button type="button" class="btn-danger" onclick="confirmRevoke('delete_now')">Delete All Memory Immediately</button>
+              <button type="button" class="btn-secondary btn-sm" onclick="closeRevoke()">Cancel</button>
+            </div>
+            <div id="revokeErr" class="err"></div>
+          </div>
+          <div id="revokeOk" class="ok"></div>
           <div id="tokensList"></div>
         </div>
 
         <div id="viewMemory" style="display:none">
-          <p class="muted">Paste your personal <code>jm_...</code> token (or full MCP URL), or click <b>Inspect</b> on a revealed endpoint.</p>
-          <label>MCP Token / Secure Key</label>
-          <input id="inspectToken" type="password" placeholder="jm_... or https://.../mcp?token=jm_..." autocomplete="off" />
+          <p class="muted">Paste your personal <code>jm_...</code> token, full MCP URL, or a revoked endpoint's <b>Token ID</b> (to view retained 30-day memory read-only).</p>
+          <label>MCP Token / URL / Revoked Token ID</label>
+          <input id="inspectToken" type="password" placeholder="jm_..., https://.../mcp?token=jm_..., or revoked token ID" autocomplete="off" />
           <div class="row-actions">
             <button type="button" class="btn-sm" onclick="inspectMemory()">Unlock &amp; View Memory</button>
             <button type="button" class="btn-secondary btn-sm" onclick="lockMemory()">Lock</button>
           </div>
           <div id="inspectErr" class="err"></div>
           <div id="memView" style="display:none">
+            <div id="memRetentionBanner" class="warn" style="display:none;margin-top:12px"></div>
             <div id="memStats" class="stats-row"></div>
             <div class="tabs" style="flex-wrap:wrap">
               <button type="button" class="tab active" data-memtab="episodes" onclick="switchMemTab('episodes')">Episodes</button>
@@ -1089,6 +1109,7 @@ _SETUP_HTML = """<!doctype html>
     let authToken = sessionStorage.getItem(TOKEN_KEY) || '';
     let revealedTokens = {};
     let pendingRevealId = '';
+    let pendingRevokeId = '';
     let unlockedMem = null;
     let activeMemTab = 'episodes';
 
@@ -1183,6 +1204,7 @@ _SETUP_HTML = """<!doctype html>
       authToken = '';
       revealedTokens = {};
       closeReveal();
+      closeRevoke();
       lockMemory();
       document.getElementById('appPanel').style.display = 'none';
       document.getElementById('userControls').style.display = 'none';
@@ -1257,19 +1279,34 @@ _SETUP_HTML = """<!doctype html>
       listEl.innerHTML = items.map(t => {
         const revTok = revealedTokens[t.token_id];
         const fullUrl = revTok ? `${base}/mcp?token=${revTok}` : '';
+        let statusTag = '';
+        let actions = '';
+        if (t.revoked) {
+          if (t.memory_status === 'retained_30d') {
+            const d = t.days_remaining != null ? `${t.days_remaining}d left` : '30d retention';
+            statusTag = ` &middot; <b>REVOKED</b> &middot; Retained (${escapeHtml(d)})`;
+            actions = `
+              <button type="button" class="btn-secondary btn-sm" onclick="inspectWithToken('${escapeHtml(t.token_id)}')">View Memory</button>
+              <button type="button" class="btn-danger" onclick="openRevoke('${escapeHtml(t.token_id)}', '${escapeHtml(t.user_id)}', true)">Delete Now</button>`;
+          } else if (t.memory_status === 'retained_shared') {
+            statusTag = ' &middot; <b>REVOKED</b> &middot; Shared Store Kept';
+          } else {
+            statusTag = ' &middot; <b>REVOKED</b> &middot; Memory Deleted';
+          }
+        } else {
+          actions = (revTok
+            ? `<button type="button" class="btn-sm" onclick="copyText('${escapeHtml(fullUrl)}', this)">Copy URL</button>
+               <button type="button" class="btn-secondary btn-sm" onclick="inspectWithToken('${escapeHtml(revTok)}')">Inspect</button>`
+            : (t.recoverable ? `<button type="button" class="btn-secondary btn-sm" onclick="openReveal('${escapeHtml(t.token_id)}', '${escapeHtml(t.user_id)}')">Reveal &amp; Copy URL</button>` : '<span class="muted">Legacy</span>'))
+            + ` <button type="button" class="btn-danger" onclick="openRevoke('${escapeHtml(t.token_id)}', '${escapeHtml(t.user_id)}', false)">Revoke</button>`;
+        }
         return `
         <div class="token-row">
           <div>
             <b>${escapeHtml(t.label)}</b> &middot; <code>${escapeHtml(t.user_id)}</code>
-            <div class="muted">${escapeHtml(t.token_preview)} &middot; ${escapeHtml(t.storage_mode)}${t.revoked ? ' &middot; <b>REVOKED</b>' : ''}</div>
+            <div class="muted">ID: <code>${escapeHtml(t.token_id)}</code> &middot; ${escapeHtml(t.token_preview)} &middot; ${escapeHtml(t.storage_mode)}${statusTag}</div>
           </div>
-          <div class="token-actions">
-            ${t.revoked ? '' : (revTok
-              ? `<button type="button" class="btn-sm" onclick="copyText('${escapeHtml(fullUrl)}', this)">Copy URL</button>
-                 <button type="button" class="btn-secondary btn-sm" onclick="inspectWithToken('${escapeHtml(revTok)}')">Inspect</button>`
-              : (t.recoverable ? `<button type="button" class="btn-secondary btn-sm" onclick="openReveal('${escapeHtml(t.token_id)}', '${escapeHtml(t.user_id)}')">Reveal &amp; Copy URL</button>` : '<span class="muted">Legacy</span>'))}
-            ${t.revoked ? '' : `<button type="button" class="btn-danger" onclick="revokeToken('${escapeHtml(t.token_id)}')">Revoke</button>`}
-          </div>
+          <div class="token-actions">${actions}</div>
         </div>`;
       }).join('');
     }
@@ -1327,17 +1364,38 @@ _SETUP_HTML = """<!doctype html>
       inspectMemory();
     }
 
-    async function revokeToken(tokenId) {
+    function openRevoke(tokenId, userId, alreadyRevoked) {
+      pendingRevokeId = tokenId;
+      document.getElementById('revokeTitle').textContent = alreadyRevoked
+        ? `Permanently delete retained memory for "${userId}"?`
+        : `Revoke MCP endpoint for "${userId}"`;
+      showMsg('revokeErr', '');
+      showMsg('revokeOk', '');
+      document.getElementById('revokeModal').style.display = 'block';
+    }
+
+    function closeRevoke() {
+      pendingRevokeId = '';
+      const rm = document.getElementById('revokeModal');
+      if (rm) rm.style.display = 'none';
+      showMsg('revokeErr', '');
+    }
+
+    async function confirmRevoke(deleteMode) {
+      if (!pendingRevokeId) return;
+      showMsg('revokeErr', '');
       const {res, data} = await apiFetch('/api/tenants/revoke', {
         method: 'POST',
-        body: JSON.stringify({token_id: tokenId}),
+        body: JSON.stringify({token_id: pendingRevokeId, delete_mode: deleteMode}),
       });
       if (res.status === 401) { signOut(); return; }
       if (!res.ok) {
-        showMsg('err', data.error || 'Could not revoke token');
+        showMsg('revokeErr', data.error || 'Could not revoke endpoint.');
         return;
       }
-      delete revealedTokens[tokenId];
+      delete revealedTokens[pendingRevokeId];
+      closeRevoke();
+      showMsg('revokeOk', data.message || 'Endpoint revoked.');
       loadTokens();
     }
 
@@ -1383,6 +1441,8 @@ _SETUP_HTML = """<!doctype html>
       if (inp) inp.value = '';
       const mv = document.getElementById('memView');
       if (mv) mv.style.display = 'none';
+      const mb = document.getElementById('memRetentionBanner');
+      if (mb) { mb.style.display = 'none'; mb.textContent = ''; }
       const ml = document.getElementById('memList');
       if (ml) ml.innerHTML = '';
       showMsg('inspectErr', '');
@@ -1400,7 +1460,7 @@ _SETUP_HTML = """<!doctype html>
       showMsg('inspectErr', '');
       const tok = (document.getElementById('inspectToken').value || '').trim();
       if (!tok) {
-        showMsg('inspectErr', 'Paste your jm_... token or full MCP URL first.');
+        showMsg('inspectErr', 'Paste your jm_... token, full MCP URL, or revoked token ID first.');
         return;
       }
       const {res, data} = await apiFetch('/api/memory/inspect', {
@@ -1413,6 +1473,17 @@ _SETUP_HTML = """<!doctype html>
         return;
       }
       unlockedMem = data;
+      const mb = document.getElementById('memRetentionBanner');
+      if (data.revoked) {
+        const retTxt = data.retention_until
+          ? `Deletes on ${new Date(data.retention_until).toLocaleDateString()} (${data.days_remaining != null ? data.days_remaining : 0} days left).`
+          : 'Memory kept because another active endpoint shares this User ID.';
+        mb.textContent = `Read-only view · Revoked endpoint (ID: ${data.token_id || ''}). ${retTxt}`;
+        mb.style.display = 'block';
+      } else {
+        mb.style.display = 'none';
+        mb.textContent = '';
+      }
       const c = data.counts || {};
       document.getElementById('memStats').innerHTML = `
         <span class="stat-pill">User: ${escapeHtml(data.user_id)} (${escapeHtml(data.storage_mode)})</span>
@@ -1734,10 +1805,18 @@ async def _handle_revoke_tenant(request):
         return err
     try:
         data = await request.json()
-        ok = await asyncio.to_thread(revoke_tenant, data.get("token_id", ""), owner_auth_id=user["user_id"])
-        if not ok:
+        delete_mode = (data.get("delete_mode") or "retain_30d").strip()
+        result = await asyncio.to_thread(
+            revoke_tenant,
+            data.get("token_id", ""),
+            owner_auth_id=user["user_id"],
+            delete_mode=delete_mode,
+        )
+        if not result:
             return JSONResponse({"error": "Token not found for your account."}, status_code=404)
-        return JSONResponse({"status": "revoked", "token_id": data.get("token_id", "")})
+        return JSONResponse({"status": "revoked", **result})
+    except ValueError as ve:
+        return JSONResponse({"error": str(ve)}, status_code=400)
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=400)
 
@@ -1792,9 +1871,18 @@ async def _handle_inspect_memory(request):
     try:
         data = await request.json()
         raw_token = _extract_raw_mcp_token(data.get("mcp_token", ""))
-        tenant = await asyncio.to_thread(resolve_token, raw_token)
+        try:
+            tenant = await asyncio.to_thread(
+                resolve_token_for_inspect,
+                raw_token,
+                owner_auth_id=user["user_id"],
+            )
+        except PermissionError as pe:
+            return JSONResponse({"error": str(pe), "inspect_error": True}, status_code=403)
+        except ValueError as ve:
+            return JSONResponse({"error": str(ve), "inspect_error": True}, status_code=410)
         if not tenant:
-            return JSONResponse({"error": "Invalid or revoked MCP token.", "inspect_error": True}, status_code=401)
+            return JSONResponse({"error": "Invalid token, or endpoint memory has been deleted.", "inspect_error": True}, status_code=401)
         owner = tenant.get("owner_auth_id") or ""
         if owner and owner != user["user_id"]:
             return JSONResponse({"error": "This MCP key belongs to a different account.", "inspect_error": True}, status_code=403)
@@ -1817,8 +1905,13 @@ async def _handle_inspect_memory(request):
         episodes, observations, candidates, stable, logs, tool_calls = await asyncio.to_thread(_load_snapshot)
 
         return JSONResponse({
+            "token_id": tenant.get("token_id", ""),
             "user_id": tenant["user_id"],
             "storage_mode": tenant.get("storage_mode", "local"),
+            "revoked": bool(tenant.get("revoked", False)),
+            "memory_status": tenant.get("memory_status", "active"),
+            "retention_until": tenant.get("retention_until"),
+            "days_remaining": tenant.get("days_remaining"),
             "counts": {
                 "episodes": len(episodes),
                 "observations": len(observations),
@@ -1870,6 +1963,10 @@ def build_http_app():
     global _ACTIVE_TRANSPORT
     _ACTIVE_TRANSPORT = "mcp-http"
     _install_access_log_redaction()
+    try:
+        purge_expired_retained_tenants()
+    except Exception as exc:
+        logging.warning("Startup retention purge failed: %s", exc)
     starlette_app = mcp.streamable_http_app()
     starlette_app.add_route("/", _handle_setup_page, methods=["GET"])
     starlette_app.add_route("/health", _handle_health, methods=["GET"])
