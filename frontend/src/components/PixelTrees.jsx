@@ -1,204 +1,248 @@
 import { useEffect, useRef } from "react";
 
-// 3 large, detailed-yet-clean pixel-art tree blueprints.
-// 'B' = trunk/branch, '1' = deep leaf shadow, '2' = primary leaf tone, '3' = sunlit leaf highlight, '.' = empty
-const TREE_SPECIES = [
+// 3 seasonal palettes — strictly 1 bark color + 3 leaf shades per tree
+const SEASON_PALETTES = [
     {
         name: "maple",
-        grid: [
-            ".........23332..........",
-            ".......223332221........",
-            ".....2332222221112......",
-            "....232221222111123.....",
-            "..23322211B211112232....",
-            ".232222111B1111122221...",
-            ".22211111BB1111111221...",
-            "..111122B1BB12211111....",
-            "....1123BB.BB22111......",
-            "......11.B.B.B11........",
-            "....2322.BB.BB.221......",
-            "...22211..BBB..1111.....",
-            "....111...BBB...11......",
-            "..........BBB...........",
-            "..........BBB...........",
-            ".........BBBBB..........",
-            "........BB.B.BB.........",
-            ".......B...B...B........",
-        ],
-        light: { B: "#4c2f24", 1: "#a62922", 2: "#d94f30", 3: "#f09342" },
-        dark: { B: "#5a3a2e", 1: "#b9332a", 2: "#eb653d", 3: "#f7b357" },
+        light: { B: "#4b3026", 1: "#9f2a22", 2: "#d65132", 3: "#f09a4b" },
+        dark: { B: "#5d3d31", 1: "#b8382d", 2: "#ea6840", 3: "#f6b65a" },
     },
     {
-        name: "oak",
-        grid: [
-            "........233332..........",
-            "......2333222211........",
-            "....23322222221111......",
-            "...2322221112211111.....",
-            "..232221111111111122....",
-            "..22221111B1111112221...",
-            ".22211111BB1111111111...",
-            ".11111111BB1BB1111111...",
-            "..111111..BBB..11111....",
-            "...111....BBB...111.....",
-            "..........BBB...........",
-            "..........BBB...........",
-            "..........BBB...........",
-            ".........BBBB...........",
-            ".........BBBB...........",
-            "........BBBBBB..........",
-            ".......BB.BB.BB.........",
-        ],
-        light: { B: "#3a2e25", 1: "#1b4b36", 2: "#347d58", 3: "#8fb995" },
-        dark: { B: "#4a3b30", 1: "#1e5940", 2: "#36946b", 3: "#8ad9af" },
+        name: "emerald",
+        light: { B: "#3a2d24", 1: "#1b4d38", 2: "#34805a", 3: "#8fb994" },
+        dark: { B: "#4d3c30", 1: "#1e5c42", 2: "#38966b", 3: "#87d6aa" },
     },
     {
         name: "golden",
-        grid: [
-            "..........332...........",
-            "........2333221.........",
-            ".......232222111........",
-            "......23221221112.......",
-            "....2332211B211223......",
-            "...23222111B1112221.....",
-            "...2221111BB1111111.....",
-            "....11122B.BB21111......",
-            ".....1232..B.2211.......",
-            "....23221..BB.111.......",
-            "....2211...BB..11.......",
-            ".....11....BB...........",
-            "..........BBB...........",
-            "..........BBB...........",
-            "..........BBB...........",
-            ".........BBBBB..........",
-            "........BB.B.BB.........",
-        ],
-        light: { B: "#473326", 1: "#9e4b20", 2: "#d8852b", 3: "#f0c368" },
-        dark: { B: "#574031", 1: "#b55926", 2: "#e89838", 3: "#f7d47c" },
+        light: { B: "#473326", 1: "#9c4b22", 2: "#d8872d", 3: "#f2c66d" },
+        dark: { B: "#5b4232", 1: "#b85c29", 2: "#e89a3b", 3: "#f8d882" },
     },
 ];
 
-function rand(min, max) {
-    return min + Math.random() * (max - min);
-}
-
-function measureBounds(vw, vh) {
-    const navEl = document.querySelector(".app-nav");
-    const footerEl = document.querySelector(".app-footer");
-    const topSafe = (navEl ? navEl.getBoundingClientRect().bottom : 112) + 20;
-    const bottomSafe = (footerEl ? footerEl.getBoundingClientRect().top : vh - 40) - 18;
-
-    // Measure actual central workspace width so trees NEVER touch content cards
-    const candidate =
-        document.querySelector(".chat-workspace-grid") ||
-        document.querySelector(".vis-workspace") ||
-        document.querySelector(".tut-layout") ||
-        document.querySelector(".page-header") ||
-        document.querySelector(".main-content > *");
-
-    let cardLeft = vw * 0.14;
-    let cardRight = vw * 0.86;
-    if (candidate) {
-        const r = candidate.getBoundingClientRect();
-        if (r.width > 200 && r.width < vw - 120) {
-            cardLeft = Math.max(0, r.left);
-            cardRight = Math.min(vw, r.right);
-        }
-    }
-    const leftGutter = cardLeft;
-    const rightGutter = vw - cardRight;
-    return {
-        topSafe,
-        bottomSafe,
-        cardLeft,
-        cardRight,
-        leftGutter,
-        rightGutter,
+function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
 }
 
-function buildTreeSlot(index, existing, vw, vh) {
-    const bounds = measureBounds(vw, vh);
-    const side = index % 2 === 0 ? "left" : "right";
-    const gutterW = side === "left" ? bounds.leftGutter : bounds.rightGutter;
-
-    const speciesIdx = (index + Math.floor(Math.random() * TREE_SPECIES.length)) % TREE_SPECIES.length;
-    const species = TREE_SPECIES[speciesIdx];
-    const rows = species.grid.length;
-    const cols = species.grid[0].length;
-
-    // Big, legible pixel scale fitted comfortably inside the open border gutter
-    const maxPxByWidth = Math.floor((gutterW - 22) / cols);
-    const availH = Math.max(180, bounds.bottomSafe - bounds.topSafe);
-    const maxPxByHeight = Math.floor((availH * 0.42) / rows);
-    const px = Math.max(3, Math.min(6, maxPxByWidth, maxPxByHeight));
-
-    const treeW = cols * px;
-    const treeH = rows * px;
-
-    const x =
-        side === "left"
-            ? Math.max(treeW / 2 + 8, bounds.leftGutter / 2)
-            : Math.min(vw - treeW / 2 - 8, bounds.cardRight + bounds.rightGutter / 2);
-
-    // Strictly guarantee crown top >= topSafe and soil bottom <= bottomSafe (zero cutoff!)
-    const minY = bounds.topSafe + treeH + 14;
-    const maxY = bounds.bottomSafe - 8;
-    const halfBand = index < 2 ? [0.58, 0.96] : [0.05, 0.46];
-    let y = rand(
-        Math.min(maxY, minY + (maxY - minY) * halfBand[0]),
-        Math.max(minY, minY + (maxY - minY) * halfBand[1])
-    );
-    y = Math.max(minY, Math.min(maxY, y));
-
-    // Prevent vertical overlap on same side
-    const sibling = existing.find((t, i) => i !== index && t.side === side);
-    if (sibling && Math.abs(sibling.y - y) < treeH + 34) {
-        y = sibling.y > (minY + maxY) / 2 ? Math.max(minY, minY + 8) : Math.min(maxY, maxY - 8);
-    }
-
-    // Pre-assign random bloom/fall order to every leaf cell
-    const leafMeta = {};
-    const trunkRows = [];
-    for (let r = 0; r < rows; r++) {
-        let hasTrunk = false;
-        for (let c = 0; c < cols; c++) {
-            const ch = species.grid[r][c];
-            if (ch === "B") hasTrunk = true;
-            if (ch === "1" || ch === "2" || ch === "3") {
-                const distFromCenter = Math.hypot(c - cols / 2, r - rows * 0.42);
-                const bloomOrder = Math.min(1, Math.max(0, (distFromCenter / 12) * 0.65 + Math.random() * 0.35));
-                const fallOrder = Math.random();
-                leafMeta[`${r},${c}`] = { bloomOrder, fallOrder, dropped: false };
+function drawPixelLine(grid, W, H, x0, y0, x1, y1, r0, r1, val) {
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1) * 2;
+    for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const cx = x0 + (x1 - x0) * t;
+        const cy = y0 + (y1 - y0) * t;
+        const rad = r0 + (r1 - r0) * t;
+        const ir = Math.ceil(rad);
+        for (let dy = -ir; dy <= ir; dy++) {
+            for (let dx = -ir; dx <= ir; dx++) {
+                if (dx * dx + dy * dy <= rad * rad + 0.25) {
+                    const gx = Math.round(cx + dx);
+                    const gy = Math.round(cy + dy);
+                    if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+                        grid[gy][gx] = val;
+                    }
+                }
             }
         }
-        if (hasTrunk) trunkRows.push(r);
+    }
+}
+
+function drawLeafPuff(grid, W, H, cx, cy, rx, ry, rng) {
+    const xMin = Math.max(0, Math.floor(cx - rx - 1));
+    const xMax = Math.min(W - 1, Math.ceil(cx + rx + 1));
+    const yMin = Math.max(0, Math.floor(cy - ry - 1));
+    const yMax = Math.min(H - 1, Math.ceil(cy + ry + 1));
+    for (let y = yMin; y <= yMax; y++) {
+        for (let x = xMin; x <= xMax; x++) {
+            const nx = (x - cx) / rx;
+            const ny = (y - cy) / ry;
+            const dist = nx * nx + ny * ny;
+            if (dist > 1.0 + (rng() - 0.5) * 0.28) continue;
+            // Subtle organic edge breaks so silhouettes look hand-pixelated & airy
+            if (dist > 0.78 && rng() < 0.22) continue;
+
+            // Directional top-left sunlit shading into strictly 3 tones (1 shadow, 2 mid, 3 highlight)
+            const shade = nx * 0.35 + ny * 0.65 + (rng() - 0.5) * 0.22;
+            const existing = grid[y][x];
+            // Let inner lower branches peek softly beneath the foliage
+            if (existing === "B" && shade > 0.15 && rng() < 0.55) continue;
+
+            const tone = shade < -0.22 ? "3" : shade < 0.24 ? "2" : "1";
+            // Brighter tones overwrite darker shadows naturally for layered depth
+            if (existing === "." || existing === "B" || tone > existing) {
+                grid[y][x] = tone;
+            }
+        }
+    }
+}
+
+/**
+ * Generates an asymmetric, grounded pixel-art tree leaning gracefully toward the center.
+ * Roots ALWAYS reach row H - 1 so the trunk plants solidly onto the ground/footer line.
+ */
+function generateTreeBlueprint(kind, seed) {
+    const rng = mulberry32(seed);
+    const isHero = kind === "hero";
+    const W = isHero ? 56 : 36;
+    const H = isHero ? 56 : 38;
+    const grid = Array.from({ length: H }, () => Array(W).fill("."));
+
+    // Base anchored cleanly at bottom row (H - 1)
+    const baseX = isHero ? 15 : 22;
+    const leanDir = isHero ? 1 : -1;
+
+    // 1. Flared organic roots touching exact ground row (H - 1)
+    const rootSpread = isHero ? 9 : 6;
+    drawPixelLine(grid, W, H, baseX - rootSpread, H - 1, baseX - 1, H - (isHero ? 9 : 6), 1.0, isHero ? 2.8 : 1.9, "B");
+    drawPixelLine(grid, W, H, baseX + rootSpread + leanDir, H - 1, baseX + 1, H - (isHero ? 8 : 5), 1.0, isHero ? 2.6 : 1.8, "B");
+    // Extra subtle mid-root flares
+    drawPixelLine(grid, W, H, baseX - Math.round(rootSpread * 0.45), H - 1, baseX, H - 5, 1.3, 2.2, "B");
+    drawPixelLine(grid, W, H, baseX + Math.round(rootSpread * 0.5), H - 1, baseX, H - 5, 1.3, 2.2, "B");
+
+    // 2. Sculptural curved trunk leaning gently inward (matches the sweeping sketch!)
+    const trunkTopX = baseX + leanDir * (isHero ? 4 : 3);
+    const trunkTopY = isHero ? 22 : 16;
+    const midX = baseX + leanDir * (isHero ? 1 : 1);
+    const midY = Math.round((H - 1 + trunkTopY) * 0.52);
+
+    drawPixelLine(grid, W, H, baseX, H - 2, midX, midY, isHero ? 3.2 : 2.1, isHero ? 2.4 : 1.6, "B");
+    drawPixelLine(grid, W, H, midX, midY, trunkTopX, trunkTopY, isHero ? 2.4 : 1.6, isHero ? 1.8 : 1.2, "B");
+
+    // 3. Sweeping main limbs & sub-branches
+    const puffs = [];
+    if (isHero) {
+        // Upper sweeping crown limb leaning generously right (like the user's sketch)
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 34, 15, 1.7, 0.9, "B");
+        drawPixelLine(grid, W, H, 26, 18, 43, 19, 1.2, 0.65, "B");
+        // High crown limb
+        drawPixelLine(grid, W, H, trunkTopX - 1, trunkTopY + 1, 18, 10, 1.5, 0.75, "B");
+        // Left balancing limb
+        drawPixelLine(grid, W, H, midX, midY - 6, 8, 18, 1.3, 0.65, "B");
+        drawPixelLine(grid, W, H, 13, 22, 6, 25, 0.9, 0.55, "B");
+        // Lower-right dramatic bough
+        drawPixelLine(grid, W, H, midX + 2, midY - 5, 32, 27, 1.1, 0.6, "B");
+
+        // Lush layered canopy puffs following branch tips
+        puffs.push(
+            { x: 18, y: 9, rx: 10.5, ry: 7.0 },
+            { x: 29, y: 12, rx: 11.0, ry: 7.5 },
+            { x: 42, y: 16, rx: 9.5, ry: 6.2 },
+            { x: 10, y: 16, rx: 8.5, ry: 6.2 },
+            { x: 21, y: 19, rx: 9.0, ry: 5.8 },
+            { x: 32, y: 24, rx: 8.2, ry: 5.0 },
+            { x: 8, y: 24, rx: 6.5, ry: 4.5 },
+            { x: 38, y: 21, rx: 6.8, ry: 4.4 }
+        );
+    } else {
+        // Companion tree on the right — smaller, balanced, leaning subtly left
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 10, 12, 1.2, 0.65, "B");
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 21, 9, 1.2, 0.65, "B");
+        drawPixelLine(grid, W, H, midX, midY - 4, 27, 15, 0.95, 0.55, "B");
+        drawPixelLine(grid, W, H, trunkTopX - 1, trunkTopY + 1, 7, 17, 0.85, 0.5, "B");
+
+        puffs.push(
+            { x: 19, y: 8, rx: 8.0, ry: 5.6 },
+            { x: 10, y: 11, rx: 7.6, ry: 5.2 },
+            { x: 26, y: 14, rx: 6.8, ry: 4.8 },
+            { x: 16, y: 15, rx: 6.8, ry: 4.4 },
+            { x: 8, y: 16, rx: 5.2, ry: 3.8 }
+        );
     }
 
+    // 4. Paint foliage puffs onto the grid
+    for (const p of puffs) {
+        drawLeafPuff(grid, W, H, p.x, p.y, p.rx, p.ry, rng);
+    }
+
+    // Precompute organic bloom & fall orders for every leaf cell
+    const leafMeta = {};
+    const leafCells = [];
+    for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+            const ch = grid[y][x];
+            if (ch === "1" || ch === "2" || ch === "3") {
+                const dist = Math.hypot(x - trunkTopX, y - trunkTopY);
+                const bloomOrder = Math.min(1, Math.max(0, (dist / (isHero ? 26 : 16)) * 0.7 + rng() * 0.3));
+                const fallOrder = Math.min(1, Math.max(0, (1 - y / H) * 0.25 + rng() * 0.75));
+                leafMeta[`${y},${x}`] = { bloomOrder, fallOrder, dropped: false };
+                leafCells.push({ x, y, ch });
+            }
+        }
+    }
+
+    return { W, H, grid, leafMeta, leafCells };
+}
+
+function getGroundY(vh) {
+    const footer = document.querySelector(".app-footer");
+    if (footer) {
+        const rect = footer.getBoundingClientRect();
+        if (rect.top > 120 && rect.top <= vh + 2) {
+            return Math.round(rect.top);
+        }
+    }
+    return vh - 38;
+}
+
+function getNavBottom() {
+    const nav = document.querySelector(".app-nav");
+    if (nav) {
+        const rect = nav.getBoundingClientRect();
+        if (rect.bottom > 40) return Math.round(rect.bottom);
+    }
+    return 116;
+}
+
+function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
+    const bp = generateTreeBlueprint(kind, seedOffset);
+    const groundY = getGroundY(vh);
+    const navBottom = getNavBottom();
+    const availH = Math.max(220, groundY - navBottom - 16);
+
+    const isHero = kind === "hero";
+    // Crisp pixel scale fitted proportionally to viewport height so trunk sits on ground
+    // and crown stays comfortably below the top nav bar (zero weird cutoffs!)
+    const targetH = isHero ? availH * 0.78 : availH * 0.50;
+    const px = Math.max(4, Math.min(isHero ? 9 : 7, Math.floor(targetH / bp.H)));
+
+    // Position tightly anchored at the bottom-left / bottom-right corners
+    const drawW = bp.W * px;
+    const leftX = isHero
+        ? Math.max(-Math.round(drawW * 0.04), 8)
+        : Math.min(vw - drawW + Math.round(drawW * 0.04), vw - drawW - 10);
+
     return {
-        side,
-        x,
-        y,
+        kind,
+        bp,
         px,
-        speciesIdx,
-        treeW,
-        treeH,
-        leafMeta,
-        trunkRows,
-        phase: index === 0 ? "alive" : index === 1 ? "bloom" : "sprout",
-        timer: index === 0 ? 3.5 : 0,
-        sproutDur: rand(1.8, 2.6),
-        bloomDur: rand(2.8, 4.0),
-        aliveDur: rand(9.0, 14.5),
-        fallDur: rand(4.5, 6.2),
-        dieDur: rand(2.2, 3.0),
-        restDur: rand(1.5, 2.6),
-        ambientLeafTimer: rand(1.8, 4.0),
-        swaySeed: Math.random() * Math.PI * 2,
+        leftX,
+        groundY,
+        seasonIdx,
+        // Start alive so the user immediately sees full lush grounded trees!
+        phase: "alive",
+        timer: isHero ? 4.0 : 0.0,
+        bloomDur: 4.0,
+        aliveDur: isHero ? 22.0 : 18.0,
+        fallDur: 7.5,
+        bareDur: 3.0,
+        ambientLeafTimer: isHero ? 1.8 : 2.8,
+        swaySeed: isHero ? 0.4 : 2.1,
         fallingLeaves: [],
         fallenPile: [],
-        hidden: gutterW < cols * 3 + 18 || maxY < minY - 4,
     };
+}
+
+function resetLeavesForNextSeason(t) {
+    t.seasonIdx = (t.seasonIdx + 1) % SEASON_PALETTES.length;
+    for (const k of Object.keys(t.bp.leafMeta)) {
+        t.bp.leafMeta[k].dropped = false;
+    }
+    t.fallenPile = [];
 }
 
 function PixelTrees({ theme = "light" }) {
@@ -234,135 +278,111 @@ function PixelTrees({ theme = "light" }) {
         };
         resize();
 
-        // Only 3–4 bigger, intentional trees total (2 left, 2 right on tall/wide screens)
-        const desiredCount = vh >= 680 ? 4 : 2;
-        const trees = [];
-        for (let i = 0; i < desiredCount; i++) {
-            const slot = buildTreeSlot(i, trees, vw, vh);
-            if (prefersReduced) {
-                slot.phase = "alive";
-            }
-            trees.push(slot);
-        }
+        // Exactly TWO grounded architectural trees:
+        // Left: big sweeping Japanese Maple (cycles Maple -> Emerald -> Golden)
+        // Right: smaller balanced Emerald Oak companion (cycles staggered)
+        const trees = [
+            createGroundedTree("hero", 0, 4201, vw, vh),
+            createGroundedTree("companion", 1, 7733, vw, vh),
+        ];
 
-        const spawnFallingLeaf = (t, r, c, ch) => {
-            const species = TREE_SPECIES[t.speciesIdx];
-            const rows = species.grid.length;
-            const cols = species.grid[0].length;
-            const left = t.x - (cols * t.px) / 2;
-            const sx = left + c * t.px;
-            const sy = t.y - (rows - r) * t.px;
+        const spawnLeaf = (t, gx, gy, ch, windBias = 1) => {
+            const sx = t.leftX + gx * t.px;
+            const sy = t.groundY - (t.bp.H - gy) * t.px;
             t.fallingLeaves.push({
                 x: sx,
                 y: sy,
-                vx: rand(-10, 10),
-                vy: rand(16, 32),
-                swayAmp: rand(10, 22),
-                swayFreq: rand(1.8, 3.2),
+                vx: windBias * (8 + Math.random() * 14),
+                vy: 18 + Math.random() * 20,
+                swayAmp: 14 + Math.random() * 18,
+                swayFreq: 1.5 + Math.random() * 1.4,
                 phase: Math.random() * Math.PI * 2,
                 ch,
-                groundY: t.y + rand(-2, 4),
-                alpha: 0.95,
+                groundY: t.groundY - t.px + Math.random() * 2,
+                alpha: 0.92,
             });
         };
 
         const drawTree = (t, nowSec) => {
-            if (t.hidden || t.phase === "resting") return;
-            const species = TREE_SPECIES[t.speciesIdx];
-            const palette = themeRef.current === "dark" ? species.dark : species.light;
-            const rows = species.grid.length;
-            const cols = species.grid[0].length;
-            const px = t.px;
-            const left = Math.round(t.x - (cols * px) / 2);
-            const bottom = Math.round(t.y);
+            const { bp, px, leftX, groundY } = t;
+            const season = SEASON_PALETTES[t.seasonIdx];
+            const palette = themeRef.current === "dark" ? season.dark : season.light;
 
-            let trunkVisibleRatio = 1;
-            let leafBloomProgress = 1;
+            // Calm, editorial opacity so foreground cards always remain crisp & readable
+            const baseAlpha = themeRef.current === "dark" ? 0.56 : 0.62;
+            const windDir = t.kind === "hero" ? 1 : -1;
+
+            let bloomProgress = 1;
             let fallProgress = 0;
-            let fadeAlpha = themeRef.current === "dark" ? 0.92 : 0.88;
-
-            if (t.phase === "sprout") {
-                trunkVisibleRatio = Math.min(1, t.timer / t.sproutDur);
-                leafBloomProgress = 0;
-            } else if (t.phase === "bloom") {
-                leafBloomProgress = Math.min(1, t.timer / t.bloomDur);
+            if (t.phase === "bloom") {
+                bloomProgress = Math.min(1, t.timer / t.bloomDur);
             } else if (t.phase === "fall") {
                 fallProgress = Math.min(1, t.timer / t.fallDur);
-            } else if (t.phase === "die") {
-                const dp = Math.min(1, t.timer / t.dieDur);
-                trunkVisibleRatio = Math.max(0, 1 - dp * 0.85);
-                fadeAlpha *= Math.max(0, 1 - dp);
+            } else if (t.phase === "bare") {
+                bloomProgress = 0;
             }
 
+            // Grounded soil shadow strip hugging the footer top edge right under the trunk
+            const trunkAnchorX = leftX + (t.kind === "hero" ? 15 : 22) * px;
             ctx.save();
-            ctx.globalAlpha = fadeAlpha;
-
-            // Elegant pixel soil mound beneath each tree
-            const moundW = Math.round(cols * 0.62);
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.36 : 0.22;
             ctx.fillStyle = palette.B;
-            ctx.fillRect(
-                Math.round(t.x - (moundW * px) / 2),
-                bottom,
-                moundW * px,
-                px
-            );
-            const moundW2 = Math.round(cols * 0.38);
-            ctx.fillRect(
-                Math.round(t.x - (moundW2 * px) / 2),
-                bottom + px,
-                moundW2 * px,
-                Math.max(2, Math.round(px * 0.65))
-            );
+            const stripW = (t.kind === "hero" ? 26 : 18) * px;
+            ctx.fillRect(Math.round(trunkAnchorX - stripW / 2), groundY - Math.round(px * 0.5), stripW, Math.round(px * 0.65));
 
-            // Draw trunk & branches
-            const maxVisibleRowFromBottom = Math.ceil(rows * trunkVisibleRatio);
-            const sway =
-                !prefersReduced && (t.phase === "alive" || t.phase === "bloom" || t.phase === "fall")
-                    ? Math.round(Math.sin(nowSec * 1.1 + t.swaySeed) * 0.7) * (px >= 4 ? 1 : 0)
+            // Main tree pixels (rooted firmly at groundY)
+            ctx.globalAlpha = baseAlpha;
+            const swayPx =
+                !prefersReduced && (t.phase === "alive" || t.phase === "fall" || t.phase === "bloom")
+                    ? Math.round(Math.sin(nowSec * 0.72 + t.swaySeed) * 0.75) * Math.max(1, Math.round(px * 0.28))
                     : 0;
 
-            for (let r = 0; r < rows; r++) {
-                const fromBottom = rows - 1 - r;
-                const rowStr = species.grid[r];
-                const rowSway = r < rows * 0.55 ? sway : 0;
-                for (let c = 0; c < cols; c++) {
-                    const ch = rowStr[c];
+            for (let y = 0; y < bp.H; y++) {
+                const drawY = groundY - (bp.H - y) * px;
+                const rowShift = y < bp.H * 0.42 ? swayPx : 0;
+                const row = bp.grid[y];
+                for (let x = 0; x < bp.W; x++) {
+                    const ch = row[x];
+                    if (ch === ".") continue;
+
                     if (ch === "B") {
-                        if (fromBottom >= maxVisibleRowFromBottom) continue;
                         ctx.fillStyle = palette.B;
-                        ctx.fillRect(left + c * px + rowSway, bottom - (rows - r) * px, px, px);
-                    } else if ((ch === "1" || ch === "2" || ch === "3") && t.phase !== "sprout" && t.phase !== "die") {
-                        const lm = t.leafMeta[`${r},${c}`];
-                        if (!lm) continue;
-                        if (t.phase === "bloom" && lm.bloomOrder > leafBloomProgress) continue;
-                        if (t.phase === "fall") {
-                            if (lm.dropped) continue;
-                            if (lm.fallOrder < fallProgress) {
-                                lm.dropped = true;
-                                if (Math.random() < 0.45 && t.fallingLeaves.length < 36) {
-                                    spawnFallingLeaf(t, r, c, ch);
-                                }
-                                continue;
-                            }
-                        }
-                        ctx.fillStyle = palette[ch];
-                        ctx.fillRect(left + c * px + rowSway, bottom - (rows - r) * px, px, px);
+                        ctx.fillRect(Math.round(leftX + x * px), Math.round(drawY), px, px);
+                        continue;
                     }
+
+                    // Leaf pixel
+                    const lm = bp.leafMeta[`${y},${x}`];
+                    if (!lm) continue;
+                    if (t.phase === "bare") continue;
+                    if (t.phase === "bloom" && lm.bloomOrder > bloomProgress) continue;
+                    if (t.phase === "fall") {
+                        if (lm.dropped) continue;
+                        if (lm.fallOrder < fallProgress) {
+                            lm.dropped = true;
+                            if (Math.random() < 0.22 && t.fallingLeaves.length < 48) {
+                                spawnLeaf(t, x, y, ch, windDir);
+                            }
+                            continue;
+                        }
+                    }
+                    ctx.fillStyle = palette[ch];
+                    ctx.fillRect(Math.round(leftX + x * px + rowShift), Math.round(drawY), px, px);
                 }
             }
 
-            // Draw settled fallen pixel leaves on the ground mound
+            // Fallen pixel leaves settled neatly along the ground line beside the roots
             for (const f of t.fallenPile) {
-                ctx.globalAlpha = fadeAlpha * f.alpha;
+                ctx.globalAlpha = baseAlpha * f.alpha;
                 ctx.fillStyle = palette[f.ch];
-                ctx.fillRect(Math.round(f.x), Math.round(f.y), px, Math.max(2, Math.round(px * 0.8)));
+                ctx.fillRect(Math.round(f.x), Math.round(f.y), px, Math.max(3, Math.round(px * 0.72)));
             }
 
-            // Draw drifting falling pixel leaves
+            // Gently drifting falling leaves
             for (const lf of t.fallingLeaves) {
-                ctx.globalAlpha = fadeAlpha * lf.alpha;
+                ctx.globalAlpha = baseAlpha * lf.alpha * 1.15;
                 ctx.fillStyle = palette[lf.ch];
-                ctx.fillRect(Math.round(lf.x), Math.round(lf.y), px, Math.max(2, Math.round(px * 0.85)));
+                ctx.fillRect(Math.round(lf.x), Math.round(lf.y), px, Math.max(3, Math.round(px * 0.75)));
             }
 
             ctx.restore();
@@ -370,92 +390,77 @@ function PixelTrees({ theme = "light" }) {
 
         let rafId = 0;
         let lastTs = performance.now();
-        let remeasureTimer = 0;
+        let layoutTimer = 0;
 
         const tick = (now) => {
             const dt = Math.min(0.06, (now - lastTs) / 1000);
             lastTs = now;
             const nowSec = now / 1000;
 
-            remeasureTimer += dt;
-            if (remeasureTimer > 0.45) {
-                remeasureTimer = 0;
-                const bounds = measureBounds(vw, vh);
-                for (let i = 0; i < trees.length; i++) {
-                    const t = trees[i];
-                    const gutterW = t.side === "left" ? bounds.leftGutter : bounds.rightGutter;
-                    t.hidden = gutterW < TREE_SPECIES[t.speciesIdx].grid[0].length * 3 + 18;
-                    if (!t.hidden) {
-                        t.x =
-                            t.side === "left"
-                                ? Math.max(t.treeW / 2 + 8, bounds.leftGutter / 2)
-                                : Math.min(vw - t.treeW / 2 - 8, bounds.cardRight + bounds.rightGutter / 2);
-                        const minY = bounds.topSafe + t.treeH + 14;
-                        const maxY = bounds.bottomSafe - 8;
-                        t.y = Math.max(minY, Math.min(maxY, t.y));
-                    }
+            // Keep trees strictly grounded if footer height or viewport shifts
+            layoutTimer += dt;
+            if (layoutTimer > 0.35) {
+                layoutTimer = 0;
+                const gY = getGroundY(vh);
+                for (const t of trees) {
+                    t.groundY = gY;
                 }
             }
 
             ctx.clearRect(0, 0, vw, vh);
 
-            for (let i = 0; i < trees.length; i++) {
-                const t = trees[i];
-                if (!prefersReduced) {
-                    t.timer += dt;
+            // Only show grounded side trees when screen has breathing room
+            if (vw >= 960) {
+                for (const t of trees) {
+                    if (!prefersReduced) {
+                        t.timer += dt;
 
-                    // Occasional solitary leaf fluttering even while alive
-                    if (t.phase === "alive" && !t.hidden) {
-                        t.ambientLeafTimer -= dt;
-                        if (t.ambientLeafTimer <= 0 && t.fallingLeaves.length < 6) {
-                            t.ambientLeafTimer = rand(2.0, 4.2);
-                            const sp = TREE_SPECIES[t.speciesIdx];
-                            const r = Math.floor(rand(2, 8));
-                            const c = Math.floor(rand(4, sp.grid[0].length - 4));
-                            const ch = sp.grid[r]?.[c];
-                            if (ch === "1" || ch === "2" || ch === "3") {
-                                spawnFallingLeaf(t, r, c, ch);
+                        // Gentle solitary leaf drift even during full bloom
+                        if (t.phase === "alive") {
+                            t.ambientLeafTimer -= dt;
+                            if (t.ambientLeafTimer <= 0 && t.fallingLeaves.length < 8 && t.bp.leafCells.length > 0) {
+                                t.ambientLeafTimer = 1.6 + Math.random() * 2.4;
+                                const pick = t.bp.leafCells[Math.floor(Math.random() * t.bp.leafCells.length)];
+                                spawnLeaf(t, pick.x, pick.y, pick.ch, t.kind === "hero" ? 1 : -1);
                             }
                         }
-                    }
 
-                    // Update falling leaves physics
-                    for (let j = t.fallingLeaves.length - 1; j >= 0; j--) {
-                        const lf = t.fallingLeaves[j];
-                        lf.y += lf.vy * dt;
-                        lf.x += (lf.vx + Math.sin(nowSec * lf.swayFreq + lf.phase) * lf.swayAmp) * dt;
-                        if (lf.y >= lf.groundY) {
-                            t.fallenPile.push({ x: lf.x, y: lf.groundY, ch: lf.ch, alpha: 0.85 });
-                            if (t.fallenPile.length > 26) t.fallenPile.shift();
-                            t.fallingLeaves.splice(j, 1);
+                        // Physics for drifting falling leaves
+                        for (let j = t.fallingLeaves.length - 1; j >= 0; j--) {
+                            const lf = t.fallingLeaves[j];
+                            lf.y += lf.vy * dt;
+                            lf.x += (lf.vx + Math.sin(nowSec * lf.swayFreq + lf.phase) * lf.swayAmp) * dt;
+                            if (lf.y >= lf.groundY) {
+                                t.fallenPile.push({ x: lf.x, y: lf.groundY, ch: lf.ch, alpha: 0.9 });
+                                if (t.fallenPile.length > 42) t.fallenPile.shift();
+                                t.fallingLeaves.splice(j, 1);
+                            }
+                        }
+
+                        // Slowly fade settled ground leaves during bare winter rest
+                        if (t.phase === "bare") {
+                            for (const p of t.fallenPile) p.alpha = Math.max(0, p.alpha - dt * 0.25);
+                        }
+
+                        // Unhurried seasonal cycle (always rooted firmly in the same spot!)
+                        if (t.phase === "alive" && t.timer >= t.aliveDur) {
+                            t.phase = "fall";
+                            t.timer = 0;
+                        } else if (t.phase === "fall" && t.timer >= t.fallDur) {
+                            t.phase = "bare";
+                            t.timer = 0;
+                        } else if (t.phase === "bare" && t.timer >= t.bareDur) {
+                            resetLeavesForNextSeason(t);
+                            t.phase = "bloom";
+                            t.timer = 0;
+                        } else if (t.phase === "bloom" && t.timer >= t.bloomDur) {
+                            t.phase = "alive";
+                            t.timer = 0;
                         }
                     }
-                    // Fade fallen pile gently during die/resting
-                    if (t.phase === "die" || t.phase === "resting") {
-                        for (const p of t.fallenPile) p.alpha = Math.max(0, p.alpha - dt * 0.45);
-                    }
 
-                    if (t.phase === "sprout" && t.timer >= t.sproutDur) {
-                        t.phase = "bloom";
-                        t.timer = 0;
-                    } else if (t.phase === "bloom" && t.timer >= t.bloomDur) {
-                        t.phase = "alive";
-                        t.timer = 0;
-                    } else if (t.phase === "alive" && t.timer >= t.aliveDur) {
-                        t.phase = "fall";
-                        t.timer = 0;
-                    } else if (t.phase === "fall" && t.timer >= t.fallDur) {
-                        t.phase = "die";
-                        t.timer = 0;
-                    } else if (t.phase === "die" && t.timer >= t.dieDur) {
-                        t.phase = "resting";
-                        t.timer = 0;
-                        t.fallenPile = [];
-                    } else if (t.phase === "resting" && t.timer >= t.restDur) {
-                        trees[i] = buildTreeSlot(i, trees, vw, vh);
-                    }
+                    drawTree(t, nowSec);
                 }
-                drawTree(trees[i], nowSec);
             }
 
             if (!prefersReduced) {
@@ -465,9 +470,8 @@ function PixelTrees({ theme = "light" }) {
 
         const onResize = () => {
             resize();
-            for (let i = 0; i < trees.length; i++) {
-                trees[i] = buildTreeSlot(i, trees, vw, vh);
-            }
+            trees[0] = createGroundedTree("hero", trees[0].seasonIdx, 4201, vw, vh);
+            trees[1] = createGroundedTree("companion", trees[1].seasonIdx, 7733, vw, vh);
         };
 
         window.addEventListener("resize", onResize);
