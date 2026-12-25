@@ -88,30 +88,32 @@ function drawLeafPuff(grid, W, H, cx, cy, rx, ry, rng) {
 function generateTreeBlueprint(kind, seed) {
     const rng = mulberry32(seed);
     const isHero = kind === "hero";
-    const W = isHero ? 56 : 36;
-    const H = isHero ? 56 : 38;
+    const isSapling = kind === "sapling";
+    const W = isHero ? 56 : isSapling ? 28 : 36;
+    const H = isHero ? 56 : isSapling ? 30 : 38;
     const grid = Array.from({ length: H }, () => Array(W).fill("."));
 
     // Base anchored cleanly at bottom row (H - 1)
-    const baseX = isHero ? 15 : 22;
-    const leanDir = isHero ? 1 : -1;
+    const baseX = isHero ? 15 : isSapling ? 14 : 22;
+    const leanDir = isHero ? 1 : isSapling ? 1 : -1;
 
     // 1. Flared organic roots touching exact ground row (H - 1)
-    const rootSpread = isHero ? 9 : 6;
-    drawPixelLine(grid, W, H, baseX - rootSpread, H - 1, baseX - 1, H - (isHero ? 9 : 6), 1.0, isHero ? 2.8 : 1.9, "B");
-    drawPixelLine(grid, W, H, baseX + rootSpread + leanDir, H - 1, baseX + 1, H - (isHero ? 8 : 5), 1.0, isHero ? 2.6 : 1.8, "B");
-    // Extra subtle mid-root flares
-    drawPixelLine(grid, W, H, baseX - Math.round(rootSpread * 0.45), H - 1, baseX, H - 5, 1.3, 2.2, "B");
-    drawPixelLine(grid, W, H, baseX + Math.round(rootSpread * 0.5), H - 1, baseX, H - 5, 1.3, 2.2, "B");
+    const rootSpread = isHero ? 9 : isSapling ? 4 : 6;
+    drawPixelLine(grid, W, H, baseX - rootSpread, H - 1, baseX - 1, H - (isHero ? 9 : isSapling ? 5 : 6), 1.0, isHero ? 2.8 : isSapling ? 1.4 : 1.9, "B");
+    drawPixelLine(grid, W, H, baseX + rootSpread + leanDir, H - 1, baseX + 1, H - (isHero ? 8 : isSapling ? 4 : 5), 1.0, isHero ? 2.6 : isSapling ? 1.3 : 1.8, "B");
+    if (!isSapling) {
+        drawPixelLine(grid, W, H, baseX - Math.round(rootSpread * 0.45), H - 1, baseX, H - 5, 1.3, 2.2, "B");
+        drawPixelLine(grid, W, H, baseX + Math.round(rootSpread * 0.5), H - 1, baseX, H - 5, 1.3, 2.2, "B");
+    }
 
     // 2. Sculptural curved trunk leaning gently inward (matches the sweeping sketch!)
-    const trunkTopX = baseX + leanDir * (isHero ? 4 : 3);
-    const trunkTopY = isHero ? 22 : 16;
-    const midX = baseX + leanDir * (isHero ? 1 : 1);
+    const trunkTopX = baseX + leanDir * (isHero ? 4 : isSapling ? 2 : 3);
+    const trunkTopY = isHero ? 22 : isSapling ? 13 : 16;
+    const midX = baseX + leanDir * 1;
     const midY = Math.round((H - 1 + trunkTopY) * 0.52);
 
-    drawPixelLine(grid, W, H, baseX, H - 2, midX, midY, isHero ? 3.2 : 2.1, isHero ? 2.4 : 1.6, "B");
-    drawPixelLine(grid, W, H, midX, midY, trunkTopX, trunkTopY, isHero ? 2.4 : 1.6, isHero ? 1.8 : 1.2, "B");
+    drawPixelLine(grid, W, H, baseX, H - 2, midX, midY, isHero ? 3.2 : isSapling ? 1.6 : 2.1, isHero ? 2.4 : isSapling ? 1.2 : 1.6, "B");
+    drawPixelLine(grid, W, H, midX, midY, trunkTopX, trunkTopY, isHero ? 2.4 : isSapling ? 1.2 : 1.6, isHero ? 1.8 : isSapling ? 0.9 : 1.2, "B");
 
     // 3. Sweeping main limbs & sub-branches
     const puffs = [];
@@ -139,6 +141,18 @@ function generateTreeBlueprint(kind, seed) {
             { x: 39, y: 20, rx: 8.6, ry: 5.6 },
             { x: 27, y: 15, rx: 9.5, ry: 6.5 },
             { x: 15, y: 13, rx: 9.2, ry: 6.2 }
+        );
+    } else if (isSapling) {
+        // Small delicate middle tree leaning gently with a full compact crown
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 10, 10, 0.9, 0.55, "B");
+        drawPixelLine(grid, W, H, trunkTopX, trunkTopY, 20, 11, 0.9, 0.55, "B");
+        drawPixelLine(grid, W, H, midX, midY - 3, 19, 16, 0.75, 0.45, "B");
+
+        puffs.push(
+            { x: 14, y: 7, rx: 7.4, ry: 5.2 },
+            { x: 9, y: 10, rx: 6.2, ry: 4.4 },
+            { x: 19, y: 11, rx: 6.4, ry: 4.6 },
+            { x: 14, y: 12, rx: 6.8, ry: 4.0 }
         );
     } else {
         // Companion tree on the right — fuller, balanced, leaning subtly left
@@ -277,15 +291,17 @@ function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
     const availH = Math.max(220, groundY - navBottom - 16);
 
     const isHero = kind === "hero";
+    const isSapling = kind === "sapling";
     // Crisp pixel scale fitted proportionally to viewport height so trunk sits on ground
-    // and crown stays comfortably below the top nav bar (zero weird cutoffs!)
-    const targetH = isHero ? availH * 0.92 : availH * 0.68;
-    const px = Math.max(5, Math.min(isHero ? 11 : 9, Math.floor(targetH / bp.H)));
+    const targetH = isHero ? availH * 0.92 : isSapling ? availH * 0.36 : availH * 0.68;
+    const px = Math.max(4, Math.min(isHero ? 11 : isSapling ? 7 : 9, Math.floor(targetH / bp.H)));
 
-    // Position tightly anchored at the bottom-left / bottom-right corners
+    // Position tightly anchored at left, subtle off-center middle, and right
     const drawW = bp.W * px;
     const leftX = isHero
         ? Math.max(-Math.round(drawW * 0.04), 8)
+        : isSapling
+        ? Math.round(vw * 0.54 - drawW / 2)
         : Math.min(vw - drawW + Math.round(drawW * 0.04), vw - drawW - 10);
 
     // Pick an independent, staggered starting phase so both trees NEVER move in lockstep
@@ -372,6 +388,7 @@ function PixelTrees({ theme = "light" }) {
         const trees = [
             createGroundedTree("hero", 0, 4201, vw, vh),
             createGroundedTree("companion", 1, 7733, vw, vh),
+            createGroundedTree("sapling", 2, 9157, vw, vh),
         ];
 
         const topBushes = [
@@ -391,7 +408,7 @@ function PixelTrees({ theme = "light" }) {
             const startY = navBottomY;
 
             ctx.save();
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.54 : 0.62;
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.34 : 0.40;
             for (let y = 0; y < bush.H; y++) {
                 const row = bush.grid[y];
                 const sway =
@@ -430,9 +447,9 @@ function PixelTrees({ theme = "light" }) {
             const season = SEASON_PALETTES[t.seasonIdx];
             const palette = themeRef.current === "dark" ? season.dark : season.light;
 
-            // Calm, editorial opacity so foreground cards always remain crisp & readable
-            const baseAlpha = themeRef.current === "dark" ? 0.56 : 0.62;
-            const windDir = t.kind === "hero" ? 1 : -1;
+            // Softer, lighter editorial opacity so the trees breathe gently behind cards
+            const baseAlpha = themeRef.current === "dark" ? 0.36 : 0.42;
+            const windDir = t.kind === "companion" ? -1 : 1;
 
             let bloomProgress = 1;
             let fallProgress = 0;
@@ -445,11 +462,11 @@ function PixelTrees({ theme = "light" }) {
             }
 
             // Grounded soil shadow strip hugging the footer top edge right under the trunk
-            const trunkAnchorX = leftX + (t.kind === "hero" ? 15 : 22) * px;
+            const trunkAnchorX = leftX + (t.kind === "hero" ? 15 : t.kind === "sapling" ? 14 : 22) * px;
             ctx.save();
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.36 : 0.22;
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.22 : 0.14;
             ctx.fillStyle = palette.B;
-            const stripW = (t.kind === "hero" ? 26 : 18) * px;
+            const stripW = (t.kind === "hero" ? 26 : t.kind === "sapling" ? 12 : 18) * px;
             ctx.fillRect(Math.round(trunkAnchorX - stripW / 2), groundY - Math.round(px * 0.5), stripW, Math.round(px * 0.65));
 
             // Main tree pixels (rooted firmly at groundY)
@@ -606,6 +623,7 @@ function PixelTrees({ theme = "light" }) {
             resize();
             trees[0] = createGroundedTree("hero", trees[0].seasonIdx, 4201, vw, vh);
             trees[1] = createGroundedTree("companion", trees[1].seasonIdx, 7733, vw, vh);
+            trees[2] = createGroundedTree("sapling", trees[2].seasonIdx, 9157, vw, vh);
         };
 
         window.addEventListener("resize", onResize);

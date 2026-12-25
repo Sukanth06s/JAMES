@@ -830,15 +830,16 @@ textarea {
 
 .chat-input-section textarea {
     width: 100%;
-    min-height: 70px;
-    padding: 12px 14px;
+    min-height: 118px;
+    max-height: 240px;
+    padding: 14px 16px;
     resize: vertical;
     border: 1px solid var(--border-strong);
-    border-radius: 10px;
+    border-radius: 12px;
     background: #ffffff;
     color: var(--text-dark);
-    font-size: 14.5px;
-    line-height: 1.5;
+    font-size: 15px;
+    line-height: 1.55;
     outline: none;
 }
 
