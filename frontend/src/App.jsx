@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import Chat from "./components/Chat";
 import SignalPanel from "./components/SignalPanel";
@@ -10,6 +10,7 @@ import Visualiser from "./components/Visualiser";
 import Tutorial from "./components/Tutorial";
 import QueryTimingsPanel from "./components/QueryTimingsPanel";
 import DotMatrixTransition from "./components/DotMatrixTransition";
+import CommandPalette from "./components/CommandPalette";
 import { spideyGuitar } from "./utils/spideyGuitar";
 import { clearAllMemory } from "./services/api";
 
@@ -23,6 +24,15 @@ const VIEW_TITLES = {
   visualiser: "Visualiser",
   guide: "Memory Guide",
 };
+
+const NAV_ITEMS = [
+  { id: "chat", label: "Conversation" },
+  { id: "signals", label: "Signals" },
+  { id: "episode", label: "Current Episode" },
+  { id: "memory", label: "Memory & History" },
+  { id: "visualiser", label: "Visualiser" },
+  { id: "guide", label: "Guide" },
+];
 
 function App() {
   const [activeView, setActiveView] = useState("chat");
@@ -71,9 +81,10 @@ function App() {
     }
   });
   const [musicMenuOpen, setMusicMenuOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [musicState, setMusicState] = useState("stopped");
   const [musicTrack, setMusicTrack] = useState(() => spideyGuitar.getTrackInfo());
-  const [menuOpen, setMenuOpen] = useState(false);
   const [transitionsEnabled, setTransitionsEnabled] = useState(() => {
     try {
       return localStorage.getItem("james_transitions_enabled") !== "false";
@@ -85,6 +96,10 @@ function App() {
   const [conversation, setConversation] = useState([]);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [memoryVersion, setMemoryVersion] = useState(0);
+  const [memoryTargetEpisodeId, setMemoryTargetEpisodeId] = useState(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isTyping, setIsTyping] = useState(false);
+  const typingTimerRef = useRef(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -110,30 +125,24 @@ function App() {
     spideyGuitar.setFocusMode(focusMode);
   }, [focusMode]);
 
-  function toggleEnvironment() {
-    setEnvironmentEnabled((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem("james_env_noise", String(next));
-      } catch {}
-      return next;
-    });
-  }
-
-  function toggleFocusMode() {
-    setFocusMode((prev) => {
-      const next = !prev;
-      if (next && !musicEnabled) {
-        setMusicEnabled(true);
-        try {
-          localStorage.setItem("james_spidey_music", "true");
-        } catch {}
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setMenuOpen(false);
+        setMusicMenuOpen(false);
+        setPaletteOpen((prev) => !prev);
       }
-      try {
-        localStorage.setItem("james_focus_mode", String(next));
-      } catch {}
-      return next;
-    });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  function handleTypingActivity() {
+    setIsTyping(true);
+    window.clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = window.setTimeout(() => setIsTyping(false), 1600);
   }
 
   function toggleTheme() {
@@ -191,11 +200,43 @@ function App() {
     }
   }
 
+  function toggleEnvironment() {
+    setEnvironmentEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("james_env_noise", String(next));
+      } catch {}
+      return next;
+    });
+  }
+
+  function toggleFocusMode() {
+    setFocusMode((prev) => {
+      const next = !prev;
+      if (next && !musicEnabled) {
+        setMusicEnabled(true);
+        try {
+          localStorage.setItem("james_spidey_music", "true");
+        } catch {}
+      }
+      try {
+        localStorage.setItem("james_focus_mode", String(next));
+      } catch {}
+      return next;
+    });
+  }
+
   function handleViewChange(view) {
     setMenuOpen(false);
     setMusicMenuOpen(false);
     if (view === activeView) return;
     setActiveView(view);
+    setTransitionKey((k) => k + 1);
+  }
+
+  function handleOpenEpisode(episodeId) {
+    setMemoryTargetEpisodeId(episodeId || null);
+    setActiveView("memory");
     setTransitionKey((k) => k + 1);
   }
 
@@ -221,6 +262,7 @@ function App() {
       await clearAllMemory();
       setLastResult(null);
       setConversation([]);
+      setMemoryTargetEpisodeId(null);
       setMemoryVersion((v) => v + 1);
     } catch (err) {
       console.error(err);
@@ -235,379 +277,303 @@ function App() {
 
   return (
     <div
-      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${showSpidey ? "spidey-visible" : ""} ${focusMode ? "focus-mode-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
+      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${focusMode ? "focus-mode-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
       data-theme={theme}
     >
-        <PixelTrees theme={theme} />
-        {focusMode && <div className="focus-bg-scrim" aria-hidden="true" />}
+      <PixelTrees theme={theme} paused={isTyping} />
+      {focusMode && <div className="focus-bg-scrim" aria-hidden="true" />}
 
-        <DotMatrixTransition
-            title={VIEW_TITLES[activeView] || "JAMES"}
-            triggerKey={transitionKey}
-            enabled={transitionsEnabled}
-            theme={theme}
-        />
+      <DotMatrixTransition
+        title={VIEW_TITLES[activeView] || "JAMES"}
+        triggerKey={transitionKey}
+        enabled={transitionsEnabled}
+        theme={theme}
+      />
 
-        {/* =================================================
-            STICKY TOP PANEL (HEADER + NAV + SPIDEY)
-           ================================================= */}
-        <div className="app-top-chrome">
-            {/* Seated pixel Spider-Man rides cleanly with the sticky header/nav */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={handleViewChange}
+        onOpenEpisode={handleOpenEpisode}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        marvelMode={marvelMode}
+        onToggleMarvel={toggleMarvelMode}
+        focusMode={focusMode}
+        onToggleFocus={toggleFocusMode}
+        musicEnabled={musicEnabled}
+        onToggleMusic={toggleMusic}
+        environmentEnabled={environmentEnabled}
+        onToggleEnvironment={toggleEnvironment}
+      />
+
+      {/* =================================================
+          SINGLE UNIFIED STICKY HEADER BAR
+          (Logo + anchored Spidey | Center Tabs | Uniform Controls)
+         ================================================= */}
+      <header className="app-header app-header-single">
+        <div className="header-inner">
+          <div className="brand-anchor">
+            {/* Spidey is anchored directly left of the J logo — zero layout shift when toggled! */}
             <PixelSpidey
-                enabled={showSpidey}
-                theme={theme}
-                musicEnabled={musicEnabled}
-                focusMode={focusMode}
-                environmentEnabled={environmentEnabled}
+              enabled={showSpidey}
+              theme={theme}
+              musicEnabled={musicEnabled}
+              focusMode={focusMode}
+              environmentEnabled={environmentEnabled}
+              isProcessing={isProcessing}
             />
+            <div className="brand-mark">
+              <span className="brand-badge">J</span>
+              <div>
+                <h1>JAMES</h1>
+                <p>Persistent Memory</p>
+              </div>
+            </div>
+          </div>
 
-            <header className="app-header">
+          <nav className="header-nav-inline" aria-label="Primary navigation">
+            {NAV_ITEMS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item ${activeView === item.id ? "active" : ""}`}
+                onClick={() => handleViewChange(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
 
-            <div className="brand-row">
+          <div className="header-actions">
+            <button
+              type="button"
+              className="hdr-btn hdr-icon-cmd"
+              onClick={() => {
+                setMenuOpen(false);
+                setMusicMenuOpen(false);
+                setPaletteOpen(true);
+              }}
+              title="Command Palette (Ctrl+K)"
+              aria-label="Open Command Palette"
+            >
+              <span>&#8981;</span>
+              <kbd>Ctrl K</kbd>
+            </button>
 
-                <div className="brand-mark">
-                    <span className="brand-badge">J</span>
+            <button
+              type="button"
+              className={`hdr-btn ${theme === "dark" ? "on-neutral" : ""}`}
+              onClick={toggleTheme}
+              title="Switch between Cream Light and Pure Black Night"
+            >
+              <span aria-hidden="true">{theme === "dark" ? "\u263E" : "\u2600"}</span>
+              <span>{theme === "dark" ? "Dark" : "Cream"}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`hdr-btn ${marvelMode ? "on-marvel" : ""}`}
+              onClick={toggleMarvelMode}
+              title="Toggle Spider-Man companion beside the logo"
+            >
+              <span className="marvel-dot"></span>
+              <span>Marvel</span>
+            </button>
+
+            <div className="header-menu-wrap">
+              <button
+                type="button"
+                className={`hdr-btn hdr-icon-only ${musicEnabled && showSpidey ? "on-amber" : ""} ${focusMode ? "on-focus" : ""}`}
+                onClick={() => {
+                  setMenuOpen(false);
+                  setMusicMenuOpen((o) => !o);
+                }}
+                title={
+                  focusMode
+                    ? `Focus Mode · ${musicTrack.title}`
+                    : musicEnabled && showSpidey
+                    ? `Audio · ${musicTrack.title} (${musicTrack.style})`
+                    : "Audio & Focus controls"
+                }
+                aria-expanded={musicMenuOpen}
+                aria-label="Audio and Focus controls"
+              >
+                <span aria-hidden="true">{musicEnabled && showSpidey ? (musicState === "blocked" ? "\u25B6" : "\u266B") : "\u266A"}</span>
+              </button>
+
+              {musicMenuOpen && (
+                <div className="header-popover music-popover">
+                  <div className="music-popover-track">
                     <div>
-                        <h1>JAMES</h1>
-
-                        <p>
-                            Persistent Adaptive Assistant
-                        </p>
+                      <span className="card-label">{focusMode ? "FOCUS TRACK" : "NOW PLAYING"}</span>
+                      <div className="music-track-title">{musicTrack.title}</div>
+                      <div className="music-track-style">{musicTrack.style}</div>
                     </div>
-
-                </div>
-
-                <div className="header-actions">
-                    <button
+                    <div className="music-track-nav">
+                      <button
                         type="button"
-                        className={`pill-toggle-btn theme-btn ${theme === "dark" ? "on" : ""}`}
-                        onClick={toggleTheme}
-                        title="Switch between Cream Light and Pure Black Night themes"
-                    >
-                        <span aria-hidden="true">{theme === "dark" ? "\u263E" : "\u2600"}</span>
-                        {theme === "dark" ? "Dark" : "Cream"}
-                    </button>
-
-                    <button
+                        className="music-skip-btn"
+                        onClick={() => spideyGuitar.prevTrack()}
+                        title="Previous guitar track"
+                      >
+                        &#9664;
+                      </button>
+                      <button
                         type="button"
-                        className={`pill-toggle-btn marvel-btn ${marvelMode ? "on" : ""}`}
-                        onClick={toggleMarvelMode}
-                        title="Toggle Marvel-themed floating pixel Spider-Man and warm amber accents"
-                    >
-                        <span className="marvel-dot"></span>
-                        Marvel: {marvelMode ? "On" : "Off"}
-                    </button>
-
-                    <div className="header-menu-wrap">
-                        <div className={`music-control-pill ${musicEnabled && showSpidey ? "on" : ""} ${focusMode ? "focus" : ""}`}>
-                            <button
-                                type="button"
-                                className="music-pill-toggle"
-                                onClick={() => {
-                                    setMenuOpen(false);
-                                    setMusicMenuOpen((o) => !o);
-                                }}
-                                title={
-                                    focusMode
-                                        ? `Focus Mode · ${musicTrack.title} (${musicTrack.style})`
-                                        : musicEnabled
-                                        ? `Music · ${musicTrack.title} (${musicTrack.style})`
-                                        : "Open music & focus controls"
-                                }
-                                aria-expanded={musicMenuOpen}
-                            >
-                                <span aria-hidden="true">{musicEnabled && showSpidey ? "\u266B" : "\u2715"}</span>
-                                {focusMode ? "Focus" : musicEnabled && showSpidey ? (musicState === "blocked" ? "Play" : "Music") : "Audio"}
-                                <span className="music-caret" aria-hidden="true">&#9662;</span>
-                            </button>
-                            {showSpidey && (
-                                <>
-                                    <input
-                                        type="range"
-                                        className="music-vol-slider"
-                                        min="0"
-                                        max="1"
-                                        step="0.05"
-                                        value={musicEnabled ? musicVolume : 0}
-                                        onChange={(e) => handleVolumeChange(e.target.value)}
-                                        aria-label="Audio volume"
-                                        title={`Volume: ${Math.round((musicEnabled ? musicVolume : 0) * 100)}%`}
-                                    />
-                                    <span className="music-vol-pct">
-                                        {Math.round((musicEnabled ? musicVolume : 0) * 100)}%
-                                    </span>
-                                </>
-                            )}
-                        </div>
-
-                        {musicMenuOpen && (
-                            <div className="header-popover music-popover">
-                                <div className="music-popover-track">
-                                    <div>
-                                        <span className="card-label">{focusMode ? "FOCUS TRACK" : "NOW PLAYING"}</span>
-                                        <div className="music-track-title">{musicTrack.title}</div>
-                                        <div className="music-track-style">{musicTrack.style}</div>
-                                    </div>
-                                    <div className="music-track-nav">
-                                        <button
-                                            type="button"
-                                            className="music-skip-btn"
-                                            onClick={() => spideyGuitar.prevTrack()}
-                                            title="Previous guitar track"
-                                        >
-                                            &#9664;
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className="music-skip-btn"
-                                            onClick={() => spideyGuitar.nextTrack()}
-                                            title="Next guitar track"
-                                        >
-                                            &#9654;
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <button
-                                    type="button"
-                                    className="header-popover-item"
-                                    onClick={toggleMusic}
-                                >
-                                    <span>Guitar Music</span>
-                                    <span className={`mini-state ${musicEnabled ? "on" : ""}`}>
-                                        {musicEnabled ? "On" : "Off"}
-                                    </span>
-                                </button>
-
-                                <button
-                                    type="button"
-                                    className="header-popover-item"
-                                    onClick={toggleEnvironment}
-                                    disabled={focusMode}
-                                    title={focusMode ? "Automatically muted during Focus Mode" : "Toggle wind gust whooshes and chimney crackle"}
-                                >
-                                    <span>Environment Noise</span>
-                                    <span className={`mini-state ${environmentEnabled && !focusMode ? "on" : ""}`}>
-                                        {focusMode ? "Off (Focus)" : environmentEnabled ? "On" : "Off"}
-                                    </span>
-                                </button>
-
-                                <button
-                                    type="button"
-                                    className="header-popover-item focus-toggle-row"
-                                    onClick={toggleFocusMode}
-                                    title="Blur background, silence wind/fire, play focus guitar, and have Spidey cheer you on"
-                                >
-                                    <span>Focus Mode</span>
-                                    <span className={`mini-state ${focusMode ? "on focus" : ""}`}>
-                                        {focusMode ? "Active" : "Off"}
-                                    </span>
-                                </button>
-                            </div>
-                        )}
+                        className="music-skip-btn"
+                        onClick={() => spideyGuitar.nextTrack()}
+                        title="Next guitar track"
+                      >
+                        &#9654;
+                      </button>
                     </div>
+                  </div>
 
-                    <div className="header-menu-wrap">
-                        <button
-                            type="button"
-                            className="pill-toggle-btn"
-                            onClick={() => {
-                                setMusicMenuOpen(false);
-                                setMenuOpen((o) => !o);
-                            }}
-                            title="More workspace controls"
-                            aria-expanded={menuOpen}
-                        >
-                            &#8943;
-                        </button>
-                        {menuOpen && (
-                            <div className="header-popover">
-                                <div className="header-popover-status">
-                                    <span className="status-dot"></span>
-                                    System Ready
-                                </div>
-                                <button
-                                    type="button"
-                                    className="header-popover-item"
-                                    onClick={() => {
-                                        toggleTransitions();
-                                    }}
-                                >
-                                    <span>Page transitions</span>
-                                    <span className={`mini-state ${transitionsEnabled ? "on" : ""}`}>
-                                        {transitionsEnabled ? "On" : "Off"}
-                                    </span>
-                                </button>
-                                <button
-                                    type="button"
-                                    className="header-popover-item danger"
-                                    disabled={clearingMemory}
-                                    onClick={() => {
-                                        setMenuOpen(false);
-                                        handleClearAllMemory();
-                                    }}
-                                >
-                                    {clearingMemory ? "Resetting…" : "Clear All Memory"}
-                                </button>
-                            </div>
-                        )}
-                    </div>
+                  <div className="music-pop-vol-row">
+                    <span className="music-pop-vol-label">Volume</span>
+                    <input
+                      type="range"
+                      className="music-vol-slider"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={musicEnabled ? musicVolume : 0}
+                      onChange={(e) => handleVolumeChange(e.target.value)}
+                      aria-label="Audio volume"
+                    />
+                    <span className="music-vol-pct">{Math.round((musicEnabled ? musicVolume : 0) * 100)}%</span>
+                  </div>
+
+                  <button type="button" className="header-popover-item" onClick={toggleMusic}>
+                    <span>Guitar Music</span>
+                    <span className={`mini-state ${musicEnabled ? "on" : ""}`}>
+                      {musicEnabled ? "On" : "Off"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="header-popover-item"
+                    onClick={toggleEnvironment}
+                    disabled={focusMode}
+                    title={focusMode ? "Automatically muted during Focus Mode" : "Toggle wind gust whooshes and chimney crackle"}
+                  >
+                    <span>Environment Noise</span>
+                    <span className={`mini-state ${environmentEnabled && !focusMode ? "on" : ""}`}>
+                      {focusMode ? "Off (Focus)" : environmentEnabled ? "On" : "Off"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="header-popover-item"
+                    onClick={toggleFocusMode}
+                    title="Blur background, silence wind/fire, play focus guitar, and have Spidey cheer you on"
+                  >
+                    <span>Focus Mode</span>
+                    <span className={`mini-state ${focusMode ? "on focus" : ""}`}>
+                      {focusMode ? "Active" : "Off"}
+                    </span>
+                  </button>
                 </div>
-
+              )}
             </div>
 
-        </header>
-
-
-        {/* =================================================
-            NAVIGATION
-           ================================================= */}
-
-        <nav className="app-nav">
-
-            <button
-                className={`nav-item ${
-                    activeView === "chat"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("chat")}
-            >
-                Conversation
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "signals"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("signals")}
-            >
-                Signals
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "episode"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("episode")}
-            >
-                Current Episode
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "memory"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("memory")}
-            >
-                Memory & History
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "visualiser"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("visualiser")}
-            >
-                Visualiser
-            </button>
-
-
-            <button
-                className={`nav-item ${
-                    activeView === "guide"
-                        ? "active"
-                        : ""
-                }`}
-                onClick={() => handleViewChange("guide")}
-            >
-                Guide
-            </button>
-
-        </nav>
-        </div>
-
-
-        {/* =================================================
-            MAIN CONTENT
-           ================================================= */}
-
-        <main className="main-content">
-
-            {activeView === "chat" && (
-                <div className="chat-workspace-grid">
-                    <Chat
-                        conversation={conversation}
-                        setConversation={setConversation}
-                        onProcessed={setLastResult}
-                    />
-                    <QueryTimingsPanel lastResult={lastResult} />
+            <div className="header-menu-wrap">
+              <button
+                type="button"
+                className="hdr-btn hdr-icon-only"
+                onClick={() => {
+                  setMusicMenuOpen(false);
+                  setMenuOpen((o) => !o);
+                }}
+                title="More workspace controls"
+                aria-expanded={menuOpen}
+                aria-label="More workspace controls"
+              >
+                &#8943;
+              </button>
+              {menuOpen && (
+                <div className="header-popover">
+                  <div className="header-popover-status">
+                    <span className="status-dot"></span>
+                    System Ready
+                  </div>
+                  <button type="button" className="header-popover-item" onClick={toggleTransitions}>
+                    <span>Page transitions</span>
+                    <span className={`mini-state ${transitionsEnabled ? "on" : ""}`}>
+                      {transitionsEnabled ? "On" : "Off"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="header-popover-item danger"
+                    disabled={clearingMemory}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      handleClearAllMemory();
+                    }}
+                  >
+                    {clearingMemory ? "Resetting…" : "Clear All Memory"}
+                  </button>
                 </div>
-            )}
+              )}
+            </div>
+          </div>
+        </div>
+      </header>
 
-            {activeView === "signals" && (
-                <SignalPanel
-                    result={lastResult}
-                />
-            )}
+      {/* =================================================
+          MAIN CONTENT
+         ================================================= */}
+      <main className="main-content">
+        {activeView === "chat" && (
+          <div className="chat-workspace-grid">
+            <Chat
+              conversation={conversation}
+              setConversation={setConversation}
+              onProcessed={setLastResult}
+              onOpenEpisode={handleOpenEpisode}
+              onProcessingChange={setIsProcessing}
+              onTypingActivity={handleTypingActivity}
+            />
+            <QueryTimingsPanel lastResult={lastResult} />
+          </div>
+        )}
 
-            {activeView === "episode" && (
-                <EpisodePanel
-                    result={lastResult}
-                />
-            )}
+        {activeView === "signals" && <SignalPanel result={lastResult} />}
 
-            {activeView === "memory" && (
-                <MemoryBrowser key={memoryVersion} />
-            )}
+        {activeView === "episode" && <EpisodePanel result={lastResult} />}
 
-            {activeView === "visualiser" && (
-                <Visualiser
-                    key={memoryVersion}
-                    theme={theme}
-                    marvelMode={marvelMode}
-                    onOpenGuide={() => handleViewChange("guide")}
-                />
-            )}
+        {activeView === "memory" && (
+          <MemoryBrowser
+            key={memoryVersion}
+            initialEpisodeId={memoryTargetEpisodeId}
+            onClearTargetEpisode={() => setMemoryTargetEpisodeId(null)}
+          />
+        )}
 
-            {activeView === "guide" && (
-                <Tutorial onOpenVisualiser={() => handleViewChange("visualiser")} />
-            )}
+        {activeView === "visualiser" && (
+          <Visualiser
+            key={memoryVersion}
+            theme={theme}
+            marvelMode={marvelMode}
+            onOpenGuide={() => handleViewChange("guide")}
+          />
+        )}
 
-        </main>
+        {activeView === "guide" && <Tutorial onOpenVisualiser={() => handleViewChange("visualiser")} />}
+      </main>
 
-
-        {/* =================================================
-            FOOTER
-           ================================================= */}
-
-        <footer className="app-footer">
-
-            <span>
-                JAMES Phase 2&nbsp;&nbsp;|&nbsp;&nbsp;
-                Developer Interface
-            </span>
-
-            <span>
-                Building Persistent AI for Real-world Use
-            </span>
-
-        </footer>
-
+      <footer className="app-footer">
+        <div className="footer-inner">
+          <span>JAMES Phase 2 &middot; Developer Interface</span>
+          <span>Press Ctrl+K to jump anywhere</span>
+        </div>
+      </footer>
     </div>
-);
+  );
 }
 
 export default App;

@@ -1,15 +1,31 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
     getEpisode,
     getEpisodeById,
     getCandidates,
     getEpisodeObservations,
+    deleteObservation,
     getStableMemory,
     pinStableMemory,
     deleteStableMemory,
 } from "../services/api";
 
-function MemoryBrowser() {
+function formatDayHeading(obs, fallbackDate) {
+    const raw = obs?.timestamp || obs?.created_at || fallbackDate || "";
+    const datePart = typeof raw === "string" ? raw.split(" ")[0].split("T")[0] : "";
+    if (!datePart) return "Recent notes";
+    const parsed = new Date(`${datePart}T00:00:00`);
+    if (Number.isNaN(parsed.getTime())) return datePart;
+    const today = new Date();
+    const sameDay =
+        parsed.getFullYear() === today.getFullYear() &&
+        parsed.getMonth() === today.getMonth() &&
+        parsed.getDate() === today.getDate();
+    const label = parsed.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+    return sameDay ? `Today · ${label}` : label;
+}
+
+function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
     const [activeTab, setActiveTab] = useState("episodes");
     const [episodes, setEpisodes] = useState([]);
     const [candidates, setCandidates] = useState([]);
@@ -25,11 +41,23 @@ function MemoryBrowser() {
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState("");
+    // Lossless 5-second Undo buffer before sending DELETE /observations/{id}
+    const [pendingDelete, setPendingDelete] = useState(null);
+    const deleteTimerRef = useRef(0);
 
     useEffect(() => {
         loadAll(true);
+        return () => window.clearTimeout(deleteTimerRef.current);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
+
+    useEffect(() => {
+        if (!initialEpisodeId || loading) return;
+        setActiveTab("episodes");
+        handleEpisodeClick(initialEpisodeId);
+        onClearTargetEpisode?.();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [initialEpisodeId, loading]);
 
     useEffect(() => {
         if (loading) return;
@@ -100,7 +128,9 @@ function MemoryBrowser() {
             setStableStats(stableData?.stats || null);
             if (epList.length > 0) {
                 const targetId =
-                    selectedEpisode && epList.some((ep) => ep.episode_id === selectedEpisode.episode_id)
+                    initialEpisodeId && epList.some((ep) => ep.episode_id === initialEpisodeId)
+                        ? initialEpisodeId
+                        : selectedEpisode && epList.some((ep) => ep.episode_id === selectedEpisode.episode_id)
                         ? selectedEpisode.episode_id
                         : epList[0].episode_id;
                 await handleEpisodeClick(targetId);
@@ -132,13 +162,56 @@ function MemoryBrowser() {
         }
     }
 
+    function scheduleDeleteNote(obs, label) {
+        // Flush any previously queued delete immediately before replacing it
+        if (pendingDelete) {
+            window.clearTimeout(deleteTimerRef.current);
+            deleteObservation(pendingDelete.obs.id).catch(() => {});
+        }
+        setPendingDelete({ obs, label });
+        setObservations((prev) => prev.filter((o) => o.id !== obs.id));
+        deleteTimerRef.current = window.setTimeout(async () => {
+            try {
+                await deleteObservation(obs.id);
+                if (selectedEpisode?.episode_id) {
+                    const freshEp = await getEpisodeById(selectedEpisode.episode_id);
+                    setSelectedEpisodeState(freshEp);
+                }
+            } catch (err) {
+                setError(err.message || "Could not delete note.");
+                setObservations((prev) => [...prev, obs]);
+            } finally {
+                setPendingDelete(null);
+            }
+        }, 5000);
+    }
+
+    function handleUndoDelete() {
+        if (!pendingDelete) return;
+        window.clearTimeout(deleteTimerRef.current);
+        const restored = pendingDelete.obs;
+        setObservations((prev) => [...prev, restored]);
+        setPendingDelete(null);
+    }
+
+    const timelineGroups = useMemo(() => {
+        const fallbackDate = selectedEpisode?.last_updated || "";
+        const map = new Map();
+        observations.forEach((obs, idx) => {
+            const heading = formatDayHeading(obs, fallbackDate);
+            if (!map.has(heading)) map.set(heading, []);
+            map.get(heading).push({ obs, friendlyNum: idx + 1 });
+        });
+        return Array.from(map.entries());
+    }, [observations, selectedEpisode]);
+
     if (loading) {
         return (
             <section className="memory-view">
                 <div className="page-empty-card">
                     <div className="empty-symbol">M</div>
                     <h3>Loading Memory &amp; History...</h3>
-                    <p>Fetching episodes, provisional candidates, and recorded observations.</p>
+                    <p>Fetching episodes, candidates, and recorded notes.</p>
                 </div>
             </section>
         );
@@ -153,9 +226,8 @@ function MemoryBrowser() {
         <section className="memory-view mem-clean-view">
             <div className="page-header">
                 <div>
-                    <span className="section-label">LONG-TERM MEMORY</span>
                     <h2>Memory &amp; History</h2>
-                    <p>Clean, full-width view of your permanent episodes, tentative candidates, and core facts.</p>
+                    <p>Follow changes over time as a calm vertical timeline, or inspect candidates and core facts.</p>
                 </div>
 
                 <div className="mem-header-actions">
@@ -165,7 +237,7 @@ function MemoryBrowser() {
                         onClick={() => loadAll(false)}
                         disabled={refreshing}
                     >
-                        {refreshing ? "Refreshing…" : "Refresh All"}
+                        {refreshing ? "Refreshing…" : "Refresh"}
                     </button>
                 </div>
             </div>
@@ -177,7 +249,16 @@ function MemoryBrowser() {
                 </div>
             )}
 
-            {/* Intentional 3-tab switcher eliminates competing columns & nested scrollbars */}
+            {pendingDelete && (
+                <div className="mem-undo-toast" role="status" aria-live="polite">
+                    <span>Removed {pendingDelete.label}.</span>
+                    <button type="button" className="mem-undo-btn" onClick={handleUndoDelete}>
+                        Undo
+                    </button>
+                </div>
+            )}
+
+            {/* Clean border-light sub-tab strip */}
             <div className="mem-subtabs" role="tablist" aria-label="Memory layers">
                 <button
                     type="button"
@@ -196,7 +277,7 @@ function MemoryBrowser() {
                     className={`mem-subtab ${activeTab === "candidates" ? "active" : ""}`}
                     onClick={() => setActiveTab("candidates")}
                 >
-                    <span>Waiting Candidates</span>
+                    <span>Waiting</span>
                     <span className="mem-tab-count">{candidates.length}</span>
                 </button>
                 <button
@@ -206,24 +287,23 @@ function MemoryBrowser() {
                     className={`mem-subtab ${activeTab === "stable" ? "active" : ""}`}
                     onClick={() => setActiveTab("stable")}
                 >
-                    <span>Core Facts (Stable)</span>
+                    <span>Core Facts</span>
                     <span className="mem-tab-count">{activeStableCount}</span>
                 </button>
             </div>
 
-            {/* TAB 1: EPISODES (Full-width when 1 episode, clean sidebar when multiple; ZERO inner scrollbars) */}
+            {/* TAB 1: EPISODES — vertical day-grouped timeline with fewer nested boxes! */}
             {activeTab === "episodes" && (
                 episodes.length === 0 ? (
                     <div className="memory-empty mem-compact-empty">
                         <div className="empty-symbol">M</div>
                         <strong>No episodes stored yet</strong>
-                        <p>Promoted episodes appear here once 3 supporting observations align.</p>
+                        <p>Promoted episodes appear here once 3 supporting notes align.</p>
                     </div>
                 ) : (
                     <div className={`mem-episodes-layout ${episodes.length === 1 ? "single" : ""}`}>
                         {episodes.length > 1 && (
                             <aside className="mem-ep-rail">
-                                <span className="card-label">STORED EPISODES ({episodes.length})</span>
                                 <div className="mem-ep-rail-list">
                                     {episodes.map((episode) => (
                                         <button
@@ -239,7 +319,7 @@ function MemoryBrowser() {
                                                     {episode.title || "Untitled Episode"}
                                                 </span>
                                                 <span className="episode-list-id">
-                                                    {episode.episode_id} · {episode.related_observations?.length || 0} obs
+                                                    {episode.related_observations?.length || 0} notes &middot; {episode.episode_id}
                                                 </span>
                                             </div>
                                             <span className="episode-arrow">&rarr;</span>
@@ -251,94 +331,79 @@ function MemoryBrowser() {
 
                         {selectedEpisode && (
                             <article className="mem-detail-surface">
-                                <div className="memory-detail-header">
+                                <div className="mem-detail-top">
                                     <div style={{ minWidth: 0 }}>
-                                        <span className="card-label">SELECTED EPISODE</span>
                                         <h3>{selectedEpisode.title || "Untitled Episode"}</h3>
+                                        <div className="mem-secondary-meta">
+                                            {selectedEpisode.last_updated && (
+                                                <span>Updated {selectedEpisode.last_updated.split(" ")[0]}</span>
+                                            )}
+                                            <span className="mem-id-muted">{selectedEpisode.episode_id}</span>
+                                        </div>
                                     </div>
-                                    <div className="memory-detail-badges">
-                                        {selectedEpisode.last_updated && (
-                                            <span className="memory-date-pill">
-                                                {selectedEpisode.last_updated.split(" ")[0]}
-                                            </span>
-                                        )}
-                                        <span className="memory-episode-id">
-                                            {selectedEpisode.episode_id}
-                                        </span>
-                                    </div>
+                                    <span className="observation-count">
+                                        {observations.length} {observations.length === 1 ? "note" : "notes"}
+                                    </span>
                                 </div>
 
                                 {episodeSummary && (
-                                    <div className="memory-summary-strip">
-                                        <span className="mini-field-label">EVOLVING SUMMARY</span>
-                                        <p>{episodeSummary}</p>
-                                    </div>
+                                    <p className="mem-summary-plain">{episodeSummary}</p>
                                 )}
 
-                                <div className="mem-meta-row">
-                                    <div className="memory-meta-item mem-meta-card">
-                                        <span>TOPICS</span>
-                                        <strong>
-                                            {selectedEpisode.topics?.length
-                                                ? selectedEpisode.topics.join(", ")
-                                                : "None"}
-                                        </strong>
+                                <div className="mem-meta-strip">
+                                    <div>
+                                        <span className="mem-meta-label">Topics</span>
+                                        <div className="mem-meta-text">
+                                            {selectedEpisode.topics?.length ? selectedEpisode.topics.join(", ") : "None"}
+                                        </div>
                                     </div>
-                                    <div className="memory-meta-item mem-meta-card">
-                                        <span>ACTIVE PARTICIPANTS</span>
-                                        <strong>
-                                            {selectedEpisode.participants?.length
-                                                ? selectedEpisode.participants.join(", ")
-                                                : "None"}
-                                        </strong>
+                                    <div>
+                                        <span className="mem-meta-label">Active people &amp; items</span>
+                                        <div className="mem-meta-text">
+                                            {selectedEpisode.participants?.length ? selectedEpisode.participants.join(", ") : "None"}
+                                        </div>
                                     </div>
                                     {pastParticipants.length > 0 && (
-                                        <div className="memory-meta-item mem-meta-card">
-                                            <span>PAST PARTICIPANTS (REPLACED)</span>
-                                            <strong>{pastParticipants.join(", ")}</strong>
-                                        </div>
-                                    )}
-                                    {selectedEpisode?.metadata?.promotion_evidence && (
-                                        <div className="memory-meta-item mem-meta-card">
-                                            <span>PROMOTION CORRELATION</span>
-                                            <strong>
-                                                mean {Number(selectedEpisode.metadata.promotion_evidence.mean_sim || 0).toFixed(2)}
-                                                {" · "}min {Number(selectedEpisode.metadata.promotion_evidence.min_sim || 0).toFixed(2)}
-                                                {" · "}{selectedEpisode.metadata.promotion_evidence.connected ? "connected" : "semantic"}
-                                            </strong>
+                                        <div>
+                                            <span className="mem-meta-label">Replaced</span>
+                                            <div className="mem-meta-text">{pastParticipants.join(", ")}</div>
                                         </div>
                                     )}
                                 </div>
 
-                                <div className="observations-section">
-                                    <div className="observations-header">
-                                        <div>
-                                            <span className="card-label">RECORDED OBSERVATIONS</span>
-                                            <h4>Conversation Memory</h4>
-                                        </div>
-                                        <span className="observation-count">
-                                            {observations.length}
-                                        </span>
-                                    </div>
-
+                                <div className="mem-timeline-wrap">
                                     {observations.length === 0 ? (
-                                        <p className="empty-value">No observations found for this episode.</p>
+                                        <p className="empty-value">No notes found for this episode.</p>
                                     ) : (
-                                        <div className="mem-obs-grid">
-                                            {observations.map((observation, index) => (
-                                                <div className="observation-item" key={observation.id}>
-                                                    <span className="observation-index">
-                                                        {String(index + 1).padStart(2, "0")}
-                                                    </span>
-                                                    <div style={{ minWidth: 0 }}>
-                                                        <span className="observation-id">
-                                                            {observation.id}
-                                                        </span>
-                                                        <p>{observation.text}</p>
-                                                    </div>
+                                        timelineGroups.map(([dayLabel, entries]) => (
+                                            <div className="mem-day-group" key={dayLabel}>
+                                                <div className="mem-day-heading">{dayLabel}</div>
+                                                <div className="mem-timeline-list">
+                                                    {entries.map(({ obs, friendlyNum }) => (
+                                                        <div className="mem-timeline-item" key={obs.id}>
+                                                            <span className="mem-timeline-dot" aria-hidden="true" />
+                                                            <div className="mem-timeline-content">
+                                                                <div className="mem-timeline-top">
+                                                                    <div className="mem-note-title-row">
+                                                                        <strong>Note {friendlyNum}</strong>
+                                                                        <span className="mem-id-muted">{obs.id}</span>
+                                                                    </div>
+                                                                    <button
+                                                                        type="button"
+                                                                        className="mem-note-delete"
+                                                                        onClick={() => scheduleDeleteNote(obs, `Note ${friendlyNum}`)}
+                                                                        title="Remove note (with 5-second Undo)"
+                                                                    >
+                                                                        Remove
+                                                                    </button>
+                                                                </div>
+                                                                <p>{obs.text}</p>
+                                                            </div>
+                                                        </div>
+                                                    ))}
                                                 </div>
-                                            ))}
-                                        </div>
+                                            </div>
+                                        ))
                                     )}
                                 </div>
                             </article>
@@ -364,28 +429,22 @@ function MemoryBrowser() {
                                         {candidate.title || "Untitled Candidate"}
                                     </span>
                                     <span className="candidate-progress-pill">
-                                        {candidate.related_observations?.length || 0}/3 obs
+                                        {candidate.related_observations?.length || 0}/3 notes
                                     </span>
                                 </div>
-                                <span className="episode-list-id">{candidate.candidate_id}</span>
+                                <span className="mem-id-muted">{candidate.candidate_id}</span>
 
                                 <div className="candidate-details">
                                     <div className="candidate-detail-row">
-                                        <span className="candidate-detail-label">TOPICS</span>
+                                        <span className="candidate-detail-label">Topics</span>
                                         <span className="candidate-detail-val">
                                             {candidate.topics?.length ? candidate.topics.join(", ") : "None"}
                                         </span>
                                     </div>
                                     <div className="candidate-detail-row">
-                                        <span className="candidate-detail-label">PARTICIPANTS</span>
+                                        <span className="candidate-detail-label">People</span>
                                         <span className="candidate-detail-val">
                                             {candidate.participants?.length ? candidate.participants.join(", ") : "None"}
-                                        </span>
-                                    </div>
-                                    <div className="candidate-detail-row">
-                                        <span className="candidate-detail-label">STATUS</span>
-                                        <span className="candidate-status-pill">
-                                            {candidate.status || "candidate"}
                                         </span>
                                     </div>
                                 </div>
@@ -400,10 +459,9 @@ function MemoryBrowser() {
                 <div className="stable-memory-panel mem-stable-full">
                     <div className="stable-memory-header">
                         <div>
-                            <span className="card-label">LAYER 3 · STABLE USER MEMORY</span>
                             <h3>Durable Preferences, Goals &amp; Facts</h3>
                             <p className="stable-subtitle">
-                                Evidence-gated with AUDN conflict resolution and non-destructive bi-temporal history.
+                                Saved facts with conflict resolution and non-destructive history.
                             </p>
                         </div>
                         <div className="stable-header-actions">
@@ -471,7 +529,7 @@ function MemoryBrowser() {
                                                     type="button"
                                                     className="stable-forget-btn"
                                                     onClick={() => handleForgetStable(item.id)}
-                                                    title="Soft-delete (preserves bi-temporal history)"
+                                                    title="Soft-delete (preserves history)"
                                                 >
                                                     Forget
                                                 </button>
@@ -479,15 +537,10 @@ function MemoryBrowser() {
                                         </div>
                                         <p className="stable-item-text">{item.text}</p>
                                         <div className="stable-item-meta">
-                                            <span>{item.id}</span>
-                                            {item.evidence_tier && <span>· {item.evidence_tier}</span>}
-                                            <span>· {item.confirmations || 1}x confirmed</span>
-                                            {item.attribute && <span>· attr: {item.attribute}</span>}
-                                            {item.invalid_at && <span>· invalid: {item.invalid_at}</span>}
+                                            <span className="mem-id-muted">{item.id}</span>
+                                            {item.evidence_tier && <span>&middot; {item.evidence_tier}</span>}
+                                            <span>&middot; {item.confirmations || 1}x confirmed</span>
                                         </div>
-                                        {item.last_audn_reason && (
-                                            <div className="stable-item-reason">{item.last_audn_reason}</div>
-                                        )}
                                     </div>
                                 );
                             })}

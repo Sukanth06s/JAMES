@@ -331,6 +331,10 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                 includeStableHistory: incSup,
             });
             setGraph(data);
+            const eps = (data?.nodes || []).filter((n) => n.type === "episode");
+            if (eps.length === 1) {
+                setExpandedIds((prev) => (prev.size === 0 ? new Set([eps[0].id]) : prev));
+            }
             return data;
         } catch (err) {
             setError(err.message || "Failed to load memory graph.");
@@ -349,6 +353,10 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
             .then((data) => {
                 if (!cancelled) {
                     setGraph(data);
+                    const eps = (data?.nodes || []).filter((n) => n.type === "episode");
+                    if (eps.length === 1) {
+                        setExpandedIds((prev) => (prev.size === 0 ? new Set([eps[0].id]) : prev));
+                    }
                     setError("");
                 }
             })
@@ -873,7 +881,6 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         <section className="vis-view">
             <div className="page-header">
                 <div>
-                    <span className="section-label">MEMORY MAP</span>
                     <h2>Visualiser</h2>
                     <p>Explore how your memories connect, spot conflicts or stray notes, and flush bad data in one click.</p>
                 </div>

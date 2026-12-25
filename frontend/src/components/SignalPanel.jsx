@@ -17,7 +17,6 @@ function SignalPanel({ result }) {
         <section className="signals-view">
             <div className="page-header">
                 <div>
-                    <span className="section-label">EXTRACTED SIGNALS</span>
                     <h2>Signal Analysis</h2>
                     <p>Structured semantics extracted from your latest message.</p>
                 </div>

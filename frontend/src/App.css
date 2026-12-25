@@ -13,8 +13,8 @@
 
     --text: #162b21;
     --text-dark: #0c1f16;
-    --text-muted: #506659;
-    --text-light: #6e8376;
+    --text-muted: #3b5145;
+    --text-light: #556b5f;
 
     --primary: #0b7a53;
     --primary-dark: #085f40;
@@ -46,10 +46,10 @@
     --border: #232327;
     --border-strong: #34343a;
 
-    --text: #f0eee9;
+    --text: #f3f2ee;
     --text-dark: #ffffff;
-    --text-muted: #9a9aa2;
-    --text-light: #6e6e77;
+    --text-muted: #b6b6c0;
+    --text-light: #8e8e9a;
 
     --primary: #2bb67e;
     --primary-dark: #34d399;
@@ -3842,80 +3842,7 @@ textarea {
    PIXELATED SPIDER-MAN ROOFTOP CORNER (IN FRONT OF BUSH)
    ========================================================= */
 
-/* =========================================================
-   RESPONSIVE SPIDEY GUTTER — ZERO OVERLAP AT 100% ZOOM!
-   ========================================================= */
-.pixel-spidey-corner {
-    position: absolute;
-    left: 2px;
-    z-index: 25;
-    cursor: pointer;
-    user-select: none;
-    line-height: 0;
-    pointer-events: auto;
-    transform-origin: top left;
-}
-
-/* Standard laptops at 100% zoom (1120px - 1599px): compact crisp Spidey + safe left gutter */
-@media (min-width: 1120px) and (max-width: 1599px) {
-    .pixel-spidey-corner {
-        transform: scale(0.52);
-        transform-origin: top left;
-    }
-
-    .app-shell.spidey-visible .app-header {
-        padding-left: 126px;
-    }
-
-    .app-shell.spidey-visible .main-content {
-        padding-left: 118px;
-        padding-right: 12px;
-    }
-
-    .app-shell.spidey-visible .chat-workspace-grid,
-    .app-shell.spidey-visible .vis-view,
-    .app-shell.spidey-visible .tut-view,
-    .app-shell.spidey-visible .memory-view,
-    .app-shell.spidey-visible .signals-view,
-    .app-shell.spidey-visible .episode-view,
-    .app-shell.spidey-visible .page-header {
-        max-width: 100%;
-    }
-
-    .spidey-cheer-bubble {
-        font-size: 15px;
-        max-width: 240px;
-    }
-
-    .spidey-track-toast {
-        font-size: 15px;
-    }
-}
-
-/* Wide desktop / zoomed-out view (>= 1600px): roomy classic gutter on both sides */
-@media (min-width: 1600px) {
-    .pixel-spidey-corner {
-        transform: scale(0.82);
-        transform-origin: top left;
-    }
-
-    .app-shell.spidey-visible .brand-row,
-    .app-shell.spidey-visible .chat-workspace-grid,
-    .app-shell.spidey-visible .vis-view,
-    .app-shell.spidey-visible .tut-view,
-    .app-shell.spidey-visible .memory-view,
-    .app-shell.spidey-visible .signals-view,
-    .app-shell.spidey-visible .episode-view,
-    .app-shell.spidey-visible .page-header {
-        max-width: min(1320px, calc(100vw - 410px));
-    }
-}
-
-@media (max-width: 1119px) {
-    .pixel-spidey-corner {
-        display: none;
-    }
-}
+/* Old edge-pinned Spidey rules removed — Spidey is now anchored cleanly to the J logo with ZERO layout shift */
 
 .spidey-track-toast {
     position: absolute;
@@ -5050,4 +4977,867 @@ textarea {
 [data-theme="dark"] .vis-tooltip {
     background: rgba(5, 5, 6, 0.96);
     border: 1px solid #2c2c32;
+}
+
+
+/* =========================================================
+   UNIFIED SINGLE HEADER BAR, SHARED ALIGNMENT & PRODUCT POLISH
+   ========================================================= */
+
+.app-header.app-header-single {
+    position: sticky;
+    top: 0;
+    z-index: 45;
+    padding: 0 24px;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    box-shadow: 0 1px 10px rgba(0, 0, 0, 0.04);
+    overflow: visible;
+}
+
+[data-theme="dark"] .app-header.app-header-single {
+    box-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+}
+
+.header-inner {
+    width: 100%;
+    max-width: min(1320px, 94vw);
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    height: 100%;
+}
+
+/* Shared exact left & right edges across every view + footer */
+.page-header,
+.chat-workspace-grid,
+.signals-view,
+.episode-view,
+.memory-view,
+.vis-view,
+.tut-view,
+.footer-inner {
+    width: 100%;
+    max-width: min(1320px, 94vw);
+    margin-left: auto;
+    margin-right: auto;
+    padding-left: 0;
+    padding-right: 0;
+}
+
+.chat-workspace-grid {
+    padding-top: 10px;
+    padding-bottom: 10px;
+}
+
+.signals-view,
+.episode-view,
+.memory-view,
+.vis-view,
+.tut-view {
+    padding-top: 10px;
+    padding-bottom: 14px;
+}
+
+.app-footer {
+    padding: 6px 24px;
+}
+
+.footer-inner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--text-muted);
+    font-size: 11.5px;
+}
+
+/* Center inline nav inside the single header bar */
+.header-nav-inline {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.header-nav-inline::-webkit-scrollbar {
+    display: none;
+}
+
+.header-nav-inline .nav-item {
+    padding: 6px 11px;
+    font-size: 12.5px;
+    border-radius: 8px;
+    white-space: nowrap;
+}
+
+.header-nav-inline .nav-item.active {
+    background: var(--primary-soft);
+    color: var(--primary-deep);
+    border-color: var(--primary);
+}
+
+/* Uniform 30px height & border style across ALL header buttons */
+.hdr-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-soft);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 650;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.hdr-btn:hover {
+    background: var(--surface-tint);
+    color: var(--text-dark);
+}
+
+.hdr-btn.hdr-icon-only {
+    width: 30px;
+    padding: 0;
+    font-size: 14px;
+}
+
+.hdr-btn.hdr-icon-cmd kbd {
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+}
+
+.hdr-btn.on-neutral {
+    background: #141416;
+    border-color: #3a3a42;
+    color: #f5f5f5;
+}
+
+.hdr-btn.on-marvel {
+    background: var(--marvel-soft);
+    border-color: var(--marvel-accent);
+    color: var(--marvel-accent);
+}
+
+.hdr-btn.on-amber {
+    border-color: var(--marvel-accent);
+    color: var(--marvel-accent);
+}
+
+.hdr-btn.on-focus {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+    color: var(--primary-deep);
+}
+
+.hdr-btn .marvel-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-light);
+}
+
+.hdr-btn.on-marvel .marvel-dot {
+    background: #d93f34;
+    box-shadow: 0 0 0 2px rgba(217, 63, 52, 0.25);
+}
+
+/* Music popover volume row */
+.music-pop-vol-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--surface-soft);
+}
+
+.music-pop-vol-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.music-pop-vol-row .music-vol-slider {
+    flex: 1;
+    width: auto;
+}
+
+/* =========================================================
+   ANCHORED SPIDER-MAN LOGO COMPANION (12px LEFT OF "J"!)
+   ZERO LAYOUT SHIFT WHEN MARVEL MODE TOGGLES!
+   ========================================================= */
+.brand-anchor {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+}
+
+.spidey-logo-companion {
+    position: absolute;
+    right: calc(100% + 12px);
+    bottom: -17px;
+    z-index: 48;
+    cursor: pointer;
+    user-select: none;
+    line-height: 0;
+}
+
+/* Tight crop shows Spider-Man + ledge edge + dangling boots (zero brick wall spill!) */
+.spidey-crop-stage {
+    position: relative;
+    width: 58px;
+    height: 60px;
+    overflow: hidden;
+    filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.24));
+    transition: transform 0.2s ease;
+}
+
+.spidey-crop-stage.strummed {
+    animation: spideyHop 0.3s ease;
+}
+
+.spidey-logo-companion.thinking .spidey-crop-stage {
+    animation: spideyThinkBob 0.72s ease-in-out infinite;
+}
+
+@keyframes spideyThinkBob {
+    0%, 100% { transform: translateY(0) rotate(0deg); }
+    50% { transform: translateY(-2px) rotate(3deg); }
+}
+
+.spidey-thinking-dot {
+    position: absolute;
+    right: 2px;
+    top: 4px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--primary);
+    border: 1.5px solid var(--surface);
+    z-index: 5;
+    animation: spideyPulseDot 1.1s ease-in-out infinite;
+}
+
+@keyframes spideyPulseDot {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.35); opacity: 0.65; }
+}
+
+/* Position the 116x136 sprite tightly inside 58x60 so only Spidey (x:30..94, y:10..104) renders! */
+.spidey-crop-legs,
+.spidey-crop-body {
+    position: absolute;
+    width: 84px;
+    height: 98px;
+    left: -17px;
+    top: -10px;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    pointer-events: none;
+}
+
+.spidey-crop-legs {
+    z-index: 1;
+    transform-origin: 53.5% 48.5%;
+    animation: spideyLegVibe 2.9s ease-in-out infinite;
+}
+
+.spidey-crop-body {
+    z-index: 2;
+}
+
+.spidey-mini-note {
+    position: absolute;
+    right: 4px;
+    top: 6px;
+    z-index: 4;
+    pointer-events: none;
+    animation: spideyNoteFloat 3.4s steps(12, end) infinite;
+}
+
+.spidey-companion-toast,
+.spidey-companion-cheer {
+    position: absolute;
+    left: 0;
+    top: calc(100% + 6px);
+    z-index: 55;
+    white-space: nowrap;
+    padding: 5px 10px;
+    border-radius: 10px;
+    border-top-left-radius: 3px;
+    background: var(--surface);
+    border: 1px solid var(--primary);
+    color: var(--text-dark);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.25;
+    box-shadow: var(--shadow);
+    pointer-events: none;
+    animation: spideyCheerIn 0.25s ease;
+}
+
+.spidey-companion-toast {
+    border-color: var(--marvel-accent);
+    color: var(--marvel-accent);
+}
+
+@media (max-width: 1180px) {
+    .spidey-logo-companion {
+        display: none;
+    }
+    .hdr-btn.hdr-icon-cmd kbd {
+        display: none;
+    }
+}
+
+/* =========================================================
+   GUIDE STEP 3 SINGLE-SCREEN FIT (ZERO INNER SCROLLBAR!)
+   ========================================================= */
+.tut-view {
+    gap: 8px;
+}
+
+.tut-stepper-shell {
+    padding: 7px 12px 6px;
+    gap: 6px;
+    border-color: transparent;
+    background: var(--surface-soft);
+    box-shadow: none;
+}
+
+.tut-step-pill {
+    padding: 6px 8px;
+    font-size: 12px;
+    background: transparent;
+}
+
+.tut-stage-card {
+    padding: 16px 22px 12px;
+    gap: 10px;
+}
+
+.tut-stage-head h3 {
+    font-size: 19px;
+}
+
+.tut-step-content {
+    gap: 10px;
+}
+
+.tut-lines-grid.tut-grid-3x2 {
+    gap: 10px;
+}
+
+.tut-line-card {
+    padding: 10px 12px;
+    gap: 5px;
+    border-color: transparent;
+}
+
+.tut-mini-svg {
+    height: 46px;
+    border-color: transparent;
+}
+
+.tut-line-card p {
+    font-size: 12px;
+    line-height: 1.38;
+}
+
+.tut-shape-item,
+.tut-action-box,
+.tut-pipe-explain,
+.tut-example-box,
+.tut-sandbox-panel {
+    border-color: transparent;
+}
+
+/* =========================================================
+   FEWER NESTED BORDERS & CLEANER CONVERSATION
+   ========================================================= */
+.chat-header {
+    border-bottom: 1px solid var(--border);
+}
+
+.live-memory-card {
+    border: none;
+    background: var(--surface-soft);
+}
+
+.side-model-proof-card {
+    border: none;
+    background: var(--surface-soft);
+}
+
+[data-theme="dark"] .side-model-proof-card {
+    background: #141416;
+}
+
+.timing-card {
+    border-color: transparent;
+}
+
+.starter-prompt-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 12px;
+    max-width: 560px;
+}
+
+.starter-prompt-chip {
+    padding: 7px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-soft);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+.starter-prompt-chip:hover:not(:disabled) {
+    background: var(--primary-soft);
+    border-color: var(--primary);
+    color: var(--primary-deep);
+}
+
+.starter-prompt-chip:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* Reply memory chips ("Saved to ..." & "Based on N notes") */
+.reply-memory-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.reply-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: none;
+    background: var(--surface-soft);
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+
+.reply-chip.saved {
+    background: var(--primary-soft);
+    color: var(--primary-deep);
+}
+
+.reply-chip.saved:hover {
+    filter: brightness(0.96);
+}
+
+.reply-chip.used:hover,
+.reply-chip.used.open {
+    background: var(--surface-tint);
+    color: var(--text-dark);
+}
+
+.reply-sources-drawer {
+    margin-top: 6px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    max-width: 100%;
+}
+
+.reply-source-item {
+    display: flex;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--text);
+}
+
+.reply-source-num {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--primary-dark);
+    white-space: nowrap;
+}
+
+.thinking-bubble {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+.thinking-dots {
+    display: inline-flex;
+    gap: 4px;
+}
+
+.thinking-dots i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--primary);
+    animation: thinkPulse 1.1s ease-in-out infinite;
+}
+
+.thinking-dots i:nth-child(2) { animation-delay: 0.16s; }
+.thinking-dots i:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes thinkPulse {
+    0%, 100% { opacity: 0.3; transform: translateY(0); }
+    50% { opacity: 1; transform: translateY(-2px); }
+}
+
+/* =========================================================
+   MEMORY & HISTORY VERTICAL DAY TIMELINE (NO NESTED BOXES!)
+   ========================================================= */
+.mem-subtabs {
+    border: none;
+    box-shadow: none;
+    background: var(--surface-soft);
+}
+
+.mem-detail-surface {
+    border: none;
+    background: var(--surface);
+    padding: 20px 26px;
+    gap: 14px;
+}
+
+.mem-detail-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+}
+
+.mem-detail-top h3 {
+    margin: 0;
+    font-size: 19px;
+    color: var(--text-dark);
+}
+
+.mem-secondary-meta {
+    display: flex;
+    gap: 10px;
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.mem-id-muted {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-light);
+    font-weight: 500;
+}
+
+.mem-summary-plain {
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-dark);
+}
+
+.mem-meta-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+}
+
+.mem-meta-label {
+    display: block;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-muted);
+    margin-bottom: 3px;
+}
+
+.mem-meta-text {
+    font-size: 13px;
+    color: var(--text-dark);
+    line-height: 1.45;
+}
+
+.mem-timeline-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.mem-day-heading {
+    font-size: 12px;
+    font-weight: 750;
+    color: var(--primary-dark);
+    margin-bottom: 8px;
+}
+
+.mem-timeline-list {
+    position: relative;
+    padding-left: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.mem-timeline-list::before {
+    content: "";
+    position: absolute;
+    left: 5px;
+    top: 8px;
+    bottom: 8px;
+    width: 2px;
+    background: var(--border-strong);
+    border-radius: 2px;
+}
+
+.mem-timeline-item {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+}
+
+.mem-timeline-dot {
+    position: absolute;
+    left: -19px;
+    top: 12px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--primary);
+    border: 2px solid var(--surface);
+}
+
+.mem-timeline-content {
+    flex: 1;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+}
+
+.mem-timeline-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 3px;
+}
+
+.mem-note-title-row {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text-dark);
+}
+
+.mem-timeline-content p {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.48;
+    color: var(--text);
+}
+
+.mem-note-delete {
+    border: none;
+    background: transparent;
+    color: var(--text-light);
+    font-size: 11.5px;
+    font-weight: 650;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 6px;
+}
+
+.mem-note-delete:hover {
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
+.mem-undo-toast {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--text-dark);
+    color: var(--surface);
+    font-size: 13px;
+    font-weight: 600;
+    align-self: flex-start;
+}
+
+.mem-undo-btn {
+    border: none;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--primary);
+    color: #fff;
+    font-weight: 700;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+/* =========================================================
+   COMMAND PALETTE (CTRL+K)
+   ========================================================= */
+.cmd-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: 12vh;
+}
+
+.cmd-modal {
+    width: min(560px, 92vw);
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
+    overflow: hidden;
+}
+
+.cmd-input-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.cmd-search-icon {
+    color: var(--text-muted);
+    font-size: 16px;
+}
+
+.cmd-input-row input {
+    flex: 1;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-dark);
+    font-size: 14.5px;
+    font-family: inherit;
+}
+
+.cmd-input-row input::placeholder {
+    color: var(--text-light);
+}
+
+.cmd-esc {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--surface-soft);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+}
+
+.cmd-list {
+    max-height: 360px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.cmd-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 9px 12px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    cursor: pointer;
+    text-align: left;
+    color: var(--text);
+}
+
+.cmd-item.active {
+    background: var(--primary-soft);
+    color: var(--primary-deep);
+}
+
+.cmd-item-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.cmd-item-group {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--text-light);
+    min-width: 82px;
+}
+
+.cmd-item-label {
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.cmd-item-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.cmd-empty {
+    padding: 24px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 13px;
 }

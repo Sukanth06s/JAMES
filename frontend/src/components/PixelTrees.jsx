@@ -373,12 +373,12 @@ function getGroundY(vh) {
 }
 
 function getNavBottom() {
-    const nav = document.querySelector(".app-nav");
-    if (nav) {
-        const rect = nav.getBoundingClientRect();
-        if (rect.bottom > 40) return Math.round(rect.bottom);
+    const header = document.querySelector(".app-header") || document.querySelector(".app-nav");
+    if (header) {
+        const rect = header.getBoundingClientRect();
+        if (rect.bottom > 30) return Math.round(rect.bottom);
     }
-    return 116;
+    return 56;
 }
 
 function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
@@ -504,13 +504,18 @@ function drawPixelWindGust(ctx, gust, isDark) {
     ctx.restore();
 }
 
-function PixelTrees({ theme = "light" }) {
+function PixelTrees({ theme = "light", paused = false }) {
     const canvasRef = useRef(null);
     const themeRef = useRef(theme);
+    const pausedRef = useRef(paused);
 
     useEffect(() => {
         themeRef.current = theme;
     }, [theme]);
+
+    useEffect(() => {
+        pausedRef.current = paused;
+    }, [paused]);
 
     useEffect(() => {
         const canvas = canvasRef.current;
@@ -556,16 +561,16 @@ function PixelTrees({ theme = "light" }) {
         ];
 
         let navBottomY = getNavBottom();
-        const navEl = document.querySelector(".app-nav");
+        const navEl = document.querySelector(".app-header") || document.querySelector(".app-nav");
         const footerEl = document.querySelector(".app-footer");
 
-        // Frequent rolling wind gusts + drifting cherry blossom petal showers
+        // Sparse, calm ambient rolling wind gusts + occasional cherry blossom petal showers
         let windGusts = [];
-        let nextWindTimer = randRange(2.0, 4.5);
+        let nextWindTimer = randRange(12.0, 20.0);
         let gustSeq = 1;
 
         let blossomPetals = [];
-        let nextBlossomTimer = randRange(4.0, 9.0);
+        let nextBlossomTimer = randRange(14.0, 24.0);
         let blossomShowerLeft = 0;
 
         // Track mouse passively so canvas stays pointer-events: none (zero UI blocking!)
@@ -820,12 +825,12 @@ function PixelTrees({ theme = "light" }) {
                 drawHangingBush(topBushes[1], trees[4].seasonIdx, trees[4].colorPhase, nowSec);
                 drawHangingBush(topBushes[2], trees[1].seasonIdx, trees[1].colorPhase, nowSec);
 
-                // Spawn & advance frequent pixelated rolling wind gusts
-                if (!prefersReduced) {
+                // Calm, sparse rolling wind gusts (pause smoothly while user is typing)
+                if (!prefersReduced && !pausedRef.current) {
                     nextWindTimer -= dt;
-                    if (nextWindTimer <= 0 && windGusts.length < 3) {
+                    if (nextWindTimer <= 0 && windGusts.length < 1) {
                         spawnWindGust();
-                        nextWindTimer = randRange(4.8, 9.5);
+                        nextWindTimer = randRange(18.0, 32.0);
                     }
                 }
 
@@ -884,9 +889,9 @@ function PixelTrees({ theme = "light" }) {
                     }
                 }
 
-                // Update & draw all 4 grounded evolving trees
+                // Update & draw all 4 grounded evolving trees (motion pauses softly while typing)
                 for (const t of trees) {
-                    if (!prefersReduced) {
+                    if (!prefersReduced && !pausedRef.current) {
                         t.timer += dt;
 
                         // Damped spring wobble from mouse-over or wind gusts
@@ -992,16 +997,16 @@ function PixelTrees({ theme = "light" }) {
                     drawTree(t, nowSec);
                 }
 
-                // Random drifting cherry blossom petal showers across the screen!
-                if (!prefersReduced) {
+                // Rare, gentle drifting cherry blossom petal showers (pause while typing)
+                if (!prefersReduced && !pausedRef.current) {
                     nextBlossomTimer -= dt;
                     if (nextBlossomTimer <= 0) {
-                        blossomShowerLeft = randRange(5.0, 9.0);
-                        nextBlossomTimer = randRange(16.0, 30.0);
+                        blossomShowerLeft = randRange(3.5, 6.0);
+                        nextBlossomTimer = randRange(30.0, 52.0);
                     }
                     if (blossomShowerLeft > 0) {
                         blossomShowerLeft -= dt;
-                        if (Math.random() < dt * 7.5 && blossomPetals.length < 44) {
+                        if (Math.random() < dt * 4.0 && blossomPetals.length < 22) {
                             spawnBlossomPetal();
                         }
                     }

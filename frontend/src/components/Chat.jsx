@@ -15,14 +15,49 @@ const DEFAULT_MODEL_TIERS = [
     { tier: "deep", label: "Deep", reasoning_level: "High", model: "qwen/qwen3.8-27b", description: "Deepest synthesis (27B Qwen3.8, high depth)" },
 ];
 
+const STARTER_PROMPTS = [
+    "What's the status of my project?",
+    "Who is currently on my team?",
+    "What do you remember about my preferences?",
+];
+
+function extractMemoryChips(result = {}) {
+    const episode = result.episode || result.pending_episode || null;
+    const candidate = result.candidate || result.pending_candidate || null;
+    const retrieved = Array.isArray(result.retrieved) ? result.retrieved : [];
+    const retrievedNotes = [];
+    for (const entry of retrieved) {
+        if (entry?.text) {
+            retrievedNotes.push({ id: entry.id || entry.obs_id || "", text: entry.text, title: entry.episode_title || "" });
+        } else if (Array.isArray(entry?.observations)) {
+            for (const o of entry.observations) {
+                if (o?.text) retrievedNotes.push({ id: o.id || "", text: o.text, title: entry.title || "" });
+            }
+        } else if (entry?.summary || entry?.title) {
+            retrievedNotes.push({ id: entry.episode_id || "", text: entry.summary || entry.title, title: entry.title || "" });
+        }
+    }
+    return {
+        savedEpisodeId: episode?.episode_id || null,
+        savedEpisodeTitle: episode?.title || null,
+        savedCandidateTitle: !episode && candidate?.title ? candidate.title : null,
+        retrievedNotes,
+    };
+}
+
 function Chat({
     conversation,
     setConversation,
-    onProcessed
+    onProcessed,
+    onOpenEpisode,
+    onProcessingChange,
+    onTypingActivity,
 }){
     const [message,setMessage]=useState("");
     
     const [loading,setLoading]=useState(false);
+    const [loadingStep,setLoadingStep]=useState("Retrieving memories…");
+    const [expandedSourcesIdx,setExpandedSourcesIdx]=useState(null);
     const [error,setError]=useState("");
     const [modelTier, setModelTier] = useState("fast");
     const [modelTiers, setModelTiers] = useState(DEFAULT_MODEL_TIERS);
@@ -116,6 +151,7 @@ function Chat({
                     content: payload.text || "JAMES processed the message.",
                     modelInfo: result.model_info || null,
                     latencyMs: result.timings?.total_ms ?? null,
+                    memoryMeta: extractMemoryChips(result),
                 },
             ]);
             if (payload.result) {
@@ -140,15 +176,30 @@ function Chat({
     }, []);
 
     useEffect(() => {
+        onProcessingChange?.(loading);
+        if (!loading) return;
+        const t0 = window.setTimeout(() => setLoadingStep("Retrieving memories…"), 0);
+        const t1 = window.setTimeout(() => setLoadingStep("Linking context…"), 750);
+        const t2 = window.setTimeout(() => setLoadingStep("Writing reply…"), 1800);
+        return () => {
+            window.clearTimeout(t0);
+            window.clearTimeout(t1);
+            window.clearTimeout(t2);
+        };
+    }, [loading, onProcessingChange]);
+
+    useEffect(() => {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }, [conversation]);
 
-    async function handleSend(){
-        if(!message.trim()|| loading || !canPrompt){
+    async function handleSend(overrideText){
+        const textToSend = (typeof overrideText === "string" ? overrideText : message).trim();
+        if(!textToSend || loading || !canPrompt){
             return;
         }
-        const userMessage=message.trim();
+        const userMessage = textToSend;
         setLoading(true);
+        setLoadingStep("Retrieving memories…");
         setError("");
         setPendingAmbiguity(null);
 
@@ -175,6 +226,7 @@ function Chat({
                     "JAMES processed the message.",
                     modelInfo: result.model_info || null,
                     latencyMs: result.timings?.total_ms ?? null,
+                    memoryMeta: extractMemoryChips(result),
                 },
             ]);
             setMessage("");
@@ -248,21 +300,13 @@ function Chat({
 
         <div className="page-header">
             <div>
-                <span className="section-label">
-                    INTERACTION
-                </span>
-
                 <h2>Conversation</h2>
-
-                <p>
-                    Communicate with JAMES and observe the
-                    current processing cycle.
-                </p>
+                <p>Chat with JAMES and see which memories are saved or recalled.</p>
             </div>
 
             <div className="view-indicator">
                 <span className="indicator-dot"></span>
-                Active
+                {loading ? loadingStep : "Active"}
             </div>
         </div>
 
@@ -418,39 +462,107 @@ function Chat({
                             J
                         </div>
 
-                        <h3>No conversation yet</h3>
+                        <h3>Ask JAMES anything</h3>
 
                         <p>
-                            Enter a message below to begin an
-                            interaction with JAMES.
+                            Start a conversation or try one of these prompts to test persistent memory.
                         </p>
+
+                        <div className="starter-prompt-row">
+                            {STARTER_PROMPTS.map((prompt) => (
+                                <button
+                                    key={prompt}
+                                    type="button"
+                                    className="starter-prompt-chip"
+                                    disabled={loading || !canPrompt}
+                                    onClick={() => handleSend(prompt)}
+                                >
+                                    {prompt}
+                                </button>
+                            ))}
+                        </div>
 
                     </div>
                 )}
 
 
-                {conversation.map((msg, index) => (
-                    <div
-                        key={index}
-                        className={`message-wrapper ${
-                            msg.role === "user"
-                                ? "user-message"
-                                : "james-message"
-                        }`}
-                    >
-                        <div className="message-label">
-                            {msg.role === "user" ? "YOU" : "JAMES"}
-                        </div>
+                {conversation.map((msg, index) => {
+                    const meta = msg.memoryMeta;
+                    const hasSaved = meta && (meta.savedEpisodeTitle || meta.savedCandidateTitle);
+                    const hasRetrieved = meta && meta.retrievedNotes && meta.retrievedNotes.length > 0;
+                    const isSourcesOpen = expandedSourcesIdx === index;
 
-                        <div className="message-bubble">
-                            {msg.role === "assistant" ? (
-                                <FormattedMessage text={msg.content} />
-                            ) : (
-                                msg.content
+                    return (
+                        <div
+                            key={index}
+                            className={`message-wrapper ${
+                                msg.role === "user"
+                                    ? "user-message"
+                                    : "james-message"
+                            }`}
+                        >
+                            <div className="message-label">
+                                {msg.role === "user" ? "YOU" : "JAMES"}
+                            </div>
+
+                            <div className="message-bubble">
+                                {msg.role === "assistant" ? (
+                                    <FormattedMessage text={msg.content} />
+                                ) : (
+                                    msg.content
+                                )}
+                            </div>
+
+                            {msg.role === "assistant" && (hasSaved || hasRetrieved) && (
+                                <div className="reply-memory-chips">
+                                    {hasSaved && (
+                                        <button
+                                            type="button"
+                                            className="reply-chip saved"
+                                            onClick={() => onOpenEpisode?.(meta.savedEpisodeId)}
+                                            title="Open this memory in Memory & History"
+                                        >
+                                            <span>Saved to {meta.savedEpisodeTitle || meta.savedCandidateTitle}</span>
+                                            <span aria-hidden="true">&rarr;</span>
+                                        </button>
+                                    )}
+                                    {hasRetrieved && (
+                                        <button
+                                            type="button"
+                                            className={`reply-chip used ${isSourcesOpen ? "open" : ""}`}
+                                            onClick={() => setExpandedSourcesIdx(isSourcesOpen ? null : index)}
+                                            aria-expanded={isSourcesOpen}
+                                        >
+                                            <span>Based on {meta.retrievedNotes.length} {meta.retrievedNotes.length === 1 ? "note" : "notes"}</span>
+                                            <span aria-hidden="true">{isSourcesOpen ? "\u25B4" : "\u25BE"}</span>
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+
+                            {msg.role === "assistant" && isSourcesOpen && hasRetrieved && (
+                                <div className="reply-sources-drawer">
+                                    {meta.retrievedNotes.map((n, ni) => (
+                                        <div className="reply-source-item" key={`${n.id}-${ni}`}>
+                                            <span className="reply-source-num">Note {ni + 1}</span>
+                                            <span className="reply-source-text">{n.text}</span>
+                                        </div>
+                                    ))}
+                                </div>
                             )}
                         </div>
+                    );
+                })}
+
+                {loading && (
+                    <div className="message-wrapper james-message">
+                        <div className="message-label">JAMES</div>
+                        <div className="message-bubble thinking-bubble">
+                            <span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span>
+                            <span>{loadingStep}</span>
+                        </div>
                     </div>
-                ))}
+                )}
 
                 <div ref={messagesEndRef} />
 
@@ -551,9 +663,10 @@ function Chat({
 
                 <textarea
                     value={message}
-                    onChange={(event) =>
-                        setMessage(event.target.value)
-                    }
+                    onChange={(event) => {
+                        setMessage(event.target.value);
+                        onTypingActivity?.();
+                    }}
                     onKeyDown={handleKeyDown}
                     placeholder={
                         canPrompt
@@ -612,12 +725,12 @@ function Chat({
 
                         <button
                             className="send-button"
-                            onClick={handleSend}
+                            onClick={() => handleSend()}
                             disabled={
                                 loading || !message.trim() || !canPrompt
                             }
                         >
-                            {loading ? "Processing..." : "Send"}
+                            {loading ? loadingStep : "Send"}
                         </button>
                     </div>
 

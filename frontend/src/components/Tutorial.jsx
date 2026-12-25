@@ -180,7 +180,6 @@ function Tutorial({ onOpenVisualiser }) {
             {/* Compact header */}
             <div className="page-header tut-page-header">
                 <div>
-                    <span className="section-label">INTERACTIVE GUIDE</span>
                     <h2>How to Read Your Memory Graph</h2>
                     <p>Take it one step at a time &mdash; use Next / Previous or your arrow keys.</p>
                 </div>

@@ -28,10 +28,6 @@ function EpisodePanel({ result }) {
 
         <div className="page-header">
             <div>
-                <span className="section-label">
-                    CURRENT MEMORY STATE
-                </span>
-
                 <h2>Current Episode & Retrieval</h2>
 
                 <p>
