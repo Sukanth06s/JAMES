@@ -6,10 +6,15 @@ import { useEffect, useRef, useState } from "react";
  * 2) Beads lock to form the page title in dot-matrix
  * 3) Chains retract and dots morph into crisp bold typography, then fade away cleanly
  */
-function DotMatrixTransition({ title, triggerKey, enabled }) {
+function DotMatrixTransition({ title, triggerKey, enabled, theme = "light" }) {
     const overlayRef = useRef(null);
     const canvasRef = useRef(null);
     const [active, setActive] = useState(() => Boolean(enabled && title));
+
+    const themeRef = useRef(theme);
+    useEffect(() => {
+        themeRef.current = theme;
+    }, [theme]);
 
     useEffect(() => {
         if (!enabled || !title) {
@@ -61,7 +66,10 @@ function DotMatrixTransition({ title, triggerKey, enabled }) {
         const imgData = octx.getImageData(0, 0, width, height).data;
         const dots = [];
         const colMaxY = new Map();
-        const palette = ["#064e3b", "#047857", "#059669", "#10b981"];
+        const palette =
+            themeRef.current === "dark"
+                ? ["#059669", "#10b981", "#34d399", "#a7f3d0"]
+                : ["#064e3b", "#047857", "#059669", "#10b981"];
 
         const yStart = Math.max(0, Math.floor(height * 0.25));
         const yEnd = Math.min(height, Math.floor(height * 0.75));

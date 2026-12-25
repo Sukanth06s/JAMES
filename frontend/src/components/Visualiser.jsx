@@ -9,15 +9,26 @@ import {
     deleteEpisode,
     deleteStableMemory,
     mergeEpisodes,
+    pinStableMemory,
+    sendMessage,
 } from "../services/api";
 
-const HEALTH_META = {
-    healthy: { label: "Healthy", color: "#059669", soft: "#ecfdf5", border: "#a7f3d0" },
+const HEALTH_META_LIGHT = {
+    healthy: { label: "Healthy", color: "#0b7a53", soft: "#e6f4ec", border: "#9ed9b9" },
     conflict: { label: "Conflict", color: "#dc2626", soft: "#fef2f2", border: "#fecaca" },
-    weak: { label: "Weak link", color: "#d97706", soft: "#fffbeb", border: "#fde68a" },
-    orphan: { label: "Unlinked / Stuck", color: "#64748b", soft: "#f1f5f9", border: "#cbd5e1" },
-    superseded: { label: "Outdated", color: "#94a3b8", soft: "#f8fafc", border: "#e2e8f0" },
-    ineligible: { label: "Ignored", color: "#94a3b8", soft: "#f8fafc", border: "#e2e8f0" },
+    weak: { label: "Weak link", color: "#b45309", soft: "#fffbeb", border: "#fde68a" },
+    orphan: { label: "Unlinked / Stuck", color: "#475569", soft: "#eee9dc", border: "#cbd5e1" },
+    superseded: { label: "Outdated", color: "#64748b", soft: "#f1ecdf", border: "#d8d0be" },
+    ineligible: { label: "Ignored", color: "#64748b", soft: "#f1ecdf", border: "#d8d0be" },
+};
+
+const HEALTH_META_DARK = {
+    healthy: { label: "Healthy", color: "#34d399", soft: "#123326", border: "#2c6d52" },
+    conflict: { label: "Conflict", color: "#f87171", soft: "#351719", border: "#7f1d1d" },
+    weak: { label: "Weak link", color: "#fbbf24", soft: "#332512", border: "#92400e" },
+    orphan: { label: "Unlinked / Stuck", color: "#94a3b8", soft: "#1e2a30", border: "#334155" },
+    superseded: { label: "Outdated", color: "#94a3b8", soft: "#192320", border: "#2e3d38" },
+    ineligible: { label: "Ignored", color: "#94a3b8", soft: "#192320", border: "#2e3d38" },
 };
 
 const TYPE_LABELS = {
@@ -191,12 +202,82 @@ function edgeMidpoint(p1, p2, offset = 0) {
     };
 }
 
-function Visualiser() {
+function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
+    const isDark = theme === "dark";
+    const HEALTH_META = isDark ? HEALTH_META_DARK : HEALTH_META_LIGHT;
+    const pal = useMemo(
+        () =>
+            isDark
+                ? {
+                      gridDot: "#244035",
+                      epFill: "#12241d",
+                      epSelected: "#184433",
+                      epStroke: "#34d399",
+                      candFill: "#14221c",
+                      candSelected: "#3a2e16",
+                      candStroke: "#7d9689",
+                      stableFill: "#2a2212",
+                      stablePinnedFill: "#372b14",
+                      stableSelected: "#4d3816",
+                      stableStroke: "#f59e0b",
+                      stableText: "#fcd34d",
+                      obsFill: "#143025",
+                      obsConflictFill: "#351719",
+                      obsWeakFill: "#332512",
+                      obsOrphanFill: "#1d2930",
+                      obsSupFill: "#162020",
+                      selectedStroke: marvelMode ? "#fbbf24" : "#a7f3d0",
+                      edgeDefault: "#3e6e59",
+                      edgeCand: "#526c60",
+                      edgeRel: "#34d399",
+                      edgeSup: "#64748b",
+                      edgeStable: "#f59e0b",
+                      edgeSelected: marvelMode ? "#fbbf24" : "#a7f3d0",
+                      badgeBg: "#0c1512",
+                  }
+                : {
+                      gridDot: "#d2cbb9",
+                      epFill: "#fdfbf6",
+                      epSelected: "#d1fae5",
+                      epStroke: "#0b7a53",
+                      candFill: "#f2ede0",
+                      candSelected: "#fef3c7",
+                      candStroke: "#64748b",
+                      stableFill: "#fffbeb",
+                      stablePinnedFill: "#fef3c7",
+                      stableSelected: "#fde68a",
+                      stableStroke: marvelMode ? "#d97706" : "#b45309",
+                      stableText: "#92400e",
+                      obsFill: "#e6f4ec",
+                      obsConflictFill: "#fef2f2",
+                      obsWeakFill: "#fffbeb",
+                      obsOrphanFill: "#e8e3d5",
+                      obsSupFill: "#eee9dc",
+                      selectedStroke: marvelMode ? "#b45309" : "#063d2a",
+                      edgeDefault: "#7eae96",
+                      edgeCand: "#94a398",
+                      edgeRel: "#10b981",
+                      edgeSup: "#94a3b8",
+                      edgeStable: "#d97706",
+                      edgeSelected: marvelMode ? "#b45309" : "#063d2a",
+                      badgeBg: "#fdfbf6",
+                  },
+        [isDark, marvelMode]
+    );
+
     const [graph, setGraph] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
     const [busy, setBusy] = useState(false);
+
+    const [optionsOpen, setOptionsOpen] = useState(false);
+    const [addModalOpen, setAddModalOpen] = useState(false);
+    const [addMode, setAddMode] = useState("fact"); // fact | note
+    const [addText, setAddText] = useState("");
+    const [addCategory, setAddCategory] = useState("preference");
+    const [addEntities, setAddEntities] = useState("");
+    const [addSubmitting, setAddSubmitting] = useState(false);
 
     const [lens, setLens] = useState("all"); // all | conflict | weak | orphan | superseded
     const [entityFilter, setEntityFilter] = useState("");
@@ -733,6 +814,36 @@ function Visualiser() {
         }
     };
 
+    const execAddNode = async (e) => {
+        e.preventDefault();
+        const text = addText.trim();
+        if (!text || addSubmitting) return;
+        setAddSubmitting(true);
+        setError("");
+        try {
+            if (addMode === "fact") {
+                const entities = addEntities
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                await pinStableMemory({ text, category: addCategory, entities });
+                flashNotice("Pinned new Core Fact to your memory map.");
+            } else {
+                await sendMessage(text, [], "fast", "groq", "");
+                flashNotice("Added Note — JAMES processed and placed it on your map.");
+            }
+            setAddText("");
+            setAddEntities("");
+            setAddModalOpen(false);
+            setCustomPos({});
+            await loadGraph();
+        } catch (err) {
+            setError(err.message || "Failed to add memory.");
+        } finally {
+            setAddSubmitting(false);
+        }
+    };
+
     const selectedNode = selected?.kind === "node" ? nodeMap[selected.id] : null;
     const selectedEdge = selected?.kind === "edge" ? edgeMap[selected.id] : null;
     const stats = graph?.stats || {};
@@ -768,12 +879,21 @@ function Visualiser() {
                 </div>
 
                 <div className="vis-header-pills">
-                    <span className="vis-stat-pill">
-                        {stats.episodes || 0} Episodes · {stats.candidates || 0} Waiting · {stats.observations || 0} Notes · {stats.stable || 0} Core
-                    </span>
+                    <button
+                        type="button"
+                        className="vis-add-btn"
+                        onClick={() => setAddModalOpen(true)}
+                    >
+                        + Add
+                    </button>
                     {flaggedItems.length > 0 && (
                         <button type="button" className="vis-review-btn" onClick={startReviewFlagged}>
                             Review {flaggedItems.length} Flagged
+                        </button>
+                    )}
+                    {onOpenGuide && (
+                        <button type="button" className="vis-guide-link-btn" onClick={onOpenGuide}>
+                            Guide
                         </button>
                     )}
                 </div>
@@ -788,14 +908,91 @@ function Visualiser() {
 
             {notice && <div className="vis-notice">{notice}</div>}
 
-            {/* CONTROL BAR: Health Lenses + Entity Filter + Toggles */}
+            {addModalOpen && (
+                <div className="vis-add-modal-backdrop" onClick={() => setAddModalOpen(false)}>
+                    <form
+                        className="vis-add-modal"
+                        onClick={(ev) => ev.stopPropagation()}
+                        onSubmit={execAddNode}
+                    >
+                        <div className="vis-insp-top">
+                            <span className="card-label">ADD TO MEMORY MAP</span>
+                            <button type="button" className="vis-btn-ghost" onClick={() => setAddModalOpen(false)}>
+                                Close
+                            </button>
+                        </div>
+                        <div className="vis-add-tabs">
+                            <button
+                                type="button"
+                                className={addMode === "fact" ? "active" : ""}
+                                onClick={() => setAddMode("fact")}
+                            >
+                                &#9733; Core Fact (Instant)
+                            </button>
+                            <button
+                                type="button"
+                                className={addMode === "note" ? "active" : ""}
+                                onClick={() => setAddMode("note")}
+                            >
+                                &#9679; Memory Note
+                            </button>
+                        </div>
+                        <p className="vis-summary">
+                            {addMode === "fact"
+                                ? "Pin a durable preference, goal, or fact immediately as an amber diamond."
+                                : "Type a fact or update — JAMES extracts the people/topics and routes it into a Waiting Group or Episode."}
+                        </p>
+                        <textarea
+                            rows={3}
+                            placeholder={
+                                addMode === "fact"
+                                    ? "e.g., Always prefer PostgreSQL over MySQL for backend services."
+                                    : "e.g., Atlas API release deadline moved to May 5 with Priya."
+                            }
+                            value={addText}
+                            onChange={(e) => setAddText(e.target.value)}
+                            required
+                        />
+                        {addMode === "fact" && (
+                            <div className="vis-inline-row">
+                                <select value={addCategory} onChange={(e) => setAddCategory(e.target.value)}>
+                                    <option value="preference">Preference</option>
+                                    <option value="goal">Goal</option>
+                                    <option value="fact">Fact</option>
+                                    <option value="decision">Decision</option>
+                                    <option value="person">Person</option>
+                                    <option value="interest">Interest</option>
+                                </select>
+                                <input
+                                    type="text"
+                                    className="vis-search"
+                                    style={{ flex: 1 }}
+                                    placeholder="Related people/topics (comma separated)"
+                                    value={addEntities}
+                                    onChange={(e) => setAddEntities(e.target.value)}
+                                />
+                            </div>
+                        )}
+                        <div className="vis-confirm-actions" style={{ justifyContent: "flex-end" }}>
+                            <button type="button" className="vis-btn-ghost" onClick={() => setAddModalOpen(false)}>
+                                Cancel
+                            </button>
+                            <button type="submit" className="vis-btn-primary" disabled={addSubmitting || !addText.trim()}>
+                                {addSubmitting ? "Saving…" : addMode === "fact" ? "Pin Core Fact" : "Add Note"}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {/* INTENTIONAL, CALM TOOLBAR: Health Lenses + Options popover */}
             <div className="vis-controls">
                 <div className="vis-lens-group">
                     {[
                         { key: "all", label: "All", count: null },
                         { key: "conflict", label: "Conflicts", count: health.conflicts || 0 },
                         { key: "weak", label: "Weak", count: health.weak_links || 0 },
-                        { key: "orphan", label: "Orphans / Stuck", count: health.orphans || 0 },
+                        { key: "orphan", label: "Stuck", count: health.orphans || 0 },
                         { key: "superseded", label: "Outdated", count: (health.superseded || 0) + (health.ineligible || 0) },
                     ].map((item) => (
                         <button
@@ -817,75 +1014,96 @@ function Visualiser() {
                 </div>
 
                 <div className="vis-right-controls">
-                    <input
-                        type="text"
-                        className="vis-search"
-                        placeholder="Filter person or topic…"
-                        value={entityQuery}
-                        onChange={(e) => {
-                            setEntityQuery(e.target.value);
-                            setEntityFilter("");
-                        }}
-                    />
-                    <label className="vis-toggle-chip">
-                        <input
-                            type="checkbox"
-                            checked={expandAll}
-                            onChange={(e) => setExpandAll(e.target.checked)}
-                        />
-                        Expand notes
-                    </label>
-                    <label className="vis-toggle-chip">
-                        <input
-                            type="checkbox"
-                            checked={showOutdated}
-                            onChange={(e) => setShowOutdated(e.target.checked)}
-                        />
-                        Show outdated
-                    </label>
-                    <button
-                        type="button"
-                        className="refresh-button"
-                        onClick={() => {
-                            setCustomPos({});
-                            loadGraph();
-                        }}
-                    >
-                        Refresh
-                    </button>
+                    <span className="vis-compact-stats">
+                        {stats.episodes || 0}E · {stats.candidates || 0}C · {stats.observations || 0}N · {stats.stable || 0}S
+                    </span>
+                    <div className="vis-options-wrap">
+                        <button
+                            type="button"
+                            className={`vis-btn-secondary ${optionsOpen || hasActiveFilter ? "active-opt" : ""}`}
+                            onClick={() => setOptionsOpen((o) => !o)}
+                        >
+                            Options {hasActiveFilter ? "•" : ""} &#9662;
+                        </button>
+                        {optionsOpen && (
+                            <div className="vis-options-popover">
+                                <label className="vis-opt-field">
+                                    <span>Filter person or topic</span>
+                                    <input
+                                        type="text"
+                                        className="vis-search"
+                                        style={{ width: "100%" }}
+                                        placeholder="e.g. Atlas, Priya…"
+                                        value={entityQuery}
+                                        onChange={(e) => {
+                                            setEntityQuery(e.target.value);
+                                            setEntityFilter("");
+                                        }}
+                                    />
+                                </label>
+                                {topEntities.length > 0 && (
+                                    <div className="vis-opt-chips">
+                                        {topEntities.slice(0, 8).map((ent) => (
+                                            <button
+                                                key={ent.key}
+                                                type="button"
+                                                className={`vis-entity-chip ${entityFilter === ent.key ? "active" : ""}`}
+                                                onClick={() => {
+                                                    setEntityQuery("");
+                                                    setEntityFilter((prev) => (prev === ent.key ? "" : ent.key));
+                                                }}
+                                            >
+                                                {ent.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
+                                <label className="vis-toggle-chip">
+                                    <input
+                                        type="checkbox"
+                                        checked={expandAll}
+                                        onChange={(e) => setExpandAll(e.target.checked)}
+                                    />
+                                    Expand all notes
+                                </label>
+                                <label className="vis-toggle-chip">
+                                    <input
+                                        type="checkbox"
+                                        checked={showOutdated}
+                                        onChange={(e) => setShowOutdated(e.target.checked)}
+                                    />
+                                    Show outdated history
+                                </label>
+                                <div className="vis-opt-footer">
+                                    {(entityFilter || entityQuery) && (
+                                        <button
+                                            type="button"
+                                            className="vis-clear-filter"
+                                            onClick={() => {
+                                                setEntityFilter("");
+                                                setEntityQuery("");
+                                            }}
+                                        >
+                                            Clear filter
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        className="refresh-button"
+                                        onClick={() => {
+                                            setCustomPos({});
+                                            loadGraph();
+                                            setOptionsOpen(false);
+                                        }}
+                                    >
+                                        Reset &amp; Refresh
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
                 </div>
             </div>
-
-            {topEntities.length > 0 && (
-                <div className="vis-entity-strip">
-                    <span className="vis-entity-label">Highlight:</span>
-                    {topEntities.slice(0, 10).map((ent) => (
-                        <button
-                            key={ent.key}
-                            type="button"
-                            className={`vis-entity-chip ${entityFilter === ent.key ? "active" : ""}`}
-                            onClick={() => {
-                                setEntityQuery("");
-                                setEntityFilter((prev) => (prev === ent.key ? "" : ent.key));
-                            }}
-                        >
-                            {ent.label} <span className="vis-chip-count">{ent.count}</span>
-                        </button>
-                    ))}
-                    {(entityFilter || entityQuery) && (
-                        <button
-                            type="button"
-                            className="vis-clear-filter"
-                            onClick={() => {
-                                setEntityFilter("");
-                                setEntityQuery("");
-                            }}
-                        >
-                            Clear filter
-                        </button>
-                    )}
-                </div>
-            )}
 
             {/* MAIN 2-COLUMN WORKSPACE */}
             <div className="vis-workspace">
@@ -930,7 +1148,7 @@ function Visualiser() {
                         >
                             <defs>
                                 <pattern id="visDotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
-                                    <circle cx="2" cy="2" r="1" fill="#cfe0d5" />
+                                    <circle cx="2" cy="2" r="1.05" fill={pal.gridDot} />
                                 </pattern>
                                 <marker id="visArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                                     <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
@@ -972,7 +1190,7 @@ function Visualiser() {
                                         !matchesFilter(tgtNode || {}) &&
                                         !(lens !== "all" && edge.health === lens);
 
-                                    let stroke = "#9ec4b0";
+                                    let stroke = pal.edgeDefault;
                                     let dash = "";
                                     let width = 1.6;
                                     let curveOffset = 0;
@@ -987,21 +1205,21 @@ function Visualiser() {
                                         dash = "5 4";
                                         width = 2.1;
                                     } else if (edge.type === "supersedes") {
-                                        stroke = "#94a3b8";
+                                        stroke = pal.edgeSup;
                                         dash = "3 4";
                                         width = 1.4;
                                         curveOffset = 18;
                                     } else if (edge.type === "candidate_member") {
-                                        stroke = "#a8c4b4";
+                                        stroke = pal.edgeCand;
                                         dash = "4 4";
                                         width = 1.5;
                                     } else if (edge.type === "relates_to") {
-                                        stroke = "#6ee7b7";
+                                        stroke = pal.edgeRel;
                                         dash = "6 5";
                                         width = 1.8;
                                         curveOffset = -20;
                                     } else if (edge.type === "derived_from" || edge.type === "episode_anchor") {
-                                        stroke = "#f59e0b";
+                                        stroke = pal.edgeStable;
                                         width = 1.7;
                                         curveOffset = 12;
                                     } else if (edge.type === "belongs_to") {
@@ -1010,7 +1228,19 @@ function Visualiser() {
 
                                     const d = edgeCurvePath(p1, p2, curveOffset);
                                     const mid = edgeMidpoint(p1, p2, curveOffset);
-                                    const opacity = isDimmed ? 0.12 : edge.health === "superseded" ? 0.45 : isSelected ? 1 : 0.78;
+                                    const opacity = isDimmed ? 0.12 : edge.health === "superseded" ? 0.45 : isSelected ? 1 : 0.82;
+                                    const pillLabel =
+                                        edge.type === "conflict"
+                                            ? "CONFLICT"
+                                            : edge.health === "weak" && isSelected
+                                            ? "WEAK LINK"
+                                            : edge.type === "supersedes" && isSelected
+                                            ? "REPLACED"
+                                            : edge.type === "relates_to" && isSelected
+                                            ? "RELATED"
+                                            : edge.type === "derived_from" && isSelected
+                                            ? "BACKS FACT"
+                                            : null;
 
                                     return (
                                         <g
@@ -1039,8 +1269,8 @@ function Visualiser() {
                                             <path d={d} stroke="transparent" strokeWidth="14" fill="none" />
                                             <path
                                                 d={d}
-                                                stroke={isSelected ? "#064e3b" : stroke}
-                                                strokeWidth={isSelected ? width + 1.3 : width}
+                                                stroke={isSelected ? pal.edgeSelected : stroke}
+                                                strokeWidth={isSelected ? width + 1.4 : width}
                                                 strokeDasharray={dash}
                                                 fill="none"
                                                 strokeLinecap="round"
@@ -1048,8 +1278,32 @@ function Visualiser() {
                                             />
                                             {edge.type === "conflict" && (
                                                 <g transform={`translate(${mid.x},${mid.y})`}>
-                                                    <circle r="8" fill="#dc2626" stroke="#fff" strokeWidth="1.5" />
+                                                    <circle r="8.5" fill="#dc2626" stroke={pal.badgeBg} strokeWidth="1.6" />
                                                     <text y="3.5" textAnchor="middle" fill="#fff" fontSize="10" fontWeight="800">!</text>
+                                                </g>
+                                            )}
+                                            {pillLabel && edge.type !== "conflict" && (
+                                                <g transform={`translate(${mid.x},${mid.y})`}>
+                                                    <rect
+                                                        x="-30"
+                                                        y="-8.5"
+                                                        width="60"
+                                                        height="17"
+                                                        rx="8.5"
+                                                        fill={pal.badgeBg}
+                                                        stroke={isSelected ? pal.edgeSelected : stroke}
+                                                        strokeWidth="1.2"
+                                                    />
+                                                    <text
+                                                        y="3"
+                                                        textAnchor="middle"
+                                                        fontSize="7.5"
+                                                        fontWeight="800"
+                                                        letterSpacing="0.04em"
+                                                        fill={isSelected ? pal.edgeSelected : stroke}
+                                                    >
+                                                        {pillLabel}
+                                                    </text>
                                                 </g>
                                             )}
                                         </g>
@@ -1117,12 +1371,22 @@ function Visualiser() {
                                                 />
                                             )}
 
+                                            {node.health === "conflict" && (
+                                                <circle
+                                                    className="vis-pulse-ring"
+                                                    r={node.size + 6}
+                                                    fill="none"
+                                                    stroke="#dc2626"
+                                                    strokeWidth="2"
+                                                />
+                                            )}
+
                                             {node.type === "episode" && (
                                                 <>
                                                     <circle
                                                         r={node.size}
-                                                        fill={isSelected ? "#d1fae5" : "#ffffff"}
-                                                        stroke={isSelected ? "#064e3b" : node.health === "conflict" ? "#dc2626" : node.health === "weak" ? "#d97706" : "#059669"}
+                                                        fill={isSelected ? pal.epSelected : pal.epFill}
+                                                        stroke={isSelected ? pal.selectedStroke : node.health === "conflict" ? "#dc2626" : node.health === "weak" ? "#d97706" : pal.epStroke}
                                                         strokeWidth={isSelected ? 3.2 : 2.4}
                                                     />
                                                     <text y="-2" textAnchor="middle" className="vis-node-count">
@@ -1141,8 +1405,8 @@ function Visualiser() {
                                                 <>
                                                     <circle
                                                         r={node.size}
-                                                        fill={isSelected ? "#fef3c7" : "#f8fbf9"}
-                                                        stroke={isSelected ? "#064e3b" : node.health === "weak" ? "#d97706" : "#64748b"}
+                                                        fill={isSelected ? pal.candSelected : pal.candFill}
+                                                        stroke={isSelected ? pal.selectedStroke : node.health === "weak" ? "#d97706" : pal.candStroke}
                                                         strokeWidth={isSelected ? 2.8 : 2}
                                                         strokeDasharray="5 4"
                                                     />
@@ -1159,11 +1423,11 @@ function Visualiser() {
                                                 <>
                                                     <path
                                                         d={diamondPath(0, 0, node.size)}
-                                                        fill={isSelected ? "#fde68a" : node.pinned ? "#fef3c7" : "#fffbeb"}
-                                                        stroke={isSelected ? "#064e3b" : node.health === "conflict" ? "#dc2626" : "#d97706"}
+                                                        fill={isSelected ? pal.stableSelected : node.pinned ? pal.stablePinnedFill : pal.stableFill}
+                                                        stroke={isSelected ? pal.selectedStroke : node.health === "conflict" ? "#dc2626" : pal.stableStroke}
                                                         strokeWidth={isSelected ? 2.8 : 2}
                                                     />
-                                                    <text y="4" textAnchor="middle" fontSize="11" fontWeight="800" fill="#92400e">
+                                                    <text y="4" textAnchor="middle" fontSize="11" fontWeight="800" fill={pal.stableText}>
                                                         {node.pinned ? "★" : "◆"}
                                                     </text>
                                                     <text y={node.size + 15} textAnchor="middle" className="vis-node-label stable">
@@ -1178,16 +1442,16 @@ function Visualiser() {
                                                         r={node.size}
                                                         fill={
                                                             node.status === "superseded"
-                                                                ? "#f1f5f9"
+                                                                ? pal.obsSupFill
                                                                 : node.health === "conflict"
-                                                                ? "#fef2f2"
+                                                                ? pal.obsConflictFill
                                                                 : node.health === "weak"
-                                                                ? "#fffbeb"
+                                                                ? pal.obsWeakFill
                                                                 : node.health === "orphan"
-                                                                ? "#e2e8f0"
-                                                                : "#ecfdf5"
+                                                                ? pal.obsOrphanFill
+                                                                : pal.obsFill
                                                         }
-                                                        stroke={isSelected ? "#064e3b" : hm.color}
+                                                        stroke={isSelected ? pal.selectedStroke : hm.color}
                                                         strokeWidth={isSelected ? 2.8 : 1.9}
                                                         strokeDasharray={node.status === "superseded" ? "3 2" : ""}
                                                     />
@@ -1347,30 +1611,6 @@ function Visualiser() {
                                             {effectiveExpanded.has(selectedNode.id) ? "Collapse Notes" : `Expand ${selectedNode.obs_count} Notes`}
                                         </button>
 
-                                        {episodeOptions.filter((e) => e.id !== selectedNode.id).length > 0 && (
-                                            <div className="vis-inline-row">
-                                                <select
-                                                    value={mergeTargetId}
-                                                    onChange={(e) => setMergeTargetId(e.target.value)}
-                                                >
-                                                    <option value="">Merge into episode…</option>
-                                                    {episodeOptions
-                                                        .filter((e) => e.id !== selectedNode.id)
-                                                        .map((e) => (
-                                                            <option key={e.id} value={e.id}>{e.short_label}</option>
-                                                        ))}
-                                                </select>
-                                                <button
-                                                    type="button"
-                                                    className="vis-btn-primary"
-                                                    disabled={!mergeTargetId || busy}
-                                                    onClick={() => execMergeEpisode(selectedNode.id, mergeTargetId)}
-                                                >
-                                                    Merge
-                                                </button>
-                                            </div>
-                                        )}
-
                                         {confirmAction?.kind === "flush_ep" && confirmAction.targetId === selectedNode.id ? (
                                             <div className="vis-confirm-box">
                                                 <p>Remove <b>{selectedNode.short_label}</b>?</p>
@@ -1394,6 +1634,35 @@ function Visualiser() {
                                             </button>
                                         )}
                                     </div>
+
+                                    {episodeOptions.filter((e) => e.id !== selectedNode.id).length > 0 && (
+                                        <details className="vis-dev-details">
+                                            <summary>More actions (merge duplicate episodes)</summary>
+                                            <div className="vis-dev-body">
+                                                <div className="vis-inline-row">
+                                                    <select
+                                                        value={mergeTargetId}
+                                                        onChange={(e) => setMergeTargetId(e.target.value)}
+                                                    >
+                                                        <option value="">Merge into episode…</option>
+                                                        {episodeOptions
+                                                            .filter((e) => e.id !== selectedNode.id)
+                                                            .map((e) => (
+                                                                <option key={e.id} value={e.id}>{e.short_label}</option>
+                                                            ))}
+                                                    </select>
+                                                    <button
+                                                        type="button"
+                                                        className="vis-btn-primary"
+                                                        disabled={!mergeTargetId || busy}
+                                                        onClick={() => execMergeEpisode(selectedNode.id, mergeTargetId)}
+                                                    >
+                                                        Merge
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </details>
+                                    )}
 
                                     {selectedNode.related_observations?.length > 0 && (
                                         <div className="vis-sublist">
@@ -1588,9 +1857,9 @@ function Visualiser() {
                                 </>
                             )}
 
-                            {/* TECHNICAL DETAILS (collapsed by default for non-nerdy UX) */}
+                            {/* TECHNICAL DETAILS (abstracted cleanly under More info) */}
                             <details className="vis-dev-details">
-                                <summary>Show technical details</summary>
+                                <summary>More info &amp; technical details</summary>
                                 <div className="vis-dev-body">
                                     <div><b>ID:</b> <code>{selectedNode.id}</code></div>
                                     {selectedNode.timestamp && <div><b>Timestamp:</b> {selectedNode.timestamp}</div>}
@@ -1659,7 +1928,7 @@ function Visualiser() {
                             </div>
 
                             <details className="vis-dev-details">
-                                <summary>Show technical details</summary>
+                                <summary>More info &amp; technical details</summary>
                                 <div className="vis-dev-body">
                                     <div><b>Edge type:</b> <code>{selectedEdge.type}</code></div>
                                     {selectedEdge.technical?.final_score != null && (

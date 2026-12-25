@@ -3,8 +3,11 @@ import { useState } from "react";
 import Chat from "./components/Chat";
 import SignalPanel from "./components/SignalPanel";
 import EpisodePanel from "./components/EpisodePanel";
+import PixelTrees from "./components/PixelTrees";
+import PixelSpidey from "./components/PixelSpidey";
 import MemoryBrowser from "./components/MemoryBrowser";
 import Visualiser from "./components/Visualiser";
+import Tutorial from "./components/Tutorial";
 import QueryTimingsPanel from "./components/QueryTimingsPanel";
 import DotMatrixTransition from "./components/DotMatrixTransition";
 import { clearAllMemory } from "./services/api";
@@ -17,11 +20,27 @@ const VIEW_TITLES = {
   episode: "Current Episode",
   memory: "Memory & History",
   visualiser: "Visualiser",
+  guide: "Memory Guide",
 };
 
 function App() {
   const [activeView, setActiveView] = useState("chat");
   const [transitionKey, setTransitionKey] = useState(1);
+  const [theme, setTheme] = useState(() => {
+    try {
+      return localStorage.getItem("james_theme") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const [marvelMode, setMarvelMode] = useState(() => {
+    try {
+      return localStorage.getItem("james_marvel_mode") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [menuOpen, setMenuOpen] = useState(false);
   const [transitionsEnabled, setTransitionsEnabled] = useState(() => {
     try {
       return localStorage.getItem("james_transitions_enabled") !== "false";
@@ -34,7 +53,28 @@ function App() {
   const [clearingMemory, setClearingMemory] = useState(false);
   const [memoryVersion, setMemoryVersion] = useState(0);
 
+  function toggleTheme() {
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem("james_theme", next);
+      } catch {}
+      return next;
+    });
+  }
+
+  function toggleMarvelMode() {
+    setMarvelMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("james_marvel_mode", String(next));
+      } catch {}
+      return next;
+    });
+  }
+
   function handleViewChange(view) {
+    setMenuOpen(false);
     if (view === activeView) return;
     setActiveView(view);
     setTransitionKey((k) => k + 1);
@@ -72,11 +112,17 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell ${marvelMode ? "marvel-active" : ""}`}
+      data-theme={theme}
+    >
+        <PixelTrees theme={theme} />
+
         <DotMatrixTransition
             title={VIEW_TITLES[activeView] || "JAMES"}
             triggerKey={transitionKey}
             enabled={transitionsEnabled}
+            theme={theme}
         />
 
         {/* =================================================
@@ -99,31 +145,71 @@ function App() {
 
                 </div>
 
+                {/* Floating pixelated stool + Spidey guitarist perched on top when Marvel Mode is ON */}
+                <PixelSpidey enabled={marvelMode} />
 
                 <div className="header-actions">
                     <button
                         type="button"
-                        className={`transition-toggle-btn ${transitionsEnabled ? "on" : "off"}`}
-                        onClick={toggleTransitions}
-                        title="Toggle dot-matrix page reveal animations"
+                        className={`pill-toggle-btn theme-btn ${theme === "dark" ? "on" : ""}`}
+                        onClick={toggleTheme}
+                        title="Switch between Cream Light and Forest Dark themes"
                     >
-                        <span className="transition-dot"></span>
-                        Transitions: {transitionsEnabled ? "On" : "Off"}
+                        <span aria-hidden="true">{theme === "dark" ? "\u263E" : "\u2600"}</span>
+                        {theme === "dark" ? "Dark" : "Cream"}
                     </button>
 
                     <button
                         type="button"
-                        className="clear-memory-btn"
-                        onClick={handleClearAllMemory}
-                        disabled={clearingMemory}
-                        title="Reset observations, candidates, episodes, vectors, logbook, and ID counters to 0"
+                        className={`pill-toggle-btn marvel-btn ${marvelMode ? "on" : ""}`}
+                        onClick={toggleMarvelMode}
+                        title="Toggle Marvel-themed floating pixel Spider-Man and warm amber accents"
                     >
-                        {clearingMemory ? "Resetting..." : "Clear All Memory"}
+                        <span className="marvel-dot"></span>
+                        Marvel: {marvelMode ? "On" : "Off"}
                     </button>
 
-                    <div className="system-status">
-                        <span className="status-dot"></span>
-                        System Ready
+                    <div className="header-menu-wrap">
+                        <button
+                            type="button"
+                            className="pill-toggle-btn"
+                            onClick={() => setMenuOpen((o) => !o)}
+                            title="More workspace controls"
+                            aria-expanded={menuOpen}
+                        >
+                            &#8943;
+                        </button>
+                        {menuOpen && (
+                            <div className="header-popover">
+                                <div className="header-popover-status">
+                                    <span className="status-dot"></span>
+                                    System Ready
+                                </div>
+                                <button
+                                    type="button"
+                                    className="header-popover-item"
+                                    onClick={() => {
+                                        toggleTransitions();
+                                    }}
+                                >
+                                    <span>Page transitions</span>
+                                    <span className={`mini-state ${transitionsEnabled ? "on" : ""}`}>
+                                        {transitionsEnabled ? "On" : "Off"}
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className="header-popover-item danger"
+                                    disabled={clearingMemory}
+                                    onClick={() => {
+                                        setMenuOpen(false);
+                                        handleClearAllMemory();
+                                    }}
+                                >
+                                    {clearingMemory ? "Resetting…" : "Clear All Memory"}
+                                </button>
+                            </div>
+                        )}
                     </div>
                 </div>
 
@@ -197,6 +283,18 @@ function App() {
                 Visualiser
             </button>
 
+
+            <button
+                className={`nav-item ${
+                    activeView === "guide"
+                        ? "active"
+                        : ""
+                }`}
+                onClick={() => handleViewChange("guide")}
+            >
+                Guide
+            </button>
+
         </nav>
 
 
@@ -234,7 +332,16 @@ function App() {
             )}
 
             {activeView === "visualiser" && (
-                <Visualiser key={memoryVersion} />
+                <Visualiser
+                    key={memoryVersion}
+                    theme={theme}
+                    marvelMode={marvelMode}
+                    onOpenGuide={() => handleViewChange("guide")}
+                />
+            )}
+
+            {activeView === "guide" && (
+                <Tutorial onOpenVisualiser={() => handleViewChange("visualiser")} />
             )}
 
         </main>
