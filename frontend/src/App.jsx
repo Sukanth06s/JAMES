@@ -189,9 +189,6 @@ function App() {
     >
         <PixelTrees theme={theme} />
 
-        {/* Seated pixel Spider-Man perched on top-left nav ledge with legs hanging down */}
-        <PixelSpidey enabled={marvelMode} theme={theme} musicEnabled={musicEnabled} />
-
         <DotMatrixTransition
             title={VIEW_TITLES[activeView] || "JAMES"}
             triggerKey={transitionKey}
@@ -200,10 +197,13 @@ function App() {
         />
 
         {/* =================================================
-            HEADER
+            STICKY TOP PANEL (HEADER + NAV + SPIDEY)
            ================================================= */}
+        <div className="app-top-chrome">
+            {/* Seated pixel Spider-Man rides cleanly with the sticky header/nav */}
+            <PixelSpidey enabled={marvelMode} theme={theme} musicEnabled={musicEnabled} />
 
-        <header className="app-header">
+            <header className="app-header">
 
             <div className="brand-row">
 
@@ -402,6 +402,7 @@ function App() {
             </button>
 
         </nav>
+        </div>
 
 
         {/* =================================================

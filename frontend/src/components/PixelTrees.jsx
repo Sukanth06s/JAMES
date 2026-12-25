@@ -262,18 +262,24 @@ function pickNewTreeX(kind, drawW, vw, prevLeftX) {
     let maxX = Math.max(minX + 10, vw - drawW - 10);
     if (kind === "hero") {
         minX = -Math.round(drawW * 0.05);
-        maxX = Math.max(minX + 36, Math.round(vw * 0.16));
+        maxX = Math.max(minX + 36, Math.round(vw * 0.14));
     } else if (kind === "tallRight") {
-        minX = Math.max(8, vw - drawW - Math.round(vw * 0.10));
+        minX = Math.max(8, vw - drawW - Math.round(vw * 0.09));
         maxX = Math.max(minX + 36, vw - drawW + Math.round(drawW * 0.05));
-    } else if (kind === "sapling") {
-        minX = Math.round(vw * 0.30);
-        maxX = Math.max(minX + 36, Math.round(vw * 0.62 - drawW));
+    } else if (kind === "midLeft") {
+        minX = Math.round(vw * 0.14);
+        maxX = Math.max(minX + 36, Math.round(vw * 0.36 - drawW));
+    } else if (kind === "midRight") {
+        minX = Math.round(vw * 0.60);
+        maxX = Math.max(minX + 36, Math.round(vw * 0.84 - drawW));
+    } else if (kind === "saplingA") {
+        minX = Math.round(vw * 0.28);
+        maxX = Math.max(minX + 36, Math.round(vw * 0.50 - drawW));
     } else {
-        minX = Math.round(vw * 0.54);
-        maxX = Math.max(minX + 36, Math.round(vw * 0.80 - drawW));
+        minX = Math.round(vw * 0.48);
+        maxX = Math.max(minX + 36, Math.round(vw * 0.72 - drawW));
     }
-    const minJump = Math.max(36, Math.round(vw * 0.06));
+    const minJump = Math.max(36, Math.round(vw * 0.05));
     for (let attempt = 0; attempt < 12; attempt++) {
         const candidate = Math.round(randRange(minX, maxX));
         if (prevLeftX == null || Math.abs(candidate - prevLeftX) >= minJump) {
@@ -285,59 +291,72 @@ function pickNewTreeX(kind, drawW, vw, prevLeftX) {
 
 function generateHangingBush(slot, seed) {
     const rng = mulberry32(seed);
-    let W = 48;
-    let H = 22;
+    let W = 56;
+    let H = 28;
     let clusters = [];
     let vines = [];
 
+    // Thicker, fuller overhanging foliage canopy clusters tucked flush under .app-nav
     if (slot === "left") {
-        W = 54;
-        H = 24;
+        W = 60;
+        H = 29;
         clusters = [
-            { x: 5, y: 2, rx: 9.0, ry: 7.8 },
-            { x: 15, y: 0, rx: 9.2, ry: 6.0 },
-            { x: 26, y: 0, rx: 8.6, ry: 4.8 },
-            { x: 37, y: 0, rx: 8.0, ry: 3.6 },
-            { x: 47, y: 0, rx: 6.0, ry: 2.6 },
-            { x: 3, y: 9, rx: 5.8, ry: 5.4 },
-            { x: 12, y: 6, rx: 6.2, ry: 4.4 },
-            { x: 22, y: 4, rx: 5.6, ry: 3.5 },
+            { x: 6, y: 4, rx: 10.5, ry: 9.2 },
+            { x: 18, y: 2, rx: 10.8, ry: 8.2 },
+            { x: 31, y: 1, rx: 10.2, ry: 6.8 },
+            { x: 43, y: 1, rx: 9.6, ry: 5.6 },
+            { x: 54, y: 0, rx: 7.4, ry: 4.0 },
+            { x: 4, y: 11, rx: 7.2, ry: 6.4 },
+            { x: 15, y: 9, rx: 7.8, ry: 5.8 },
+            { x: 26, y: 6, rx: 7.2, ry: 4.8 },
         ];
-        vines = [3, 8, 13, 19, 25, 31, 38, 45];
+        vines = [3, 8, 13, 19, 25, 31, 38, 45, 52];
     } else if (slot === "midLeft") {
-        W = 36;
-        H = 14;
+        W = 46;
+        H = 20;
         clusters = [
-            { x: 7, y: 0, rx: 6.6, ry: 3.4 },
-            { x: 18, y: 0, rx: 7.8, ry: 4.4 },
-            { x: 29, y: 0, rx: 6.2, ry: 3.2 },
-            { x: 15, y: 3, rx: 4.6, ry: 2.6 },
+            { x: 8, y: 1, rx: 9.0, ry: 6.0 },
+            { x: 21, y: 2, rx: 10.4, ry: 7.2 },
+            { x: 35, y: 1, rx: 9.2, ry: 5.8 },
+            { x: 16, y: 6, rx: 6.8, ry: 4.4 },
+            { x: 28, y: 5, rx: 6.6, ry: 4.0 },
         ];
-        vines = [6, 13, 19, 26, 31];
+        vines = [6, 12, 18, 25, 31, 38];
+    } else if (slot === "center") {
+        W = 44;
+        H = 18;
+        clusters = [
+            { x: 9, y: 1, rx: 8.8, ry: 5.4 },
+            { x: 22, y: 1, rx: 9.8, ry: 6.4 },
+            { x: 35, y: 1, rx: 8.6, ry: 5.2 },
+            { x: 22, y: 5, rx: 6.8, ry: 3.8 },
+        ];
+        vines = [7, 15, 22, 29, 36];
     } else if (slot === "midRight") {
-        W = 40;
-        H = 15;
+        W = 48;
+        H = 21;
         clusters = [
-            { x: 8, y: 0, rx: 7.0, ry: 3.6 },
-            { x: 20, y: 0, rx: 8.2, ry: 4.6 },
-            { x: 32, y: 0, rx: 6.8, ry: 3.5 },
-            { x: 24, y: 3, rx: 5.0, ry: 2.8 },
+            { x: 9, y: 1, rx: 9.4, ry: 6.2 },
+            { x: 24, y: 2, rx: 10.6, ry: 7.4 },
+            { x: 38, y: 1, rx: 9.2, ry: 6.0 },
+            { x: 18, y: 6, rx: 6.6, ry: 4.2 },
+            { x: 30, y: 6, rx: 6.8, ry: 4.2 },
         ];
-        vines = [5, 11, 18, 24, 30, 36];
+        vines = [6, 13, 20, 27, 34, 41];
     } else {
-        W = 52;
-        H = 22;
+        W = 58;
+        H = 28;
         clusters = [
-            { x: 46, y: 2, rx: 8.8, ry: 7.6 },
-            { x: 35, y: 0, rx: 9.0, ry: 5.8 },
-            { x: 24, y: 0, rx: 8.2, ry: 4.5 },
-            { x: 13, y: 0, rx: 7.6, ry: 3.4 },
-            { x: 5, y: 0, rx: 5.2, ry: 2.4 },
-            { x: 48, y: 9, rx: 5.6, ry: 5.0 },
-            { x: 38, y: 6, rx: 6.0, ry: 4.2 },
-            { x: 27, y: 3, rx: 5.0, ry: 3.0 },
+            { x: 52, y: 4, rx: 10.4, ry: 9.0 },
+            { x: 40, y: 2, rx: 10.6, ry: 8.0 },
+            { x: 27, y: 1, rx: 9.8, ry: 6.6 },
+            { x: 15, y: 1, rx: 9.2, ry: 5.4 },
+            { x: 5, y: 0, rx: 6.8, ry: 3.8 },
+            { x: 53, y: 11, rx: 7.0, ry: 6.2 },
+            { x: 42, y: 9, rx: 7.6, ry: 5.6 },
+            { x: 30, y: 6, rx: 6.8, ry: 4.6 },
         ];
-        vines = [48, 42, 36, 30, 23, 16, 9];
+        vines = [54, 48, 42, 35, 28, 21, 14, 7];
     }
 
     const grid = Array.from({ length: H }, () => Array(W).fill("."));
@@ -353,7 +372,7 @@ function generateHangingBush(slot, seed) {
                 break;
             }
         }
-        const len = Math.floor(randRange(2, 7));
+        const len = Math.floor(randRange(3, 8));
         for (let k = 1; k <= len; k++) {
             const vy = startY + k;
             if (vy >= H) break;
@@ -383,16 +402,24 @@ function getNavBottom() {
 }
 
 function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
-    const bp = generateTreeBlueprint(kind, seedOffset);
+    const bpKind = kind === "saplingA" || kind === "saplingB" ? "sapling" : kind === "midLeft" || kind === "midRight" ? "companion" : kind;
+    const bp = generateTreeBlueprint(bpKind, seedOffset);
     const groundY = getGroundY(vh);
     const navBottom = getNavBottom();
     const availH = Math.max(220, groundY - navBottom - 16);
 
+    // Strictly MAX 2 big trees ("hero" & "tallRight"); remaining 4 are medium & small
     const isHero = kind === "hero";
     const isTallRight = kind === "tallRight";
-    const isSapling = kind === "sapling";
-    const targetH = isHero ? availH * 0.92 : isTallRight ? availH * 0.86 : isSapling ? availH * 0.36 : availH * 0.56;
-    const maxPx = isHero ? 11 : isTallRight ? 10 : isSapling ? 7 : 8;
+    const isMid = kind === "midLeft" || kind === "midRight";
+    const targetH = isHero
+        ? availH * 0.90
+        : isTallRight
+        ? availH * 0.84
+        : isMid
+        ? availH * (kind === "midLeft" ? 0.54 : 0.50)
+        : availH * (kind === "saplingA" ? 0.36 : 0.31);
+    const maxPx = isHero ? 11 : isTallRight ? 10 : isMid ? 8 : 7;
     const px = Math.max(4, Math.min(maxPx, Math.floor(targetH / bp.H)));
 
     const drawW = bp.W * px;
@@ -400,9 +427,13 @@ function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
         ? Math.max(-Math.round(drawW * 0.04), 8)
         : isTallRight
         ? Math.min(vw - drawW + Math.round(drawW * 0.04), vw - drawW - 8)
-        : isSapling
-        ? Math.round(vw * 0.44 - drawW / 2)
-        : Math.round(vw * 0.68 - drawW / 2);
+        : kind === "midLeft"
+        ? Math.round(vw * 0.25 - drawW / 2)
+        : kind === "midRight"
+        ? Math.round(vw * 0.74 - drawW / 2)
+        : kind === "saplingA"
+        ? Math.round(vw * 0.40 - drawW / 2)
+        : Math.round(vw * 0.58 - drawW / 2);
 
     const startOptions = isHero || isTallRight ? ["alive", "alive", "bloom"] : ["alive", "bloom", "fall"];
     const startPhase = startOptions[Math.floor(Math.random() * startOptions.length)];
@@ -525,18 +556,22 @@ function PixelTrees({ theme = "light" }) {
         };
         resize();
 
-        // 4 grounded architectural trees (2 big framing left & right, 1 medium oak, 1 delicate middle sapling)
+        // 6 grounded trees (STRICTLY 2 BIG max: hero + tallRight; 2 medium + 2 small).
+        // Because at most 1 tree may wither/relocate at once, >= 5 trees are ALWAYS on screen!
         const trees = [
             createGroundedTree("hero", 0, 4201, vw, vh),
             createGroundedTree("tallRight", 3, 5507, vw, vh),
-            createGroundedTree("companion", 1, 7733, vw, vh),
-            createGroundedTree("sapling", 2, 9157, vw, vh),
+            createGroundedTree("midLeft", 1, 6829, vw, vh),
+            createGroundedTree("midRight", 2, 7733, vw, vh),
+            createGroundedTree("saplingA", 3, 9157, vw, vh),
+            createGroundedTree("saplingB", 0, 9871, vw, vh),
         ];
 
-        // 4 lush trailing top bushes tucked beneath .app-nav across the width
+        // 5 thick, lush trailing top bushes tucked seamlessly under .app-nav across the width
         const topBushes = [
             generateHangingBush("left", 1903),
             generateHangingBush("midLeft", 3181),
+            generateHangingBush("center", 4019),
             generateHangingBush("midRight", 4423),
             generateHangingBush("right", 6029),
         ];
@@ -647,14 +682,16 @@ function PixelTrees({ theme = "light" }) {
             const drawW = bush.W * px;
             let startX = -px;
             if (bush.slot === "left") startX = -px;
-            else if (bush.slot === "midLeft") startX = Math.round(vw * 0.32 - drawW / 2);
-            else if (bush.slot === "midRight") startX = Math.round(vw * 0.68 - drawW / 2);
+            else if (bush.slot === "midLeft") startX = Math.round(vw * 0.28 - drawW / 2);
+            else if (bush.slot === "center") startX = Math.round(vw * 0.50 - drawW / 2);
+            else if (bush.slot === "midRight") startX = Math.round(vw * 0.72 - drawW / 2);
             else startX = vw - drawW + px;
 
             const startY = navBottomY;
 
             ctx.save();
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.22 : 0.24;
+            // Richer, thicker canopy presence while staying softly behind Spidey & cards
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.29 : 0.31;
             for (let y = 0; y < bush.H; y++) {
                 const row = bush.grid[y];
                 const sway =
@@ -799,11 +836,12 @@ function PixelTrees({ theme = "light" }) {
             ctx.clearRect(0, 0, vw, vh);
 
             if (vw >= 960) {
-                // 4 lush hanging pixel bushes tucked cleanly under .app-nav
+                // 5 thick hanging pixel bushes tucked cleanly under .app-nav
                 drawHangingBush(topBushes[0], trees[0].seasonIdx, trees[0].colorPhase, nowSec);
-                drawHangingBush(topBushes[1], trees[3].seasonIdx, trees[3].colorPhase, nowSec);
-                drawHangingBush(topBushes[2], trees[2].seasonIdx, trees[2].colorPhase, nowSec);
-                drawHangingBush(topBushes[3], trees[1].seasonIdx, trees[1].colorPhase, nowSec);
+                drawHangingBush(topBushes[1], trees[2].seasonIdx, trees[2].colorPhase, nowSec);
+                drawHangingBush(topBushes[2], trees[4].seasonIdx, trees[4].colorPhase, nowSec);
+                drawHangingBush(topBushes[3], trees[3].seasonIdx, trees[3].colorPhase, nowSec);
+                drawHangingBush(topBushes[4], trees[1].seasonIdx, trees[1].colorPhase, nowSec);
 
                 // Spawn & advance random pixelated rolling wind gusts
                 if (!prefersReduced) {
@@ -933,7 +971,10 @@ function PixelTrees({ theme = "light" }) {
                             t.timer = 0;
                         } else if (t.phase === "bare" && t.timer >= t.bareDur) {
                             t.cyclesCompleted += 1;
-                            if (t.cyclesCompleted >= t.cyclesBeforeMove) {
+                            const someoneRelocating = trees.some(
+                                (other) => other !== t && (other.phase === "wither" || other.phase === "grow_trunk")
+                            );
+                            if (t.cyclesCompleted >= t.cyclesBeforeMove && !someoneRelocating) {
                                 t.phase = "wither";
                                 t.timer = 0;
                             } else {
@@ -945,7 +986,13 @@ function PixelTrees({ theme = "light" }) {
                         } else if (t.phase === "wither" && t.timer >= t.witherDur) {
                             const newSeed = Math.floor(Math.random() * 90000) + 1000;
                             const nextSeason = (t.seasonIdx + 1) % SEASON_PALETTES.length;
-                            const newBp = generateTreeBlueprint(t.kind, newSeed);
+                            const bpKind =
+                                t.kind === "saplingA" || t.kind === "saplingB"
+                                    ? "sapling"
+                                    : t.kind === "midLeft" || t.kind === "midRight"
+                                    ? "companion"
+                                    : t.kind;
+                            const newBp = generateTreeBlueprint(bpKind, newSeed);
                             t.bp = newBp;
                             t.seasonIdx = nextSeason;
                             t.colorPhase = 0;
@@ -1010,8 +1057,10 @@ function PixelTrees({ theme = "light" }) {
             resize();
             trees[0] = createGroundedTree("hero", trees[0].seasonIdx, 4201, vw, vh);
             trees[1] = createGroundedTree("tallRight", trees[1].seasonIdx, 5507, vw, vh);
-            trees[2] = createGroundedTree("companion", trees[2].seasonIdx, 7733, vw, vh);
-            trees[3] = createGroundedTree("sapling", trees[3].seasonIdx, 9157, vw, vh);
+            trees[2] = createGroundedTree("midLeft", trees[2].seasonIdx, 6829, vw, vh);
+            trees[3] = createGroundedTree("midRight", trees[3].seasonIdx, 7733, vw, vh);
+            trees[4] = createGroundedTree("saplingA", trees[4].seasonIdx, 9157, vw, vh);
+            trees[5] = createGroundedTree("saplingB", trees[5].seasonIdx, 9871, vw, vh);
         };
 
         window.addEventListener("resize", onResize);

@@ -127,11 +127,11 @@ function PixelSpidey({ enabled = true, theme = "light", musicEnabled = true }) {
         if (!enabled) return;
         const measure = () => {
             const nav = document.querySelector(".app-nav");
-            const shell = document.querySelector(".app-shell");
-            if (nav && shell) {
+            const chrome = document.querySelector(".app-top-chrome") || document.querySelector(".app-shell");
+            if (nav && chrome) {
                 const navRect = nav.getBoundingClientRect();
-                const shellRect = shell.getBoundingClientRect();
-                const relBottom = Math.round(navRect.bottom - shellRect.top);
+                const chromeRect = chrome.getBoundingClientRect();
+                const relBottom = Math.round(navRect.bottom - chromeRect.top);
                 if (relBottom > 60) setNavBottom(relBottom);
             }
         };

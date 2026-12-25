@@ -153,6 +153,19 @@ textarea {
     overflow-x: clip;
 }
 
+.app-top-chrome {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    width: 100%;
+    background: var(--surface);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+}
+
+[data-theme="dark"] .app-top-chrome {
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.45);
+}
+
 .app-header {
     position: relative;
     z-index: 20;
@@ -1521,6 +1534,172 @@ textarea {
 /* =========================================================
    MEMORY BROWSER — 3-COLUMN HORIZONTAL WORKBENCH
    ========================================================= */
+
+.memory-view.mem-clean-view {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.mem-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.mem-subtabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+    align-self: flex-start;
+    flex-wrap: wrap;
+}
+
+.mem-subtab {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 15px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+.mem-subtab:hover {
+    background: var(--surface-tint);
+    color: var(--text-dark);
+}
+
+.mem-subtab.active {
+    background: var(--primary-soft);
+    border-color: var(--primary);
+    color: var(--primary-deep);
+}
+
+.mem-tab-count {
+    font-size: 11px;
+    font-weight: 800;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted);
+}
+
+.mem-subtab.active .mem-tab-count {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+}
+
+.mem-episodes-layout {
+    display: grid;
+    grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+}
+
+.mem-episodes-layout.single {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.mem-ep-rail {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.mem-ep-rail-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.mem-rail-btn {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 14px;
+}
+
+.mem-detail-surface {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 20px 24px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.mem-meta-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+}
+
+.mem-meta-card {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+}
+
+.mem-obs-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 10px;
+}
+
+.mem-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 14px;
+}
+
+.mem-card-standalone {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow);
+}
+
+.mem-compact-empty {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 36px 24px;
+    max-width: 620px;
+}
+
+.mem-stable-full {
+    margin-top: 0;
+}
+
+@media (max-width: 960px) {
+    .mem-episodes-layout {
+        grid-template-columns: 1fr;
+    }
+    .mem-obs-grid {
+        grid-template-columns: 1fr;
+    }
+}
 
 .memory-layout-3col {
     width: 100%;
