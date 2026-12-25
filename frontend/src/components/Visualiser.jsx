@@ -1,0 +1,1706 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+    getMemoryGraph,
+    getObservationImpact,
+    deleteObservation,
+    detachObservation,
+    moveObservationToEpisode,
+    deleteCandidate,
+    deleteEpisode,
+    deleteStableMemory,
+    mergeEpisodes,
+} from "../services/api";
+
+const HEALTH_META = {
+    healthy: { label: "Healthy", color: "#059669", soft: "#ecfdf5", border: "#a7f3d0" },
+    conflict: { label: "Conflict", color: "#dc2626", soft: "#fef2f2", border: "#fecaca" },
+    weak: { label: "Weak link", color: "#d97706", soft: "#fffbeb", border: "#fde68a" },
+    orphan: { label: "Unlinked / Stuck", color: "#64748b", soft: "#f1f5f9", border: "#cbd5e1" },
+    superseded: { label: "Outdated", color: "#94a3b8", soft: "#f8fafc", border: "#e2e8f0" },
+    ineligible: { label: "Ignored", color: "#94a3b8", soft: "#f8fafc", border: "#e2e8f0" },
+};
+
+const TYPE_LABELS = {
+    episode: "Episode",
+    candidate: "Waiting Group",
+    observation: "Note",
+    stable: "Core Fact",
+};
+
+function computeLayout(graph, expandedIds, customPos) {
+    const positions = {};
+    if (!graph) return { positions, visibleNodeIds: new Set(), orphanLabelPos: null };
+
+    const nodes = graph.nodes || [];
+    const episodes = nodes.filter((n) => n.type === "episode");
+    const candidates = nodes.filter((n) => n.type === "candidate");
+    const stables = nodes.filter((n) => n.type === "stable");
+    const observations = nodes.filter((n) => n.type === "observation");
+
+    // 1. Place Episodes in a spacious ring (or centered if only 1)
+    if (episodes.length === 1) {
+        positions[episodes[0].id] = { x: -40, y: -10 };
+    } else if (episodes.length > 1) {
+        const epRadius = Math.max(155, 105 + episodes.length * 42);
+        episodes.forEach((ep, i) => {
+            const angle = -Math.PI / 2 + (2 * Math.PI * i) / episodes.length;
+            positions[ep.id] = {
+                x: Math.cos(angle) * epRadius,
+                y: Math.sin(angle) * epRadius * 0.85,
+            };
+        });
+    }
+
+    // 2. Place Stable Memory items in an inner core ring / upper anchor
+    if (stables.length > 0) {
+        if (episodes.length <= 1) {
+            const span = Math.min(360, (stables.length - 1) * 115);
+            stables.forEach((s, i) => {
+                positions[s.id] = {
+                    x: -40 - span / 2 + i * (stables.length > 1 ? span / (stables.length - 1) : 0),
+                    y: -175,
+                };
+            });
+        } else {
+            const stRadius = stables.length === 1 ? 0 : Math.min(95, 42 + stables.length * 14);
+            stables.forEach((s, i) => {
+                const angle = -Math.PI / 2 + (2 * Math.PI * i) / stables.length;
+                positions[s.id] = {
+                    x: Math.cos(angle) * stRadius,
+                    y: Math.sin(angle) * stRadius,
+                };
+            });
+        }
+    }
+
+    // 3. Place Candidate Episodes along an outer right/lower dashed arc
+    if (candidates.length > 0) {
+        const epOuter = episodes.length <= 1 ? 195 : Math.max(295, 225 + episodes.length * 42);
+        candidates.forEach((cand, i) => {
+            if (episodes.length === 0) {
+                const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, candidates.length);
+                const r = candidates.length === 1 ? 0 : Math.max(120, candidates.length * 42);
+                positions[cand.id] = { x: Math.cos(angle) * r, y: Math.sin(angle) * r };
+            } else if (candidates.length === 1) {
+                positions[cand.id] = { x: epOuter * 0.92, y: 18 };
+            } else {
+                const startA = -Math.PI * 0.35;
+                const endA = Math.PI * 0.45;
+                const t = i / (candidates.length - 1);
+                const angle = startA + (endA - startA) * t;
+                positions[cand.id] = {
+                    x: Math.cos(angle) * epOuter,
+                    y: Math.sin(angle) * epOuter * 0.85,
+                };
+            }
+        });
+    }
+
+    // Apply user drag overrides for primary clusters BEFORE laying out orbiting observations
+    for (const [id, pt] of Object.entries(customPos || {})) {
+        if (positions[id]) {
+            positions[id] = { x: pt.x, y: pt.y };
+        }
+    }
+
+    // 4. Determine visible nodes & lay out orbiting Observations
+    const visibleNodeIds = new Set();
+    for (const n of [...episodes, ...candidates, ...stables]) {
+        visibleNodeIds.add(n.id);
+    }
+
+    const obsByParent = {};
+    const orphanObs = [];
+    for (const o of observations) {
+        if (o.parent_id && positions[o.parent_id]) {
+            (obsByParent[o.parent_id] = obsByParent[o.parent_id] || []).push(o);
+        } else {
+            orphanObs.push(o);
+        }
+    }
+
+    for (const [pid, children] of Object.entries(obsByParent)) {
+        if (!expandedIds.has(pid)) continue;
+        const parentNode = nodes.find((n) => n.id === pid);
+        const center = positions[pid];
+        const baseR = (parentNode?.size || 30) + 52;
+        children.forEach((child, idx) => {
+            visibleNodeIds.add(child.id);
+            if (customPos && customPos[child.id]) {
+                positions[child.id] = customPos[child.id];
+                return;
+            }
+            const ring = Math.floor(idx / 8);
+            const inRing = Math.min(8, children.length - ring * 8);
+            const posInRing = idx % 8;
+            const r = baseR + ring * 34;
+            const angle = -Math.PI * 0.78 + (2 * Math.PI * posInRing) / Math.max(1, inRing) + ring * 0.35;
+            positions[child.id] = {
+                x: center.x + Math.cos(angle) * r,
+                y: center.y + Math.sin(angle) * r,
+            };
+        });
+    }
+
+    // 5. Place Orphan Observations in a tidy left-side column
+    let orphanLabelPos = null;
+    if (orphanObs.length > 0) {
+        const minX = Object.values(positions).reduce((m, p) => Math.min(m, p.x), -100);
+        const trayX = minX - 150;
+        const startY = -((orphanObs.length - 1) * 44) / 2;
+        orphanLabelPos = { x: trayX, y: startY - 38 };
+        orphanObs.forEach((o, i) => {
+            visibleNodeIds.add(o.id);
+            if (customPos && customPos[o.id]) {
+                positions[o.id] = customPos[o.id];
+            } else {
+                positions[o.id] = { x: trayX, y: startY + i * 44 };
+            }
+        });
+    }
+
+    return { positions, visibleNodeIds, orphanLabelPos };
+}
+
+function diamondPath(cx, cy, r) {
+    return `M ${cx} ${cy - r} L ${cx + r * 0.92} ${cy} L ${cx} ${cy + r} L ${cx - r * 0.92} ${cy} Z`;
+}
+
+function edgeCurvePath(p1, p2, offset = 0) {
+    if (!offset) return `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`;
+    const mx = (p1.x + p2.x) / 2;
+    const my = (p1.y + p2.y) / 2;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const cx = mx - (dy / len) * offset;
+    const cy = my + (dx / len) * offset;
+    return `M ${p1.x} ${p1.y} Q ${cx} ${cy} ${p2.x} ${p2.y}`;
+}
+
+function edgeMidpoint(p1, p2, offset = 0) {
+    const mx = (p1.x + p2.x) / 2;
+    const my = (p1.y + p2.y) / 2;
+    if (!offset) return { x: mx, y: my };
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return {
+        x: mx - (dy / len) * offset * 0.5,
+        y: my + (dx / len) * offset * 0.5,
+    };
+}
+
+function Visualiser() {
+    const [graph, setGraph] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+    const [notice, setNotice] = useState("");
+    const [busy, setBusy] = useState(false);
+
+    const [lens, setLens] = useState("all"); // all | conflict | weak | orphan | superseded
+    const [entityFilter, setEntityFilter] = useState("");
+    const [entityQuery, setEntityQuery] = useState("");
+    const [expandAll, setExpandAll] = useState(false);
+    const [showOutdated, setShowOutdated] = useState(true);
+    const [expandedIds, setExpandedIds] = useState(() => new Set());
+    const [customPos, setCustomPos] = useState({});
+
+    const [selected, setSelected] = useState(null); // { kind: "node"|"edge", id: string }
+    const [hoverInfo, setHoverInfo] = useState(null); // { x, y, title, body, health }
+    const [dropTargetId, setDropTargetId] = useState(null);
+
+    const [reviewMode, setReviewMode] = useState(false);
+    const [reviewIndex, setReviewIndex] = useState(0);
+
+    // Drawer action states
+    const [moveTargetId, setMoveTargetId] = useState("");
+    const [mergeTargetId, setMergeTargetId] = useState("");
+    const [confirmAction, setConfirmAction] = useState(null); // { kind, targetId, impact }
+
+    // Camera state (center of viewBox & zoom scale)
+    const [camera, setCamera] = useState({ x: 0, y: 0, k: 1 });
+    const [svgSize, setSvgSize] = useState({ w: 860, h: 540 });
+    const svgRef = useRef(null);
+    const dragRef = useRef(null);
+    const didAutoFitRef = useRef(false);
+    const noticeTimerRef = useRef(null);
+
+    useEffect(() => {
+        const el = svgRef.current;
+        if (!el || typeof ResizeObserver === "undefined") return;
+        const update = () => {
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+                setSvgSize({ w: rect.width, h: rect.height });
+            }
+        };
+        update();
+        const ro = new ResizeObserver(update);
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, [loading]);
+
+    const loadGraph = useCallback(async (opts = {}) => {
+        const incSup = opts.showOutdated !== undefined ? opts.showOutdated : showOutdated;
+        try {
+            setError("");
+            const data = await getMemoryGraph({
+                includeSuperseded: incSup,
+                includeStableHistory: incSup,
+            });
+            setGraph(data);
+            return data;
+        } catch (err) {
+            setError(err.message || "Failed to load memory graph.");
+            return null;
+        } finally {
+            setLoading(false);
+        }
+    }, [showOutdated]);
+
+    useEffect(() => {
+        let cancelled = false;
+        getMemoryGraph({
+            includeSuperseded: showOutdated,
+            includeStableHistory: showOutdated,
+        })
+            .then((data) => {
+                if (!cancelled) {
+                    setGraph(data);
+                    setError("");
+                }
+            })
+            .catch((err) => {
+                if (!cancelled) setError(err.message || "Failed to load memory graph.");
+            })
+            .finally(() => {
+                if (!cancelled) setLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [showOutdated]);
+
+    // Auto-expand parents when user switches to a health lens or clicks Expand all
+    const effectiveExpanded = useMemo(() => {
+        const out = new Set(expandedIds);
+        if (!graph) return out;
+        if (expandAll) {
+            for (const n of graph.nodes || []) {
+                if (n.type === "episode" || n.type === "candidate") out.add(n.id);
+            }
+            return out;
+        }
+        if (lens !== "all") {
+            for (const n of graph.nodes || []) {
+                if (n.type === "observation" && n.parent_id && n.health === lens) {
+                    out.add(n.parent_id);
+                }
+            }
+        }
+        return out;
+    }, [expandedIds, expandAll, lens, graph]);
+
+    const nodeMap = useMemo(() => {
+        const m = {};
+        for (const n of graph?.nodes || []) m[n.id] = n;
+        return m;
+    }, [graph]);
+
+    const edgeMap = useMemo(() => {
+        const m = {};
+        for (const e of graph?.edges || []) m[e.id] = e;
+        return m;
+    }, [graph]);
+
+    const episodeOptions = useMemo(
+        () => (graph?.nodes || []).filter((n) => n.type === "episode"),
+        [graph]
+    );
+
+    const layout = useMemo(
+        () => computeLayout(graph, effectiveExpanded, customPos),
+        [graph, effectiveExpanded, customPos]
+    );
+
+    const fitCamera = useCallback((customLayout = null) => {
+        const target = customLayout || layout;
+        const pts = Array.from(target.visibleNodeIds)
+            .map((id) => target.positions[id])
+            .filter(Boolean);
+        if (!pts.length || !svgRef.current) {
+            setCamera({ x: 0, y: 0, k: 1 });
+            return;
+        }
+        const rect = svgRef.current.getBoundingClientRect();
+        const w = Math.max(320, rect.width || 800);
+        const h = Math.max(280, rect.height || 540);
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of pts) {
+            minX = Math.min(minX, p.x - 85);
+            maxX = Math.max(maxX, p.x + 85);
+            minY = Math.min(minY, p.y - 75);
+            maxY = Math.max(maxY, p.y + 75);
+        }
+        const bw = Math.max(240, maxX - minX);
+        const bh = Math.max(200, maxY - minY);
+        const k = Math.max(0.45, Math.min(1.25, Math.min((w * 0.86) / bw, (h * 0.84) / bh)));
+        setCamera({ x: (minX + maxX) / 2, y: (minY + maxY) / 2, k });
+    }, [layout]);
+
+    useEffect(() => {
+        if (graph && !didAutoFitRef.current && layout.visibleNodeIds.size > 0) {
+            didAutoFitRef.current = true;
+            requestAnimationFrame(() => fitCamera(layout));
+        }
+    }, [graph, layout, fitCamera]);
+
+    const flashNotice = (msg) => {
+        setNotice(msg);
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = window.setTimeout(() => setNotice(""), 4200);
+    };
+
+    const focusNode = useCallback((nodeId) => {
+        const node = nodeMap[nodeId];
+        if (!node) return;
+        if (node.type === "observation" && node.parent_id) {
+            setExpandedIds((prev) => {
+                const next = new Set(prev);
+                next.add(node.parent_id);
+                return next;
+            });
+        }
+        setSelected({ kind: "node", id: nodeId });
+        setConfirmAction(null);
+        setMoveTargetId("");
+        setMergeTargetId("");
+        const pt = layout.positions[nodeId] || (node.parent_id ? layout.positions[node.parent_id] : null);
+        if (pt) {
+            setCamera((cam) => ({ ...cam, x: pt.x, y: pt.y }));
+        }
+    }, [nodeMap, layout.positions]);
+
+    const startReviewFlagged = () => {
+        const flagged = graph?.flagged_items || [];
+        if (!flagged.length) return;
+        setReviewMode(true);
+        setReviewIndex(0);
+        setLens("all");
+        focusNode(flagged[0].id);
+    };
+
+    const stepReview = (delta) => {
+        const flagged = graph?.flagged_items || [];
+        if (!flagged.length) {
+            setReviewMode(false);
+            return;
+        }
+        const nextIdx = (reviewIndex + delta + flagged.length) % flagged.length;
+        setReviewIndex(nextIdx);
+        focusNode(flagged[nextIdx].id);
+    };
+
+    // Filtering visibility / dimming
+    const matchesFilter = useCallback((node) => {
+        if (lens !== "all") {
+            if (lens === "orphan") {
+                if (node.health !== "orphan") return false;
+            } else if (lens === "superseded") {
+                if (node.health !== "superseded" && node.health !== "ineligible") return false;
+            } else if (node.health !== lens) {
+                return false;
+            }
+        }
+        const entQ = (entityFilter || entityQuery).trim().toLowerCase();
+        if (entQ) {
+            const hay = [
+                ...(node.entities || []),
+                ...(node.topics || []),
+                node.label || "",
+                node.text || "",
+            ].join(" ").toLowerCase();
+            if (!hay.includes(entQ)) return false;
+        }
+        return true;
+    }, [lens, entityFilter, entityQuery]);
+
+    const hasActiveFilter = lens !== "all" || Boolean((entityFilter || entityQuery).trim());
+
+    const visibleEdges = useMemo(() => {
+        const out = [];
+        for (const e of graph?.edges || []) {
+            if (!layout.visibleNodeIds.has(e.source) || !layout.visibleNodeIds.has(e.target)) {
+                continue;
+            }
+            // Hide redundant episode_anchor if derived_from is already visible
+            if (e.type === "episode_anchor") {
+                const snode = nodeMap[e.target];
+                const hasVisibleObs = (snode?.source_obs_ids || []).some((oid) => layout.visibleNodeIds.has(oid));
+                if (hasVisibleObs) continue;
+            }
+            out.push(e);
+        }
+        return out;
+    }, [graph, layout.visibleNodeIds, nodeMap]);
+
+    // Convert client coordinates -> SVG world coordinates
+    const clientToWorld = (clientX, clientY) => {
+        const svg = svgRef.current;
+        if (!svg) return { x: 0, y: 0 };
+        const rect = svg.getBoundingClientRect();
+        const dx = clientX - (rect.left + rect.width / 2);
+        const dy = clientY - (rect.top + rect.height / 2);
+        return {
+            x: camera.x + dx / camera.k,
+            y: camera.y + dy / camera.k,
+        };
+    };
+
+    const handleWheel = (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        const svg = svgRef.current;
+        if (!svg) return;
+        const before = clientToWorld(e.clientX, e.clientY);
+        const nextK = Math.max(0.35, Math.min(2.6, camera.k * factor));
+        const rect = svg.getBoundingClientRect();
+        const dx = e.clientX - (rect.left + rect.width / 2);
+        const dy = e.clientY - (rect.top + rect.height / 2);
+        setCamera({
+            x: before.x - dx / nextK,
+            y: before.y - dy / nextK,
+            k: nextK,
+        });
+    };
+
+    const handleBgPointerDown = (e) => {
+        if (e.button !== 0) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+            mode: "pan",
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            startCamX: camera.x,
+            startCamY: camera.y,
+            moved: false,
+        };
+    };
+
+    const handleNodePointerDown = (e, node) => {
+        e.stopPropagation();
+        if (e.button !== 0) return;
+        svgRef.current?.setPointerCapture(e.pointerId);
+        const world = clientToWorld(e.clientX, e.clientY);
+        const pos = layout.positions[node.id] || { x: 0, y: 0 };
+        dragRef.current = {
+            mode: "node",
+            node,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            offsetX: pos.x - world.x,
+            offsetY: pos.y - world.y,
+            moved: false,
+        };
+    };
+
+    const handlePointerMove = (e) => {
+        const d = dragRef.current;
+        if (!d) return;
+        const dist = Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY);
+        if (dist > 4) d.moved = true;
+
+        if (d.mode === "pan") {
+            setCamera((cam) => ({
+                ...cam,
+                x: d.startCamX - (e.clientX - d.startClientX) / cam.k,
+                y: d.startCamY - (e.clientY - d.startClientY) / cam.k,
+            }));
+        } else if (d.mode === "node" && d.moved) {
+            const world = clientToWorld(e.clientX, e.clientY);
+            const nx = world.x + d.offsetX;
+            const ny = world.y + d.offsetY;
+            setCustomPos((prev) => ({
+                ...prev,
+                [d.node.id]: { x: nx, y: ny },
+            }));
+            if (d.node.type === "observation") {
+                let hit = null;
+                for (const ep of episodeOptions) {
+                    if (ep.id === d.node.parent_id) continue;
+                    const epPos = layout.positions[ep.id];
+                    if (!epPos) continue;
+                    if (Math.hypot(nx - epPos.x, ny - epPos.y) <= (ep.size || 32) + 24) {
+                        hit = ep.id;
+                        break;
+                    }
+                }
+                setDropTargetId(hit);
+            }
+        }
+    };
+
+    const handlePointerUp = async (e) => {
+        const d = dragRef.current;
+        dragRef.current = null;
+        if (!d) return;
+        try {
+            if (svgRef.current?.hasPointerCapture(e.pointerId)) {
+                svgRef.current.releasePointerCapture(e.pointerId);
+            }
+        } catch {}
+
+        if (d.mode === "pan") {
+            if (!d.moved) {
+                setSelected(null);
+                setConfirmAction(null);
+            }
+            return;
+        }
+
+        if (d.mode === "node") {
+            if (!d.moved) {
+                const n = d.node;
+                setSelected({ kind: "node", id: n.id });
+                setConfirmAction(null);
+                setMoveTargetId("");
+                setMergeTargetId("");
+                if (n.type === "episode" || n.type === "candidate") {
+                    setExpandedIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(n.id)) next.delete(n.id);
+                        else next.add(n.id);
+                        return next;
+                    });
+                }
+                return;
+            }
+
+            // Dropped observation onto another Episode bubble -> move it!
+            if (d.node.type === "observation" && dropTargetId) {
+                const targetEp = nodeMap[dropTargetId];
+                const obsId = d.node.id;
+                setDropTargetId(null);
+                setCustomPos((prev) => {
+                    const copy = { ...prev };
+                    delete copy[obsId];
+                    return copy;
+                });
+                try {
+                    setBusy(true);
+                    await moveObservationToEpisode(obsId, dropTargetId);
+                    flashNotice(`Moved note to "${targetEp?.short_label || dropTargetId}".`);
+                    setExpandedIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(dropTargetId);
+                        return next;
+                    });
+                    await loadGraph();
+                } catch (err) {
+                    setError(err.message);
+                } finally {
+                    setBusy(false);
+                }
+            } else {
+                setDropTargetId(null);
+            }
+        }
+    };
+
+    // Action handlers for Inspector Drawer
+    const refreshAfterAction = async (msg, keepSelected = false) => {
+        flashNotice(msg);
+        setConfirmAction(null);
+        setCustomPos({});
+        if (!keepSelected) setSelected(null);
+        const updated = await loadGraph();
+        if (reviewMode && updated) {
+            const left = updated.flagged_items || [];
+            if (!left.length) {
+                setReviewMode(false);
+            } else {
+                const nextIdx = Math.min(reviewIndex, left.length - 1);
+                setReviewIndex(nextIdx);
+                focusNode(left[nextIdx].id);
+            }
+        }
+    };
+
+    const previewDeleteObs = async (obsId) => {
+        try {
+            setBusy(true);
+            const impact = await getObservationImpact(obsId);
+            setConfirmAction({ kind: "delete_obs", targetId: obsId, impact });
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execDeleteObs = async (obsId) => {
+        try {
+            setBusy(true);
+            await deleteObservation(obsId);
+            await refreshAfterAction("Flushed note and updated linked memories.");
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execDetachObs = async (obsId) => {
+        try {
+            setBusy(true);
+            await detachObservation(obsId);
+            await refreshAfterAction("Unlinked note from its group.", true);
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execMoveObs = async (obsId, targetEpId) => {
+        if (!targetEpId) return;
+        try {
+            setBusy(true);
+            await moveObservationToEpisode(obsId, targetEpId);
+            setExpandedIds((prev) => new Set(prev).add(targetEpId));
+            setMoveTargetId("");
+            await refreshAfterAction(`Moved note to "${nodeMap[targetEpId]?.short_label || targetEpId}".`, true);
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execFlushCandidate = async (candId, deleteObs) => {
+        try {
+            setBusy(true);
+            await deleteCandidate(candId, deleteObs);
+            await refreshAfterAction(
+                deleteObs ? "Flushed waiting group and its notes." : "Removed waiting group (notes kept unlinked)."
+            );
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execFlushEpisode = async (epId, deleteObs) => {
+        try {
+            setBusy(true);
+            await deleteEpisode(epId, deleteObs);
+            await refreshAfterAction(
+                deleteObs ? "Flushed episode and its exclusive notes." : "Removed episode (notes kept unlinked)."
+            );
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execMergeEpisode = async (sourceId, targetId) => {
+        if (!targetId) return;
+        try {
+            setBusy(true);
+            await mergeEpisodes(targetId, sourceId);
+            setMergeTargetId("");
+            await refreshAfterAction(`Merged into "${nodeMap[targetId]?.short_label || targetId}".`);
+            setSelected({ kind: "node", id: targetId });
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execForgetStable = async (itemId) => {
+        try {
+            setBusy(true);
+            await deleteStableMemory(itemId);
+            await refreshAfterAction("Removed core fact from Stable Memory.");
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const selectedNode = selected?.kind === "node" ? nodeMap[selected.id] : null;
+    const selectedEdge = selected?.kind === "edge" ? edgeMap[selected.id] : null;
+    const stats = graph?.stats || {};
+    const health = graph?.health_summary || {};
+    const flaggedItems = graph?.flagged_items || [];
+    const topEntities = graph?.entities || [];
+
+    const viewBox = useMemo(() => {
+        const w = svgSize.w / camera.k;
+        const h = svgSize.h / camera.k;
+        return `${camera.x - w / 2} ${camera.y - h / 2} ${w} ${h}`;
+    }, [camera, svgSize]);
+
+    if (loading) {
+        return (
+            <section className="vis-view">
+                <div className="page-empty-card">
+                    <div className="empty-symbol">V</div>
+                    <h3>Mapping your memory…</h3>
+                    <p>Building a live constellation of episodes, waiting groups, notes, and core facts.</p>
+                </div>
+            </section>
+        );
+    }
+
+    return (
+        <section className="vis-view">
+            <div className="page-header">
+                <div>
+                    <span className="section-label">MEMORY MAP</span>
+                    <h2>Visualiser</h2>
+                    <p>Explore how your memories connect, spot conflicts or stray notes, and flush bad data in one click.</p>
+                </div>
+
+                <div className="vis-header-pills">
+                    <span className="vis-stat-pill">
+                        {stats.episodes || 0} Episodes · {stats.candidates || 0} Waiting · {stats.observations || 0} Notes · {stats.stable || 0} Core
+                    </span>
+                    {flaggedItems.length > 0 && (
+                        <button type="button" className="vis-review-btn" onClick={startReviewFlagged}>
+                            Review {flaggedItems.length} Flagged
+                        </button>
+                    )}
+                </div>
+            </div>
+
+            {error && (
+                <div className="memory-error">
+                    <strong>Visualiser error:</strong>
+                    <span>{error}</span>
+                </div>
+            )}
+
+            {notice && <div className="vis-notice">{notice}</div>}
+
+            {/* CONTROL BAR: Health Lenses + Entity Filter + Toggles */}
+            <div className="vis-controls">
+                <div className="vis-lens-group">
+                    {[
+                        { key: "all", label: "All", count: null },
+                        { key: "conflict", label: "Conflicts", count: health.conflicts || 0 },
+                        { key: "weak", label: "Weak", count: health.weak_links || 0 },
+                        { key: "orphan", label: "Orphans / Stuck", count: health.orphans || 0 },
+                        { key: "superseded", label: "Outdated", count: (health.superseded || 0) + (health.ineligible || 0) },
+                    ].map((item) => (
+                        <button
+                            key={item.key}
+                            type="button"
+                            className={`vis-lens-btn lens-${item.key} ${lens === item.key ? "active" : ""}`}
+                            onClick={() => setLens(item.key)}
+                        >
+                            {item.key !== "all" && (
+                                <span
+                                    className="vis-lens-dot"
+                                    style={{ background: HEALTH_META[item.key]?.color }}
+                                />
+                            )}
+                            {item.label}
+                            {item.count !== null && <span className="vis-lens-count">{item.count}</span>}
+                        </button>
+                    ))}
+                </div>
+
+                <div className="vis-right-controls">
+                    <input
+                        type="text"
+                        className="vis-search"
+                        placeholder="Filter person or topic…"
+                        value={entityQuery}
+                        onChange={(e) => {
+                            setEntityQuery(e.target.value);
+                            setEntityFilter("");
+                        }}
+                    />
+                    <label className="vis-toggle-chip">
+                        <input
+                            type="checkbox"
+                            checked={expandAll}
+                            onChange={(e) => setExpandAll(e.target.checked)}
+                        />
+                        Expand notes
+                    </label>
+                    <label className="vis-toggle-chip">
+                        <input
+                            type="checkbox"
+                            checked={showOutdated}
+                            onChange={(e) => setShowOutdated(e.target.checked)}
+                        />
+                        Show outdated
+                    </label>
+                    <button
+                        type="button"
+                        className="refresh-button"
+                        onClick={() => {
+                            setCustomPos({});
+                            loadGraph();
+                        }}
+                    >
+                        Refresh
+                    </button>
+                </div>
+            </div>
+
+            {topEntities.length > 0 && (
+                <div className="vis-entity-strip">
+                    <span className="vis-entity-label">Highlight:</span>
+                    {topEntities.slice(0, 10).map((ent) => (
+                        <button
+                            key={ent.key}
+                            type="button"
+                            className={`vis-entity-chip ${entityFilter === ent.key ? "active" : ""}`}
+                            onClick={() => {
+                                setEntityQuery("");
+                                setEntityFilter((prev) => (prev === ent.key ? "" : ent.key));
+                            }}
+                        >
+                            {ent.label} <span className="vis-chip-count">{ent.count}</span>
+                        </button>
+                    ))}
+                    {(entityFilter || entityQuery) && (
+                        <button
+                            type="button"
+                            className="vis-clear-filter"
+                            onClick={() => {
+                                setEntityFilter("");
+                                setEntityQuery("");
+                            }}
+                        >
+                            Clear filter
+                        </button>
+                    )}
+                </div>
+            )}
+
+            {/* MAIN 2-COLUMN WORKSPACE */}
+            <div className="vis-workspace">
+                <div className="vis-canvas-card">
+                    <div className="vis-zoom-bar">
+                        <button
+                            type="button"
+                            title="Zoom out"
+                            onClick={() => setCamera((c) => ({ ...c, k: Math.max(0.35, c.k * 0.82) }))}
+                        >
+                            &minus;
+                        </button>
+                        <span>{Math.round(camera.k * 100)}%</span>
+                        <button
+                            type="button"
+                            title="Zoom in"
+                            onClick={() => setCamera((c) => ({ ...c, k: Math.min(2.6, c.k * 1.22) }))}
+                        >
+                            +
+                        </button>
+                        <button type="button" title="Fit to screen" onClick={() => fitCamera()}>
+                            Fit
+                        </button>
+                    </div>
+
+                    {(graph?.nodes || []).length === 0 ? (
+                        <div className="vis-empty-overlay">
+                            <div className="empty-symbol">V</div>
+                            <h3>No memories to map yet</h3>
+                            <p>Have a conversation with JAMES first, then come back to see your memory constellation grow.</p>
+                        </div>
+                    ) : (
+                        <svg
+                            ref={svgRef}
+                            className="vis-svg"
+                            viewBox={viewBox}
+                            onWheel={handleWheel}
+                            onPointerDown={handleBgPointerDown}
+                            onPointerMove={handlePointerMove}
+                            onPointerUp={handlePointerUp}
+                            onPointerCancel={handlePointerUp}
+                        >
+                            <defs>
+                                <pattern id="visDotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+                                    <circle cx="2" cy="2" r="1" fill="#cfe0d5" />
+                                </pattern>
+                                <marker id="visArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+                                </marker>
+                            </defs>
+                            <rect
+                                x={camera.x - 4000}
+                                y={camera.y - 4000}
+                                width="8000"
+                                height="8000"
+                                fill="url(#visDotGrid)"
+                            />
+
+                            {/* Unlinked tray header */}
+                            {layout.orphanLabelPos && (
+                                <text
+                                    x={layout.orphanLabelPos.x}
+                                    y={layout.orphanLabelPos.y}
+                                    textAnchor="middle"
+                                    className="vis-tray-label"
+                                >
+                                    UNLINKED NOTES
+                                </text>
+                            )}
+
+                            {/* EDGES */}
+                            <g>
+                                {visibleEdges.map((edge) => {
+                                    const p1 = layout.positions[edge.source];
+                                    const p2 = layout.positions[edge.target];
+                                    if (!p1 || !p2) return null;
+
+                                    const srcNode = nodeMap[edge.source];
+                                    const tgtNode = nodeMap[edge.target];
+                                    const isSelected = selected?.kind === "edge" && selected.id === edge.id;
+                                    const isDimmed =
+                                        hasActiveFilter &&
+                                        !matchesFilter(srcNode || {}) &&
+                                        !matchesFilter(tgtNode || {}) &&
+                                        !(lens !== "all" && edge.health === lens);
+
+                                    let stroke = "#9ec4b0";
+                                    let dash = "";
+                                    let width = 1.6;
+                                    let curveOffset = 0;
+
+                                    if (edge.type === "conflict") {
+                                        stroke = "#dc2626";
+                                        dash = "6 4";
+                                        width = 2.6;
+                                        curveOffset = 22;
+                                    } else if (edge.health === "weak") {
+                                        stroke = "#d97706";
+                                        dash = "5 4";
+                                        width = 2.1;
+                                    } else if (edge.type === "supersedes") {
+                                        stroke = "#94a3b8";
+                                        dash = "3 4";
+                                        width = 1.4;
+                                        curveOffset = 18;
+                                    } else if (edge.type === "candidate_member") {
+                                        stroke = "#a8c4b4";
+                                        dash = "4 4";
+                                        width = 1.5;
+                                    } else if (edge.type === "relates_to") {
+                                        stroke = "#6ee7b7";
+                                        dash = "6 5";
+                                        width = 1.8;
+                                        curveOffset = -20;
+                                    } else if (edge.type === "derived_from" || edge.type === "episode_anchor") {
+                                        stroke = "#f59e0b";
+                                        width = 1.7;
+                                        curveOffset = 12;
+                                    } else if (edge.type === "belongs_to") {
+                                        width = 1.3 + (edge.weight || 0.6) * 2.1;
+                                    }
+
+                                    const d = edgeCurvePath(p1, p2, curveOffset);
+                                    const mid = edgeMidpoint(p1, p2, curveOffset);
+                                    const opacity = isDimmed ? 0.12 : edge.health === "superseded" ? 0.45 : isSelected ? 1 : 0.78;
+
+                                    return (
+                                        <g
+                                            key={edge.id}
+                                            style={{ cursor: "pointer", opacity }}
+                                            onClick={(ev) => {
+                                                ev.stopPropagation();
+                                                setSelected({ kind: "edge", id: edge.id });
+                                                setConfirmAction(null);
+                                            }}
+                                            onMouseEnter={(ev) =>
+                                                setHoverInfo({
+                                                    x: ev.clientX,
+                                                    y: ev.clientY,
+                                                    title: edge.type === "conflict" ? "Conflict Detected" : edge.type === "supersedes" ? "Replaced Update" : "Connection",
+                                                    body: edge.label,
+                                                    health: edge.health,
+                                                })
+                                            }
+                                            onMouseMove={(ev) =>
+                                                setHoverInfo((prev) => (prev ? { ...prev, x: ev.clientX, y: ev.clientY } : null))
+                                            }
+                                            onMouseLeave={() => setHoverInfo(null)}
+                                        >
+                                            {/* Wide invisible hit stroke */}
+                                            <path d={d} stroke="transparent" strokeWidth="14" fill="none" />
+                                            <path
+                                                d={d}
+                                                stroke={isSelected ? "#064e3b" : stroke}
+                                                strokeWidth={isSelected ? width + 1.3 : width}
+                                                strokeDasharray={dash}
+                                                fill="none"
+                                                strokeLinecap="round"
+                                                markerEnd={edge.type === "supersedes" ? "url(#visArrowMuted)" : undefined}
+                                            />
+                                            {edge.type === "conflict" && (
+                                                <g transform={`translate(${mid.x},${mid.y})`}>
+                                                    <circle r="8" fill="#dc2626" stroke="#fff" strokeWidth="1.5" />
+                                                    <text y="3.5" textAnchor="middle" fill="#fff" fontSize="10" fontWeight="800">!</text>
+                                                </g>
+                                            )}
+                                        </g>
+                                    );
+                                })}
+                            </g>
+
+                            {/* NODES */}
+                            <g>
+                                {(graph?.nodes || []).map((node) => {
+                                    if (!layout.visibleNodeIds.has(node.id)) return null;
+                                    const pos = layout.positions[node.id];
+                                    if (!pos) return null;
+
+                                    const isSelected = selected?.kind === "node" && selected.id === node.id;
+                                    const isDropTarget = dropTargetId === node.id;
+                                    const isExpanded = effectiveExpanded.has(node.id);
+                                    const isDimmed = hasActiveFilter && !matchesFilter(node);
+                                    const hm = HEALTH_META[node.health] || HEALTH_META.healthy;
+
+                                    // Compute child warning dot for collapsed Episode / Candidate
+                                    let childBadgeColor = null;
+                                    if ((node.type === "episode" || node.type === "candidate") && !isExpanded) {
+                                        if (node.health === "conflict") childBadgeColor = "#dc2626";
+                                        else if (node.health === "weak") childBadgeColor = "#d97706";
+                                        else if (node.health === "orphan") childBadgeColor = "#64748b";
+                                    }
+
+                                    const opacity = isDimmed ? 0.16 : node.status === "superseded" ? 0.6 : 1;
+
+                                    return (
+                                        <g
+                                            key={node.id}
+                                            transform={`translate(${pos.x},${pos.y})`}
+                                            style={{ cursor: node.type === "observation" ? "grab" : "pointer", opacity }}
+                                            onPointerDown={(ev) => handleNodePointerDown(ev, node)}
+                                            onMouseEnter={(ev) =>
+                                                setHoverInfo({
+                                                    x: ev.clientX,
+                                                    y: ev.clientY,
+                                                    title: `${TYPE_LABELS[node.type]} · ${node.short_label}`,
+                                                    body:
+                                                        node.flags?.length > 0
+                                                            ? node.flags[0].message
+                                                            : node.type === "episode"
+                                                            ? `Click to ${isExpanded ? "collapse" : "expand"} ${node.obs_count} notes.`
+                                                            : node.type === "candidate"
+                                                            ? `Waiting group (${node.progress}). Click to ${isExpanded ? "collapse" : "expand"}.`
+                                                            : node.text || node.label,
+                                                    health: node.health,
+                                                })
+                                            }
+                                            onMouseMove={(ev) =>
+                                                setHoverInfo((prev) => (prev ? { ...prev, x: ev.clientX, y: ev.clientY } : null))
+                                            }
+                                            onMouseLeave={() => setHoverInfo(null)}
+                                        >
+                                            {isDropTarget && (
+                                                <circle
+                                                    r={node.size + 12}
+                                                    fill="rgba(5,150,105,0.12)"
+                                                    stroke="#059669"
+                                                    strokeWidth="2.5"
+                                                    strokeDasharray="5 3"
+                                                />
+                                            )}
+
+                                            {node.type === "episode" && (
+                                                <>
+                                                    <circle
+                                                        r={node.size}
+                                                        fill={isSelected ? "#d1fae5" : "#ffffff"}
+                                                        stroke={isSelected ? "#064e3b" : node.health === "conflict" ? "#dc2626" : node.health === "weak" ? "#d97706" : "#059669"}
+                                                        strokeWidth={isSelected ? 3.2 : 2.4}
+                                                    />
+                                                    <text y="-2" textAnchor="middle" className="vis-node-count">
+                                                        {node.obs_count}
+                                                    </text>
+                                                    <text y="11" textAnchor="middle" className="vis-node-sub">
+                                                        {isExpanded ? "open" : "notes"}
+                                                    </text>
+                                                    <text y={node.size + 16} textAnchor="middle" className="vis-node-label">
+                                                        {node.short_label}
+                                                    </text>
+                                                </>
+                                            )}
+
+                                            {node.type === "candidate" && (
+                                                <>
+                                                    <circle
+                                                        r={node.size}
+                                                        fill={isSelected ? "#fef3c7" : "#f8fbf9"}
+                                                        stroke={isSelected ? "#064e3b" : node.health === "weak" ? "#d97706" : "#64748b"}
+                                                        strokeWidth={isSelected ? 2.8 : 2}
+                                                        strokeDasharray="5 4"
+                                                    />
+                                                    <text y="4" textAnchor="middle" className="vis-node-count-sm">
+                                                        {node.progress}
+                                                    </text>
+                                                    <text y={node.size + 16} textAnchor="middle" className="vis-node-label muted">
+                                                        {node.short_label}
+                                                    </text>
+                                                </>
+                                            )}
+
+                                            {node.type === "stable" && (
+                                                <>
+                                                    <path
+                                                        d={diamondPath(0, 0, node.size)}
+                                                        fill={isSelected ? "#fde68a" : node.pinned ? "#fef3c7" : "#fffbeb"}
+                                                        stroke={isSelected ? "#064e3b" : node.health === "conflict" ? "#dc2626" : "#d97706"}
+                                                        strokeWidth={isSelected ? 2.8 : 2}
+                                                    />
+                                                    <text y="4" textAnchor="middle" fontSize="11" fontWeight="800" fill="#92400e">
+                                                        {node.pinned ? "★" : "◆"}
+                                                    </text>
+                                                    <text y={node.size + 15} textAnchor="middle" className="vis-node-label stable">
+                                                        {node.short_label}
+                                                    </text>
+                                                </>
+                                            )}
+
+                                            {node.type === "observation" && (
+                                                <>
+                                                    <circle
+                                                        r={node.size}
+                                                        fill={
+                                                            node.status === "superseded"
+                                                                ? "#f1f5f9"
+                                                                : node.health === "conflict"
+                                                                ? "#fef2f2"
+                                                                : node.health === "weak"
+                                                                ? "#fffbeb"
+                                                                : node.health === "orphan"
+                                                                ? "#e2e8f0"
+                                                                : "#ecfdf5"
+                                                        }
+                                                        stroke={isSelected ? "#064e3b" : hm.color}
+                                                        strokeWidth={isSelected ? 2.8 : 1.9}
+                                                        strokeDasharray={node.status === "superseded" ? "3 2" : ""}
+                                                    />
+                                                    <text y={node.size + 12} textAnchor="middle" className="vis-obs-label">
+                                                        {node.short_label.slice(0, 20)}
+                                                    </text>
+                                                </>
+                                            )}
+
+                                            {/* Alert indicator badge */}
+                                            {(childBadgeColor || (node.type !== "episode" && node.type !== "candidate" && ["conflict", "weak", "orphan"].includes(node.health))) && (
+                                                <g transform={`translate(${(node.size || 14) * 0.72},${-(node.size || 14) * 0.72})`}>
+                                                    <circle
+                                                        r="6.5"
+                                                        fill={childBadgeColor || hm.color}
+                                                        stroke="#fff"
+                                                        strokeWidth="1.6"
+                                                    />
+                                                </g>
+                                            )}
+                                        </g>
+                                    );
+                                })}
+                            </g>
+                        </svg>
+                    )}
+
+                    {/* Compact bottom-left Legend */}
+                    <div className="vis-legend">
+                        <span><i className="leg-ep" /> Episode</span>
+                        <span><i className="leg-cand" /> Waiting</span>
+                        <span><i className="leg-stable" /> Core Fact</span>
+                        <span><i className="leg-obs" /> Note</span>
+                        <span><i className="leg-line-conf" /> Conflict</span>
+                        <span><i className="leg-line-weak" /> Weak</span>
+                    </div>
+                </div>
+
+                {/* RIGHT INSPECTOR DRAWER */}
+                <aside className="vis-inspector">
+                    {reviewMode && flaggedItems.length > 0 && (
+                        <div className="vis-review-banner">
+                            <div>
+                                <strong>Reviewing flagged item {reviewIndex + 1} of {flaggedItems.length}</strong>
+                                <div className="vis-review-sub">{flaggedItems[reviewIndex]?.reason}</div>
+                            </div>
+                            <div className="vis-review-nav">
+                                <button type="button" onClick={() => stepReview(-1)}>&larr; Prev</button>
+                                <button type="button" onClick={() => stepReview(1)}>Next &rarr;</button>
+                                <button type="button" className="close" onClick={() => setReviewMode(false)}>Done</button>
+                            </div>
+                        </div>
+                    )}
+
+                    {!selectedNode && !selectedEdge ? (
+                        <div className="vis-inspector-empty">
+                            <div className="empty-symbol">i</div>
+                            <h3>Click any shape or line</h3>
+                            <p>Select an episode to expand its notes, click a link to see why two items connect, or drag a note dot onto another episode to move it.</p>
+                            {flaggedItems.length > 0 && (
+                                <div className="vis-flagged-preview">
+                                    <span className="card-label">NEEDS ATTENTION ({flaggedItems.length})</span>
+                                    {flaggedItems.slice(0, 6).map((fi) => (
+                                        <button
+                                            key={fi.id}
+                                            type="button"
+                                            className="vis-flagged-item"
+                                            onClick={() => focusNode(fi.id)}
+                                        >
+                                            <span
+                                                className="vis-lens-dot"
+                                                style={{ background: HEALTH_META[fi.health]?.color }}
+                                            />
+                                            <span className="vis-flagged-text">
+                                                <b>{fi.label}</b>
+                                                <small>{fi.reason}</small>
+                                            </span>
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    ) : selectedNode ? (
+                        <div className="vis-inspector-body">
+                            <div className="vis-insp-top">
+                                <span className="vis-type-pill">{TYPE_LABELS[selectedNode.type]}</span>
+                                <span
+                                    className="vis-health-pill"
+                                    style={{
+                                        color: HEALTH_META[selectedNode.health]?.color,
+                                        background: HEALTH_META[selectedNode.health]?.soft,
+                                        borderColor: HEALTH_META[selectedNode.health]?.border,
+                                    }}
+                                >
+                                    {HEALTH_META[selectedNode.health]?.label}
+                                </span>
+                            </div>
+
+                            <h3>{selectedNode.label}</h3>
+
+                            {selectedNode.flags?.length > 0 && (
+                                <div className="vis-flag-list">
+                                    {selectedNode.flags.map((f, idx) => (
+                                        <div
+                                            key={idx}
+                                            className="vis-flag-card"
+                                            style={{
+                                                background: HEALTH_META[f.kind]?.soft,
+                                                borderColor: HEALTH_META[f.kind]?.border,
+                                                color: HEALTH_META[f.kind]?.color,
+                                            }}
+                                        >
+                                            {f.message}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+
+                            {/* EPISODE INSPECTOR */}
+                            {selectedNode.type === "episode" && (
+                                <>
+                                    {selectedNode.summary && <p className="vis-summary">{selectedNode.summary}</p>}
+                                    <div className="vis-meta-grid">
+                                        <div>
+                                            <span className="card-label">ACTIVE PEOPLE &amp; ITEMS</span>
+                                            <div className="vis-tag-row">
+                                                {selectedNode.participants?.length
+                                                    ? selectedNode.participants.map((p) => <span key={p} className="vis-tag">{p}</span>)
+                                                    : <span className="vis-muted">None listed</span>}
+                                            </div>
+                                        </div>
+                                        {selectedNode.past_participants?.length > 0 && (
+                                            <div>
+                                                <span className="card-label">PAST / REMOVED</span>
+                                                <div className="vis-tag-row">
+                                                    {selectedNode.past_participants.map((p) => (
+                                                        <span key={p} className="vis-tag removed">{p}</span>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div className="vis-action-block">
+                                        <button
+                                            type="button"
+                                            className="vis-btn-secondary"
+                                            onClick={() =>
+                                                setExpandedIds((prev) => {
+                                                    const next = new Set(prev);
+                                                    if (next.has(selectedNode.id)) next.delete(selectedNode.id);
+                                                    else next.add(selectedNode.id);
+                                                    return next;
+                                                })
+                                            }
+                                        >
+                                            {effectiveExpanded.has(selectedNode.id) ? "Collapse Notes" : `Expand ${selectedNode.obs_count} Notes`}
+                                        </button>
+
+                                        {episodeOptions.filter((e) => e.id !== selectedNode.id).length > 0 && (
+                                            <div className="vis-inline-row">
+                                                <select
+                                                    value={mergeTargetId}
+                                                    onChange={(e) => setMergeTargetId(e.target.value)}
+                                                >
+                                                    <option value="">Merge into episode…</option>
+                                                    {episodeOptions
+                                                        .filter((e) => e.id !== selectedNode.id)
+                                                        .map((e) => (
+                                                            <option key={e.id} value={e.id}>{e.short_label}</option>
+                                                        ))}
+                                                </select>
+                                                <button
+                                                    type="button"
+                                                    className="vis-btn-primary"
+                                                    disabled={!mergeTargetId || busy}
+                                                    onClick={() => execMergeEpisode(selectedNode.id, mergeTargetId)}
+                                                >
+                                                    Merge
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {confirmAction?.kind === "flush_ep" && confirmAction.targetId === selectedNode.id ? (
+                                            <div className="vis-confirm-box">
+                                                <p>Remove <b>{selectedNode.short_label}</b>?</p>
+                                                <div className="vis-confirm-actions">
+                                                    <button type="button" className="vis-btn-secondary" disabled={busy} onClick={() => execFlushEpisode(selectedNode.id, false)}>
+                                                        Keep notes
+                                                    </button>
+                                                    <button type="button" className="vis-btn-danger" disabled={busy} onClick={() => execFlushEpisode(selectedNode.id, true)}>
+                                                        Flush notes too
+                                                    </button>
+                                                    <button type="button" className="vis-btn-ghost" onClick={() => setConfirmAction(null)}>Cancel</button>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-danger-outline"
+                                                onClick={() => setConfirmAction({ kind: "flush_ep", targetId: selectedNode.id })}
+                                            >
+                                                Flush Episode…
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    {selectedNode.related_observations?.length > 0 && (
+                                        <div className="vis-sublist">
+                                            <span className="card-label">LINKED NOTES ({selectedNode.related_observations.length})</span>
+                                            {selectedNode.related_observations.map((oid) => {
+                                                const on = nodeMap[oid];
+                                                if (!on) return null;
+                                                return (
+                                                    <button key={oid} type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
+                                                        <span className="vis-lens-dot" style={{ background: HEALTH_META[on.health]?.color }} />
+                                                        <span className={on.status === "superseded" ? "vis-strike" : ""}>{on.label}</span>
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </>
+                            )}
+
+                            {/* CANDIDATE INSPECTOR */}
+                            {selectedNode.type === "candidate" && (
+                                <>
+                                    <p className="vis-summary">
+                                        Waiting group ({selectedNode.progress} notes collected before becoming a permanent episode).
+                                    </p>
+                                    {selectedNode.summary && <p className="vis-quote">"{selectedNode.summary}"</p>}
+
+                                    <div className="vis-action-block">
+                                        {confirmAction?.kind === "flush_cand" && confirmAction.targetId === selectedNode.id ? (
+                                            <div className="vis-confirm-box">
+                                                <p>Flush waiting group <b>{selectedNode.short_label}</b>?</p>
+                                                <div className="vis-confirm-actions">
+                                                    <button type="button" className="vis-btn-secondary" disabled={busy} onClick={() => execFlushCandidate(selectedNode.id, false)}>
+                                                        Keep notes
+                                                    </button>
+                                                    <button type="button" className="vis-btn-danger" disabled={busy} onClick={() => execFlushCandidate(selectedNode.id, true)}>
+                                                        Flush group &amp; notes
+                                                    </button>
+                                                    <button type="button" className="vis-btn-ghost" onClick={() => setConfirmAction(null)}>Cancel</button>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-danger-outline"
+                                                onClick={() => setConfirmAction({ kind: "flush_cand", targetId: selectedNode.id })}
+                                            >
+                                                Flush Waiting Group…
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    {selectedNode.related_observations?.length > 0 && (
+                                        <div className="vis-sublist">
+                                            <span className="card-label">NOTES INSIDE ({selectedNode.related_observations.length})</span>
+                                            {selectedNode.related_observations.map((oid) => {
+                                                const on = nodeMap[oid];
+                                                if (!on) return null;
+                                                return (
+                                                    <button key={oid} type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
+                                                        <span className="vis-lens-dot" style={{ background: HEALTH_META[on.health]?.color }} />
+                                                        <span>{on.label}</span>
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </>
+                            )}
+
+                            {/* OBSERVATION INSPECTOR */}
+                            {selectedNode.type === "observation" && (
+                                <>
+                                    <p className="vis-quote">"{selectedNode.text}"</p>
+                                    <div className="vis-tag-row">
+                                        {selectedNode.intent && <span className="vis-tag">Type: {selectedNode.intent}</span>}
+                                        {selectedNode.attribute && <span className="vis-tag">Field: {selectedNode.attribute}</span>}
+                                        <span className="vis-tag">Status: {selectedNode.status}</span>
+                                    </div>
+
+                                    <div className="vis-action-block">
+                                        {episodeOptions.filter((e) => e.id !== selectedNode.parent_id).length > 0 && (
+                                            <div className="vis-inline-row">
+                                                <select
+                                                    value={moveTargetId}
+                                                    onChange={(e) => setMoveTargetId(e.target.value)}
+                                                >
+                                                    <option value="">Move to episode…</option>
+                                                    {episodeOptions
+                                                        .filter((e) => e.id !== selectedNode.parent_id)
+                                                        .map((e) => (
+                                                            <option key={e.id} value={e.id}>{e.short_label}</option>
+                                                        ))}
+                                                </select>
+                                                <button
+                                                    type="button"
+                                                    className="vis-btn-primary"
+                                                    disabled={!moveTargetId || busy}
+                                                    onClick={() => execMoveObs(selectedNode.id, moveTargetId)}
+                                                >
+                                                    Move
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {selectedNode.parent_id && (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-secondary"
+                                                disabled={busy}
+                                                onClick={() => execDetachObs(selectedNode.id)}
+                                            >
+                                                Unlink from {nodeMap[selectedNode.parent_id]?.short_label || selectedNode.parent_id}
+                                            </button>
+                                        )}
+
+                                        {confirmAction?.kind === "delete_obs" && confirmAction.targetId === selectedNode.id ? (
+                                            <div className="vis-confirm-box">
+                                                <p><b>Before you flush this note:</b></p>
+                                                <ul className="vis-impact-list">
+                                                    {confirmAction.impact?.episodes_affected?.map((ep) => (
+                                                        <li key={ep.episode_id}>
+                                                            Removed from <b>{ep.title}</b>{ep.would_empty ? " (will become empty)" : ""}
+                                                        </li>
+                                                    ))}
+                                                    {confirmAction.impact?.candidates_affected?.map((c) => (
+                                                        <li key={c.candidate_id}>
+                                                            Removed from waiting group <b>{c.title}</b>{c.would_empty ? " (will be cleared)" : ""}
+                                                        </li>
+                                                    ))}
+                                                    {confirmAction.impact?.stable_memory_affected?.filter((s) => s.will_remove).map((s) => (
+                                                        <li key={s.id}>Also removes auto-saved fact: "{s.text}"</li>
+                                                    ))}
+                                                    {!confirmAction.impact?.episodes_affected?.length &&
+                                                        !confirmAction.impact?.candidates_affected?.length &&
+                                                        !confirmAction.impact?.stable_memory_affected?.filter((s) => s.will_remove).length && (
+                                                            <li>Only removes this note — nothing else is affected.</li>
+                                                        )}
+                                                </ul>
+                                                <div className="vis-confirm-actions">
+                                                    <button type="button" className="vis-btn-danger" disabled={busy} onClick={() => execDeleteObs(selectedNode.id)}>
+                                                        Flush Permanently
+                                                    </button>
+                                                    <button type="button" className="vis-btn-ghost" onClick={() => setConfirmAction(null)}>Cancel</button>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-danger-outline"
+                                                disabled={busy}
+                                                onClick={() => previewDeleteObs(selectedNode.id)}
+                                            >
+                                                Flush Note…
+                                            </button>
+                                        )}
+                                    </div>
+                                </>
+                            )}
+
+                            {/* STABLE FACT INSPECTOR */}
+                            {selectedNode.type === "stable" && (
+                                <>
+                                    <p className="vis-quote">"{selectedNode.text}"</p>
+                                    <div className="vis-tag-row">
+                                        <span className="vis-tag">{selectedNode.category}</span>
+                                        <span className="vis-tag">{selectedNode.pinned ? "Pinned by you" : "Auto-saved"}</span>
+                                        <span className="vis-tag">Seen {selectedNode.confirmations}x</span>
+                                    </div>
+                                    <div className="vis-action-block">
+                                        <button
+                                            type="button"
+                                            className="vis-btn-danger-outline"
+                                            disabled={busy}
+                                            onClick={() => execForgetStable(selectedNode.id)}
+                                        >
+                                            Forget Core Fact
+                                        </button>
+                                    </div>
+                                    {selectedNode.source_obs_ids?.length > 0 && (
+                                        <div className="vis-sublist">
+                                            <span className="card-label">BACKED BY NOTES</span>
+                                            {selectedNode.source_obs_ids.map((oid) =>
+                                                nodeMap[oid] ? (
+                                                    <button key={oid} type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
+                                                        <span>{nodeMap[oid].label}</span>
+                                                    </button>
+                                                ) : null
+                                            )}
+                                        </div>
+                                    )}
+                                </>
+                            )}
+
+                            {/* TECHNICAL DETAILS (collapsed by default for non-nerdy UX) */}
+                            <details className="vis-dev-details">
+                                <summary>Show technical details</summary>
+                                <div className="vis-dev-body">
+                                    <div><b>ID:</b> <code>{selectedNode.id}</code></div>
+                                    {selectedNode.timestamp && <div><b>Timestamp:</b> {selectedNode.timestamp}</div>}
+                                    {selectedNode.created_at && <div><b>Created:</b> {selectedNode.created_at}</div>}
+                                    {selectedNode.last_updated && <div><b>Updated:</b> {selectedNode.last_updated}</div>}
+                                    {selectedNode.confidence != null && <div><b>Confidence:</b> {Number(selectedNode.confidence).toFixed(2)}</div>}
+                                    {selectedNode.metadata?.coherence_score != null && (
+                                        <div><b>Coherence:</b> {Number(selectedNode.metadata.coherence_score).toFixed(3)}</div>
+                                    )}
+                                    {selectedNode.last_audn_action && (
+                                        <div><b>AUDN:</b> {selectedNode.last_audn_action} — {selectedNode.last_audn_reason}</div>
+                                    )}
+                                    {selectedNode.topics?.length > 0 && (
+                                        <div><b>Topics:</b> {selectedNode.topics.join(", ")}</div>
+                                    )}
+                                    {selectedNode.logs?.length > 0 && (
+                                        <div style={{ marginTop: 6 }}>
+                                            <b>Decision Log:</b>
+                                            {selectedNode.logs.map((lg, i) => (
+                                                <div key={i} className="vis-log-line">
+                                                    <code>{lg.decision}</code> {lg.final_score != null ? `(${Number(lg.final_score).toFixed(3)})` : ""} — {lg.reason}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            </details>
+                        </div>
+                    ) : (
+                        <div className="vis-inspector-body">
+                            <div className="vis-insp-top">
+                                <span className="vis-type-pill">Link</span>
+                                <span
+                                    className="vis-health-pill"
+                                    style={{
+                                        color: HEALTH_META[selectedEdge.health]?.color,
+                                        background: HEALTH_META[selectedEdge.health]?.soft,
+                                        borderColor: HEALTH_META[selectedEdge.health]?.border,
+                                    }}
+                                >
+                                    {HEALTH_META[selectedEdge.health]?.label}
+                                </span>
+                            </div>
+                            <h3>
+                                {selectedEdge.type === "conflict"
+                                    ? "Possible Conflict"
+                                    : selectedEdge.type === "supersedes"
+                                    ? "Replaced by Newer Update"
+                                    : selectedEdge.type === "relates_to"
+                                    ? "Related Episodes"
+                                    : "Why These Are Linked"}
+                            </h3>
+                            <p className="vis-summary">{selectedEdge.label}</p>
+                            <div className="vis-sublist">
+                                <span className="card-label">CONNECTED ITEMS</span>
+                                {[selectedEdge.source, selectedEdge.target].map((id) => {
+                                    const n = nodeMap[id];
+                                    if (!n) return null;
+                                    return (
+                                        <button key={id} type="button" className="vis-mini-row" onClick={() => focusNode(id)}>
+                                            <span className="vis-lens-dot" style={{ background: HEALTH_META[n.health]?.color }} />
+                                            <span><b>{TYPE_LABELS[n.type]}:</b> {n.label}</span>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+
+                            <details className="vis-dev-details">
+                                <summary>Show technical details</summary>
+                                <div className="vis-dev-body">
+                                    <div><b>Edge type:</b> <code>{selectedEdge.type}</code></div>
+                                    {selectedEdge.technical?.final_score != null && (
+                                        <div><b>Score:</b> {Number(selectedEdge.technical.final_score).toFixed(4)}</div>
+                                    )}
+                                    {selectedEdge.technical?.dense_sim != null && (
+                                        <div><b>Semantic sim:</b> {Number(selectedEdge.technical.dense_sim).toFixed(4)}</div>
+                                    )}
+                                    {selectedEdge.technical?.entity_jaccard != null && (
+                                        <div><b>Entity overlap:</b> {Number(selectedEdge.technical.entity_jaccard).toFixed(3)}</div>
+                                    )}
+                                    {selectedEdge.technical?.topic_jaccard != null && (
+                                        <div><b>Topic overlap:</b> {Number(selectedEdge.technical.topic_jaccard).toFixed(3)}</div>
+                                    )}
+                                    {selectedEdge.technical?.reason && (
+                                        <div className="vis-log-line">{selectedEdge.technical.reason}</div>
+                                    )}
+                                </div>
+                            </details>
+                        </div>
+                    )}
+                </aside>
+            </div>
+
+            {hoverInfo && (
+                <div
+                    className="vis-tooltip"
+                    style={{
+                        left: Math.min(window.innerWidth - 290, hoverInfo.x + 14),
+                        top: Math.max(12, hoverInfo.y + 14),
+                    }}
+                >
+                    <div className="vis-tooltip-title">
+                        <span className="vis-lens-dot" style={{ background: HEALTH_META[hoverInfo.health]?.color || "#059669" }} />
+                        {hoverInfo.title}
+                    </div>
+                    <div className="vis-tooltip-body">{hoverInfo.body}</div>
+                </div>
+            )}
+        </section>
+    );
+}
+
+export default Visualiser;

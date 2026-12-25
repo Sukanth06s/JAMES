@@ -26,6 +26,13 @@ from pydantic import BaseModel
 from core.processor import process_input, confirm_ambiguous_match
 from core.episode import merge_episodes, move_observation_to_episode, split_episode
 from core.candidate import prune_stale_candidates
+from core.graph import (
+    build_memory_graph,
+    compute_observation_impact,
+    detach_observation,
+    flush_candidate,
+    flush_episode,
+)
 from core.registry import register_alias
 from core.retrieval import (
     prepare_query,
@@ -314,6 +321,46 @@ def delete_observation_endpoint(obs_id: str):
     remove_stable_memory_for_obs(obs_id)
     remove_observation_vector(obs_id)
     return {"status": "deleted", "obs_id": obs_id}
+
+
+@app.get("/graph")
+def get_memory_graph_endpoint(
+    include_superseded: bool = True,
+    include_stable_history: bool = False,
+):
+    return build_memory_graph(
+        include_superseded=include_superseded,
+        include_stable_history=include_stable_history,
+    )
+
+
+@app.get("/observations/{obs_id}/impact")
+def get_observation_impact_endpoint(obs_id: str):
+    return compute_observation_impact(obs_id)
+
+
+@app.post("/observations/{obs_id}/detach")
+def detach_observation_endpoint(obs_id: str):
+    try:
+        return detach_observation(obs_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+
+
+@app.delete("/candidates/{candidate_id}")
+def delete_candidate_endpoint(candidate_id: str, delete_observations: bool = False):
+    try:
+        return flush_candidate(candidate_id, delete_observations=delete_observations)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+
+
+@app.delete("/episodes/{episode_id}")
+def delete_episode_endpoint(episode_id: str, delete_observations: bool = False):
+    try:
+        return flush_episode(episode_id, delete_observations=delete_observations)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
 
 
 @app.get("/stable-memory")

@@ -4,6 +4,7 @@ import Chat from "./components/Chat";
 import SignalPanel from "./components/SignalPanel";
 import EpisodePanel from "./components/EpisodePanel";
 import MemoryBrowser from "./components/MemoryBrowser";
+import Visualiser from "./components/Visualiser";
 import QueryTimingsPanel from "./components/QueryTimingsPanel";
 import DotMatrixTransition from "./components/DotMatrixTransition";
 import { clearAllMemory } from "./services/api";
@@ -15,6 +16,7 @@ const VIEW_TITLES = {
   signals: "Signal Analysis",
   episode: "Current Episode",
   memory: "Memory & History",
+  visualiser: "Visualiser",
 };
 
 function App() {
@@ -183,6 +185,18 @@ function App() {
                 Memory & History
             </button>
 
+
+            <button
+                className={`nav-item ${
+                    activeView === "visualiser"
+                        ? "active"
+                        : ""
+                }`}
+                onClick={() => handleViewChange("visualiser")}
+            >
+                Visualiser
+            </button>
+
         </nav>
 
 
@@ -217,6 +231,10 @@ function App() {
 
             {activeView === "memory" && (
                 <MemoryBrowser key={memoryVersion} />
+            )}
+
+            {activeView === "visualiser" && (
+                <Visualiser key={memoryVersion} />
             )}
 
         </main>

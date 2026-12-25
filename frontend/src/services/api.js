@@ -245,3 +245,87 @@ export async function deleteStableMemory(itemId) {
     }
     return response.json();
 }
+
+export async function getMemoryGraph({ includeSuperseded = true, includeStableHistory = false } = {}) {
+    const params = new URLSearchParams({
+        include_superseded: includeSuperseded ? "true" : "false",
+        include_stable_history: includeStableHistory ? "true" : "false",
+    });
+    const response = await fetch(`${API_BASE_URL}/graph?${params.toString()}`);
+    if (!response.ok) {
+        throw new Error(`Failed to load memory graph: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function getObservationImpact(obsId) {
+    const response = await fetch(`${API_BASE_URL}/observations/${encodeURIComponent(obsId)}/impact`);
+    if (!response.ok) {
+        throw new Error(`Failed to preview impact: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function deleteObservation(obsId) {
+    const response = await fetch(`${API_BASE_URL}/observations/${encodeURIComponent(obsId)}`, {
+        method: "DELETE",
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to delete note: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function detachObservation(obsId) {
+    const response = await fetch(`${API_BASE_URL}/observations/${encodeURIComponent(obsId)}/detach`, {
+        method: "POST",
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to detach note: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function moveObservationToEpisode(obsId, targetEpisodeId) {
+    const response = await fetch(`${API_BASE_URL}/episodes/move`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            obs_id: obsId,
+            target_episode_id: targetEpisodeId,
+        }),
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to move note: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function deleteCandidate(candidateId, deleteObservations = false) {
+    const response = await fetch(
+        `${API_BASE_URL}/candidates/${encodeURIComponent(candidateId)}?delete_observations=${deleteObservations ? "true" : "false"}`,
+        { method: "DELETE" }
+    );
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to flush candidate: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function deleteEpisode(episodeId, deleteObservations = false) {
+    const response = await fetch(
+        `${API_BASE_URL}/episodes/${encodeURIComponent(episodeId)}?delete_observations=${deleteObservations ? "true" : "false"}`,
+        { method: "DELETE" }
+    );
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Failed to flush episode: ${response.status}`);
+    }
+    return response.json();
+}
