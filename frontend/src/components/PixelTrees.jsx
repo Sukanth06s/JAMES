@@ -408,7 +408,8 @@ function PixelTrees({ theme = "light" }) {
             const startY = navBottomY;
 
             ctx.save();
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.34 : 0.40;
+            // Faded botanical backdrop so Spidey & foreground cards stay crisp and clear
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.22 : 0.26;
             for (let y = 0; y < bush.H; y++) {
                 const row = bush.grid[y];
                 const sway =

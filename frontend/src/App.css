@@ -3409,88 +3409,102 @@ textarea {
 }
 
 /* =========================================================
-   PIXELATED SPIDER-MAN SEATED ON TOP-LEFT NAV LEDGE
+   PIXELATED SPIDER-MAN ROOFTOP CORNER (IN FRONT OF BUSH)
    ========================================================= */
 
 .pixel-spidey-corner {
     position: absolute;
-    left: 20px;
+    left: 0;
     z-index: 25;
     cursor: pointer;
     user-select: none;
     line-height: 0;
+    pointer-events: auto;
 }
 
 .pixel-spidey-seat {
     position: relative;
-    filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.16));
+    width: 232px;
+    height: 272px;
+    filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.2));
 }
 
 .pixel-spidey-seat.strummed {
     animation: spideyHop 0.34s ease;
 }
 
-.pixel-spidey-svg {
+.pixel-spidey-img {
+    position: relative;
+    z-index: 2;
     display: block;
+    width: 232px;
+    height: 272px;
     image-rendering: pixelated;
+    image-rendering: crisp-edges;
 }
 
-.spidey-strum-hand {
-    transform-origin: 14px 18px;
-    animation: spideyStrum 0.9s ease-in-out infinite;
+.spidey-sun-disk {
+    position: absolute;
+    left: 148px;
+    top: 146px;
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    z-index: 1;
+    pointer-events: none;
+    background: radial-gradient(
+        circle,
+        rgba(255, 234, 178, 0.72) 0%,
+        rgba(252, 186, 108, 0.42) 48%,
+        rgba(248, 154, 82, 0.16) 72%,
+        rgba(248, 154, 82, 0) 100%
+    );
 }
 
-.spidey-leg-front {
-    transform-origin: 17px 26px;
-    animation: spideyLegSwing 3.4s ease-in-out infinite;
-}
-
-.spidey-leg-back {
-    transform-origin: 12px 26px;
-    animation: spideyLegSwingBack 3.4s ease-in-out infinite;
+[data-theme="dark"] .spidey-sun-disk {
+    background: radial-gradient(
+        circle,
+        rgba(255, 234, 178, 0.88) 0%,
+        rgba(252, 186, 108, 0.5) 48%,
+        rgba(248, 154, 82, 0.2) 72%,
+        rgba(248, 154, 82, 0) 100%
+    );
 }
 
 .spidey-note {
     position: absolute;
-    font-size: 13px;
+    z-index: 3;
+    font-size: 14px;
     font-weight: 800;
     color: var(--marvel-accent);
     opacity: 0;
     pointer-events: none;
-    animation: spideyNoteFloat 3.4s ease-out infinite;
+    animation: spideyNoteFloat 3.6s ease-out infinite;
 }
 
-.spidey-note.n1 { left: 96px; top: 34px; animation-delay: 0s; }
-.spidey-note.n2 { left: 108px; top: 18px; animation-delay: 1.15s; font-size: 15px; }
-.spidey-note.n3 { left: 92px; top: 42px; animation-delay: 2.25s; }
-
-@keyframes spideyLegSwing {
-    0%, 100% { transform: rotate(0deg); }
-    50% { transform: rotate(6deg); }
-}
-
-@keyframes spideyLegSwingBack {
-    0%, 100% { transform: rotate(-2deg); }
-    50% { transform: rotate(-7deg); }
-}
+.spidey-note.n1 { left: 162px; top: 68px; animation-delay: 0s; }
+.spidey-note.n2 { left: 184px; top: 52px; animation-delay: 1.2s; font-size: 16px; }
+.spidey-note.n3 { left: 152px; top: 82px; animation-delay: 2.4s; }
 
 @keyframes spideyHop {
     0%, 100% { transform: translateY(0px); }
     45% { transform: translateY(-4px); }
 }
 
-@keyframes spideyStrum {
-    0%, 100% { transform: translateY(0px); }
-    50% { transform: translateY(1.3px); }
-}
-
 @keyframes spideyNoteFloat {
     0% { opacity: 0; transform: translate(0, 6px) scale(0.8); }
     20% { opacity: 0.92; }
-    100% { opacity: 0; transform: translate(18px, -26px) scale(1.08); }
+    100% { opacity: 0; transform: translate(20px, -28px) scale(1.08); }
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1380px) {
+    .pixel-spidey-corner {
+        transform: scale(0.82);
+        transform-origin: top left;
+    }
+}
+
+@media (max-width: 1180px) {
     .pixel-spidey-corner {
         display: none;
     }
@@ -3498,9 +3512,6 @@ textarea {
 
 @media (prefers-reduced-motion: reduce) {
     .pixel-spidey-seat,
-    .spidey-strum-hand,
-    .spidey-leg-front,
-    .spidey-leg-back,
     .spidey-note,
     .vis-pulse-ring {
         animation: none !important;
