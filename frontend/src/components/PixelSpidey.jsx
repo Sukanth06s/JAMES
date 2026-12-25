@@ -238,7 +238,7 @@ function PixelSpidey({
 
     if (!enabled) return null;
 
-    const topPx = Math.max(2, navBottom - 106);
+    const topPx = Math.max(0, Math.min(8, navBottom - 102));
     const isDark = theme === "dark";
     const cloudSrc = isDark ? cloudDark : cloudLight;
     const smokeFill = isDark ? "#a9acb4" : "#ece8df";

@@ -393,14 +393,15 @@ function createGroundedTree(kind, seasonIdx, seedOffset, vw, vh) {
     const isTallRight = kind === "tallRight";
     const isMid = kind === "midLeft" || kind === "midRight";
     const targetH = isHero
-        ? availH * 0.90
-        : isTallRight
         ? availH * 0.84
+        : isTallRight
+        ? availH * 0.78
         : isMid
-        ? availH * (kind === "midLeft" ? 0.54 : 0.50)
-        : availH * (kind === "saplingA" ? 0.36 : 0.31);
-    const maxPx = isHero ? 11 : isTallRight ? 10 : isMid ? 8 : 7;
-    const px = Math.max(4, Math.min(maxPx, Math.floor(targetH / bp.H)));
+        ? availH * (kind === "midLeft" ? 0.48 : 0.44)
+        : availH * (kind === "saplingA" ? 0.30 : 0.27);
+    const maxPx = isHero ? 8 : isTallRight ? 7 : isMid ? 6 : 5;
+    const widthCap = Math.max(3, Math.floor(vw / (isHero ? 255 : isTallRight ? 275 : isMid ? 335 : 390)));
+    const px = Math.max(3, Math.min(maxPx, widthCap, Math.floor(targetH / bp.H)));
 
     const drawW = bp.W * px;
     const leftX = isHero
@@ -658,7 +659,7 @@ function PixelTrees({ theme = "light" }) {
         };
 
         const drawHangingBush = (bush, seasonIdx, colorBlend, nowSec) => {
-            const px = Math.max(5, Math.min(7, Math.floor(vw / 205)));
+            const px = Math.max(3, Math.min(5, Math.floor(vw / 290)));
             const palette = getBlendedPalette(seasonIdx, colorBlend, themeRef.current === "dark");
             const drawW = bush.W * px;
             let startX = -px;
@@ -669,8 +670,7 @@ function PixelTrees({ theme = "light" }) {
             const startY = navBottomY;
 
             ctx.save();
-            // Richer, thicker canopy presence while staying softly behind Spidey & cards
-            ctx.globalAlpha = themeRef.current === "dark" ? 0.29 : 0.31;
+            ctx.globalAlpha = themeRef.current === "dark" ? 0.24 : 0.26;
             for (let y = 0; y < bush.H; y++) {
                 const row = bush.grid[y];
                 const sway =

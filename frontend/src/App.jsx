@@ -235,7 +235,7 @@ function App() {
 
   return (
     <div
-      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${focusMode ? "focus-mode-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
+      className={`app-shell ${marvelMode ? "marvel-active" : ""} ${showSpidey ? "spidey-visible" : ""} ${focusMode ? "focus-mode-active" : ""} ${isScreenLocked ? "screen-locked" : ""}`}
       data-theme={theme}
     >
         <PixelTrees theme={theme} />
