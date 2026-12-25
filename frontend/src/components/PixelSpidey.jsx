@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import spideySprite from "../assets/spidey_rooftop.png";
+import cloudLight from "../assets/spidey_cloud_light.png";
+import cloudDark from "../assets/spidey_cloud_dark.png";
 
-// Approved high-detail pixel-art Spider-Man (116x136 crisp grid, rendered at 2x = 232x272)
-// seated on the weathered brick rooftop cornice at the top-left corner,
-// sitting cleanly in front of the faded top-left hanging bush (`z-index: 25`).
-function PixelSpidey({ enabled = true }) {
+// Lighter, softer editorial pixel-art Spider-Man (116x136 crisp grid, rendered at 2x = 232x272)
+// with classic curved waterdrop eye lens, resting on a weathered brick rooftop cradled in
+// theme-matched drifting pixel clouds right in front of the faded top-left hanging bush.
+function PixelSpidey({ enabled = true, theme = "light" }) {
     const [strumBurst, setStrumBurst] = useState(0);
     const [navBottom, setNavBottom] = useState(120);
 
@@ -31,8 +33,8 @@ function PixelSpidey({ enabled = true }) {
 
     if (!enabled) return null;
 
-    // Head top sits cleanly in the upper-left margin; headstock rests inside open .app-nav space
     const topPx = Math.max(2, navBottom - 106);
+    const cloudSrc = theme === "dark" ? cloudDark : cloudLight;
 
     return (
         <div
@@ -50,10 +52,8 @@ function PixelSpidey({ enabled = true }) {
             }}
         >
             <div className={`pixel-spidey-seat ${strumBurst > 0 ? "strummed" : ""}`} key={strumBurst}>
-                {/* Warm glowing sunset disk perched beside his dangling boots */}
                 <span className="spidey-sun-disk" aria-hidden="true" />
 
-                {/* Subtle drifting pixel musical notes */}
                 <span className="spidey-note n1" aria-hidden="true">&#9834;</span>
                 <span className="spidey-note n2" aria-hidden="true">&#9835;</span>
                 <span className="spidey-note n3" aria-hidden="true">&#9834;</span>
@@ -62,6 +62,17 @@ function PixelSpidey({ enabled = true }) {
                     src={spideySprite}
                     alt="Pixel-art Spider-Man sitting on a brick rooftop cornice playing acoustic guitar"
                     className="pixel-spidey-img"
+                    width="232"
+                    height="272"
+                    draggable={false}
+                />
+
+                {/* Theme-matched pixel cloud bank cradling the brick wall so it blends naturally */}
+                <img
+                    src={cloudSrc}
+                    alt=""
+                    aria-hidden="true"
+                    className="pixel-spidey-cloud"
                     width="232"
                     height="272"
                     draggable={false}

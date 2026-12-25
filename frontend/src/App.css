@@ -3439,8 +3439,32 @@ textarea {
     display: block;
     width: 232px;
     height: 272px;
+    opacity: 0.9;
     image-rendering: pixelated;
     image-rendering: crisp-edges;
+}
+
+[data-theme="dark"] .pixel-spidey-img {
+    opacity: 0.95;
+}
+
+.pixel-spidey-cloud {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 4;
+    display: block;
+    width: 232px;
+    height: 272px;
+    pointer-events: none;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    animation: spideyCloudDrift 9s ease-in-out infinite;
+}
+
+@keyframes spideyCloudDrift {
+    0%, 100% { transform: translateX(0px); }
+    50% { transform: translateX(3px); }
 }
 
 .spidey-sun-disk {
@@ -3512,6 +3536,7 @@ textarea {
 
 @media (prefers-reduced-motion: reduce) {
     .pixel-spidey-seat,
+    .pixel-spidey-cloud,
     .spidey-note,
     .vis-pulse-ring {
         animation: none !important;

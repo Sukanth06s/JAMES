@@ -119,7 +119,7 @@ function App() {
         <PixelTrees theme={theme} />
 
         {/* Seated pixel Spider-Man perched on top-left nav ledge with legs hanging down */}
-        <PixelSpidey enabled={marvelMode} />
+        <PixelSpidey enabled={marvelMode} theme={theme} />
 
         <DotMatrixTransition
             title={VIEW_TITLES[activeView] || "JAMES"}
