@@ -21,6 +21,8 @@ from core.retrieval import (
     clean_str_list,
     append_unique_ci,
     has_conflicting_entities,
+    compute_token_doc_freq,
+    find_shared_anchor_tokens,
     is_inquiry_intent,
     tokenize,
 )
@@ -67,19 +69,23 @@ def _parse_ts(ts: str):
         return None
 
 
-# Computes a logic-based similarity score between an observation and a candidate
-# using dense vector cosine similarity (meta, seed/summary, and member vectors),
-# generic-filtered token-level entity/topic Jaccard, and a bounded continuity bonus.
-def calculate_score(
+# Computes a logic-based similarity score and anchor diagnostics between an observation
+# and a candidate using dense vector cosine similarity (meta, seed/summary, and member vectors),
+# generic-filtered token-level entity/topic Jaccard, cross-field/rare project anchors, and a
+# bounded continuity bonus.
+def calculate_score_details(
     observation,
     candidate,
     w_dense: float = 0.70,
     w_entity: float = 0.20,
     w_topic: float = 0.10,
     disjoint_cap: float = CANDIDATE_DISJOINT_CAP,
+    low_threshold: float = CANDIDATE_LOW_THRESHOLD,
     aliases: dict | None = None,
     obs_vec=None,
-):
+    token_doc_freq: dict | None = None,
+    corpus_size: int = 0,
+) -> dict:
     obs_topics = clean_str_list(observation.get("topics"))
     obs_entities = clean_str_list(observation.get("entities"))
     obs_text = str(observation.get("text") or "")
@@ -125,6 +131,17 @@ def calculate_score(
     )
     topic_jaccard = token_jaccard_similarity(obs_topics, cand_topics, aliases=table)
 
+    anchor_info = find_shared_anchor_tokens(
+        obs_topics, obs_entities, cand_topics, cand_participants, aliases=table
+    )
+    cross_anchors = anchor_info["cross"]
+    rare_anchors: list[str] = []
+    if token_doc_freq and corpus_size >= 2:
+        rare_anchors = [t for t in anchor_info["union"] if token_doc_freq.get(t, 0) == 1]
+    elif topic_jaccard >= 0.25 and dense_sim >= 0.25:
+        rare_anchors = anchor_info["shared_topics"]
+    active_anchors = sorted(set(cross_anchors) | set(rare_anchors))
+
     # Re-normalize when obs_entities is empty so rush/minimal observations aren't penalized by 0.20
     if obs_entities:
         score = (w_dense * dense_sim) + (w_entity * entity_jaccard) + (w_topic * topic_jaccard)
@@ -132,28 +149,82 @@ def calculate_score(
         w_no_ent_topic = w_topic / (w_dense + w_topic) if (w_dense + w_topic) > 0 else 0.125
         score = ((1.0 - w_no_ent_topic) * dense_sim) + (w_no_ent_topic * topic_jaccard)
 
+    # Cross-field project-anchor credit: handles LLM slot drift where a project name
+    # (e.g. "eyantra") lands in `topics` on one turn and `entities`/`participants` on another.
+    if cross_anchors:
+        score += min(0.10, 0.06 + 0.02 * (len(cross_anchors) - 1))
+
     cand_time = _parse_ts(candidate.get("last_updated", ""))
-    if obs_time and cand_time and (dense_sim >= 0.35 or entity_jaccard > 0.0):
+    if obs_time and cand_time and (dense_sim >= 0.35 or entity_jaccard > 0.0 or cross_anchors):
         if abs((obs_time - cand_time).total_seconds()) <= 600:
             score += 0.05
 
     # Disjoint-entity & conflicting-team guard: if teams conflict or have zero specific overlap
     # and weak narrative similarity (< 0.58), cap score so it asks user clarification
     # instead of silently merging (e.g. Vijay/Suraj drones vs Sneha/Gouri drones, or shared-owner conflicts).
+    # When a cross-field or rare shared project anchor connects both sides, lift to the ambiguous
+    # band instead of letting disjoint entities silently split the same project into two candidates.
     narrative_sim = max(summary_dense_sim, member_dense_sim)
     obs_remove_entities = clean_str_list((observation.get("metadata") or {}).get("remove_entities"))
     entity_conflict = has_conflicting_entities(
         obs_entities, cand_participants, ignore_generic_entities=True, aliases=table
     )
     if entity_conflict and not obs_remove_entities and narrative_sim < 0.58:
-        score = min(score, disjoint_cap)
+        if active_anchors:
+            ambig_floor = min(disjoint_cap, low_threshold + 0.03)
+            score = min(max(score, ambig_floor), disjoint_cap)
+        else:
+            score = min(score, disjoint_cap)
 
     # Wave 2 cross-domain guard: prevent completely unrelated candidate topics from triggering
     # unnecessary candidate-level ambiguity prompts when narrative overlap is weak.
-    if obs_topics and cand_topics and topic_jaccard == 0.0 and dense_sim < 0.45 and not obs_remove_entities:
+    if (
+        obs_topics
+        and cand_topics
+        and topic_jaccard == 0.0
+        and not cross_anchors
+        and dense_sim < 0.45
+        and not obs_remove_entities
+    ):
         score = min(score, CAND_CROSS_DOMAIN_CAP)
 
-    return score
+    return {
+        "score": score,
+        "anchor_tokens": active_anchors,
+        "cross_anchors": cross_anchors,
+        "rare_anchors": rare_anchors,
+        "entity_conflict": entity_conflict,
+        "dense_sim": dense_sim,
+        "entity_jaccard": entity_jaccard,
+        "topic_jaccard": topic_jaccard,
+    }
+
+
+# Computes a logic-based similarity score between an observation and a candidate.
+def calculate_score(
+    observation,
+    candidate,
+    w_dense: float = 0.70,
+    w_entity: float = 0.20,
+    w_topic: float = 0.10,
+    disjoint_cap: float = CANDIDATE_DISJOINT_CAP,
+    aliases: dict | None = None,
+    obs_vec=None,
+    token_doc_freq: dict | None = None,
+    corpus_size: int = 0,
+):
+    return calculate_score_details(
+        observation,
+        candidate,
+        w_dense=w_dense,
+        w_entity=w_entity,
+        w_topic=w_topic,
+        disjoint_cap=disjoint_cap,
+        aliases=aliases,
+        obs_vec=obs_vec,
+        token_doc_freq=token_doc_freq,
+        corpus_size=corpus_size,
+    )["score"]
 
 
 # ── Candidate creation ───────────────────────────────────
@@ -219,34 +290,52 @@ def evaluate_candidate_match(
     disjoint_cap: float = CANDIDATE_DISJOINT_CAP,
 ) -> dict:
     if not candidates:
-        return {"decision": "unmatched", "candidate": None, "score": 0.0}
+        return {"decision": "unmatched", "candidate": None, "score": 0.0, "anchor_tokens": []}
 
     best_candidate = None
     best_score = 0.0
+    best_anchors: list[str] = []
     table = get_active_aliases()
+    token_doc_freq = compute_token_doc_freq(candidates, aliases=table)
+    corpus_size = len(candidates)
     obs_repr = f"{str(observation.get('text') or '')} {' '.join(clean_str_list(observation.get('topics')))} {' '.join(clean_str_list(observation.get('entities')))}".strip()
     obs_vec = embed_text(obs_repr)
     for candidate in candidates:
-        score = calculate_score(
+        details = calculate_score_details(
             observation,
             candidate,
             w_dense=w_dense,
             w_entity=w_entity,
             w_topic=w_topic,
             disjoint_cap=disjoint_cap,
+            low_threshold=low_threshold,
             aliases=table,
             obs_vec=obs_vec,
+            token_doc_freq=token_doc_freq,
+            corpus_size=corpus_size,
         )
+        score = details["score"]
         if score > best_score:
             best_score = score
             best_candidate = candidate
+            best_anchors = details["anchor_tokens"]
 
     rounded = round(best_score, 4)
     if best_candidate is not None and best_score >= high_threshold:
-        return {"decision": "matched", "candidate": best_candidate, "score": rounded}
+        return {
+            "decision": "matched",
+            "candidate": best_candidate,
+            "score": rounded,
+            "anchor_tokens": best_anchors,
+        }
     if best_candidate is not None and best_score >= low_threshold:
-        return {"decision": "ambiguous", "candidate": best_candidate, "score": rounded}
-    return {"decision": "unmatched", "candidate": None, "score": rounded}
+        return {
+            "decision": "ambiguous",
+            "candidate": best_candidate,
+            "score": rounded,
+            "anchor_tokens": best_anchors,
+        }
+    return {"decision": "unmatched", "candidate": None, "score": rounded, "anchor_tokens": []}
 
 
 # Finds the best matching provisional candidate for an observation above SIMILARITY_THRESHOLD.
@@ -254,11 +343,20 @@ def find_matching_candidate(observation, candidates):
     best_candidate = None
     best_score = 0.0
     table = get_active_aliases()
+    token_doc_freq = compute_token_doc_freq(candidates, aliases=table)
+    corpus_size = len(candidates)
     obs_repr = f"{str(observation.get('text') or '')} {' '.join(clean_str_list(observation.get('topics')))} {' '.join(clean_str_list(observation.get('entities')))}".strip()
     obs_vec = embed_text(obs_repr)
 
     for candidate in candidates:
-        score = calculate_score(observation, candidate, aliases=table, obs_vec=obs_vec)
+        score = calculate_score(
+            observation,
+            candidate,
+            aliases=table,
+            obs_vec=obs_vec,
+            token_doc_freq=token_doc_freq,
+            corpus_size=corpus_size,
+        )
         if score > best_score:
             best_score = score
             best_candidate = candidate

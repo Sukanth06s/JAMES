@@ -708,11 +708,13 @@ def process_input(
                     if ambig_why == "close_competition"
                     else f"0.35 <= score={match_score:.4f} < 0.50"
                 )
+                ep_anchors = match_reasons.get("shared_anchors") or []
+                anchor_note = f", anchors={','.join(ep_anchors)}" if ep_anchors else ""
                 reason = (
                     f"Held as ambiguous against {pending_episode['episode_id']} ({band_desc}): "
                     f"dense_sim={top_metrics.get('dense_sim', 0):.4f}, "
                     f"entity_j={top_metrics.get('entity_jaccard', 0):.4f}, "
-                    f"topic_j={top_metrics.get('topic_jaccard', 0):.4f}. Awaiting user confirmation."
+                    f"topic_j={top_metrics.get('topic_jaccard', 0):.4f}{anchor_note}. Awaiting user confirmation."
                 )
                 print(
                     f"[processor] Ambiguous match to {pending_episode['episode_id']} "
@@ -724,14 +726,22 @@ def process_input(
                 candidates = load_all_candidates()
                 cand_eval = evaluate_candidate_match(observation, candidates)
                 best_ep_id = match_eval.get("best_episode_id") or "none"
+                ep_match_score = match_score
+                anchor_tokens = cand_eval.get("anchor_tokens") or []
 
                 if cand_eval["decision"] == "ambiguous":
                     pending_candidate = cand_eval["candidate"]
                     match_score = cand_eval["score"]
                     status = "ambiguous"
+                    if anchor_tokens:
+                        match_reasons = {**match_reasons, "shared_anchors": anchor_tokens}
+                    anchor_note = (
+                        f" Shared project anchor(s): {', '.join(anchor_tokens)}."
+                        if anchor_tokens else ""
+                    )
                     reason = (
-                        f"Similar topic to candidate {pending_candidate['candidate_id']} "
-                        f"(score={match_score:.4f}) but entities/context differ; "
+                        f"Similar topic/anchor to candidate {pending_candidate['candidate_id']} "
+                        f"(score={match_score:.4f}) but entities/context differ;{anchor_note} "
                         f"awaiting user confirmation whether this is the same project."
                     )
                     print(
@@ -760,19 +770,24 @@ def process_input(
                     )
                     if status == "promoted" and matched_or_new_episode is not None:
                         reason = (
-                            f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
-                            f"routed to candidate layer and promoted to new episode {matched_or_new_episode['episode_id']}."
+                            f"Best episode {best_ep_id} scored {ep_match_score:.4f} (< 0.35); "
+                            f"routed to candidate layer (cand_score={match_score:.4f}) and promoted to new episode {matched_or_new_episode['episode_id']}."
                         )
                         print(f"[processor] Candidate promoted to episode: {matched_or_new_episode['episode_id']}")
                     else:
                         status = "candidate"
                         cand_id = candidate_obj["candidate_id"] if candidate_obj else "unknown"
                         cand_count = len(candidate_obj.get("related_observations", [])) if candidate_obj else 0
-                        reason = (
-                            f"Best episode {best_ep_id} scored {match_score:.4f} (< 0.35); "
-                            f"stored in candidate {cand_id} ({cand_count}/3 obs)."
+                        cand_detail = (
+                            f"matched candidate {cand_id} (cand_score={cand_eval['score']:.4f}, {cand_count}/3 obs)"
+                            if cand_eval.get("decision") == "matched"
+                            else f"stored in candidate {cand_id} ({cand_count}/3 obs)"
                         )
-                        print(f"[processor] Stored in candidate memory: {candidate_obj['candidate_id']}")
+                        reason = (
+                            f"Best episode {best_ep_id} scored {ep_match_score:.4f} (< 0.35); "
+                            f"{cand_detail}."
+                        )
+                        print(f"[processor] Stored in candidate memory: {cand_id}")
 
             shadow_fast = evaluate_fast_promotion_shadow(observation)
             if superseded_ids:
