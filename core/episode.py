@@ -20,6 +20,8 @@ from core.retrieval import (
     clean_str_list,
     append_unique_ci,
     has_conflicting_entities,
+    compute_token_doc_freq,
+    find_shared_anchor_tokens,
     is_inquiry_intent,
     tokenize,
 )
@@ -248,6 +250,8 @@ def evaluate_episode_match(
     scored_pairs = []
     evaluations = []
     aliases = get_active_aliases()
+    token_doc_freq = compute_token_doc_freq(episodes, aliases=aliases)
+    corpus_size = len(episodes)
 
     for episode in episodes:
         ep_topics = clean_str_list(episode.get("topics"))
@@ -298,6 +302,17 @@ def evaluate_episode_match(
         )
         topic_jaccard = token_jaccard_similarity(obs_topics, ep_topics, aliases=aliases)
 
+        anchor_info = find_shared_anchor_tokens(
+            obs_topics, obs_entities, ep_topics, ep_participants, aliases=aliases
+        )
+        cross_anchors = anchor_info["cross"]
+        rare_anchors: list[str] = []
+        if corpus_size >= 2:
+            rare_anchors = [t for t in anchor_info["union"] if token_doc_freq.get(t, 0) == 1]
+        elif topic_jaccard >= 0.25 and dense_sim >= 0.25:
+            rare_anchors = anchor_info["shared_topics"]
+        active_anchors = sorted(set(cross_anchors) | set(rare_anchors))
+
         # Re-normalize weights when obs_entities is empty (e.g. rush/minimal messages)
         # so missing entities don't artificially cap the score at 0.80.
         if obs_entities:
@@ -306,13 +321,19 @@ def evaluate_episode_match(
             w_no_ent_topic = w_topic / (w_dense + w_topic) if (w_dense + w_topic) > 0 else 0.20
             base_score = ((1.0 - w_no_ent_topic) * dense_sim) + (w_no_ent_topic * topic_jaccard)
 
+        # Cross-field project-anchor credit inside base_score so additive bonus cap stays <= 0.08.
+        cross_anchor_boost = 0.0
+        if cross_anchors:
+            cross_anchor_boost = min(0.08, 0.06 + 0.02 * (len(cross_anchors) - 1))
+            base_score += cross_anchor_boost
+
         retrieval_prior = 0.0
-        if episode.get("episode_id") in retrieved_ep_ids and (dense_sim >= 0.30 or topic_jaccard > 0.0):
+        if episode.get("episode_id") in retrieved_ep_ids and (dense_sim >= 0.30 or topic_jaccard > 0.0 or cross_anchors):
             retrieval_prior = 0.04
 
         recency_bonus = 0.0
         ep_time = _parse_timestamp(episode.get("last_updated", ""))
-        if obs_time and ep_time and (dense_sim >= 0.35 or entity_jaccard > 0.0):
+        if obs_time and ep_time and (dense_sim >= 0.35 or entity_jaccard > 0.0 or cross_anchors):
             delta_seconds = abs((obs_time - ep_time).total_seconds())
             if delta_seconds <= 600:
                 recency_bonus = 0.05
@@ -327,12 +348,18 @@ def evaluate_episode_match(
 
         # New-entity & conflicting-team project isolation guard
         # (fixes WB-4, generic-adjective traps, and EDGE-02 shared-owner conflicting teams):
+        # When a cross-field or rare shared project anchor connects both sides, lift to the
+        # ambiguous band instead of letting disjoint entities silently split the same project.
         narrative_sim = max(summary_dense_sim, member_dense_sim)
         entity_conflict = has_conflicting_entities(
             obs_entities, ep_participants, ignore_generic_entities=True, aliases=aliases
         )
         if entity_conflict and not obs_remove_entities and narrative_sim < narrative_override:
-            score = min(score, disjoint_cap)
+            if active_anchors:
+                ambig_floor = min(disjoint_cap, low_threshold + 0.05)
+                score = min(max(score, ambig_floor), disjoint_cap)
+            else:
+                score = min(score, disjoint_cap)
 
         # Never auto-match across unrelated domains solely because a person/entity overlaps
         if obs_topics and ep_topics and topic_jaccard == 0.0 and dense_sim < 0.55:
@@ -361,6 +388,9 @@ def evaluate_episode_match(
             "match_reasons": {
                 "shared_topics": shared_topics,
                 "shared_entities": shared_entities,
+                "shared_anchors": active_anchors,
+                "cross_field_anchors": cross_anchors,
+                "rare_anchors": rare_anchors,
                 "dense_sim": round(dense_sim, 4),
             },
             "metrics": {
@@ -372,6 +402,7 @@ def evaluate_episode_match(
                 "dense_sim": round(dense_sim, 4),
                 "entity_jaccard": round(entity_jaccard, 4),
                 "topic_jaccard": round(topic_jaccard, 4),
+                "cross_anchor_boost": round(cross_anchor_boost, 4),
                 "base_score": round(base_score, 4),
                 "retrieval_prior": round(retrieval_prior, 4),
                 "recency_bonus": round(recency_bonus, 4),

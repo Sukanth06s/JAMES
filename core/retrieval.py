@@ -167,6 +167,60 @@ def has_conflicting_entities(
     return False
 
 
+# Tokenizes a collection of strings into non-generic lowercase canonical tokens.
+def _specific_tokens(
+    items: Optional[Iterable[Any]],
+    aliases: Optional[Dict[str, str]] = None,
+) -> Set[str]:
+    table = aliases if aliases is not None else get_active_aliases()
+    out: Set[str] = set()
+    for item in clean_str_list(items):
+        out.update(tokenize(item, aliases=table))
+    return out - _GENERIC_ENTITY_TOKENS
+
+
+# Counts in how many distinct candidates/episodes each specific token appears
+# across topics and participants, so rare project names stand out from broad domains.
+def compute_token_doc_freq(
+    records: Optional[Iterable[Dict[str, Any]]],
+    aliases: Optional[Dict[str, str]] = None,
+) -> Dict[str, int]:
+    table = aliases if aliases is not None else get_active_aliases()
+    freq: Dict[str, int] = {}
+    for rec in (records or []):
+        toks = _specific_tokens(rec.get("topics"), aliases=table) | _specific_tokens(
+            rec.get("participants"), aliases=table
+        )
+        for tok in toks:
+            freq[tok] = freq.get(tok, 0) + 1
+    return freq
+
+
+# Finds specific (non-generic) tokens shared across topics and entities/participants.
+# Highlights cross-field matches where a project name lands in `topics` on one side
+# and `entities`/`participants` on the other (e.g. "eyantra" or "drone"), preventing
+# LLM slot drift from hiding strong identity links.
+def find_shared_anchor_tokens(
+    obs_topics: Optional[Iterable[Any]],
+    obs_entities: Optional[Iterable[Any]],
+    target_topics: Optional[Iterable[Any]],
+    target_entities: Optional[Iterable[Any]],
+    aliases: Optional[Dict[str, str]] = None,
+) -> Dict[str, List[str]]:
+    table = aliases if aliases is not None else get_active_aliases()
+    obs_t = _specific_tokens(obs_topics, aliases=table)
+    obs_e = _specific_tokens(obs_entities, aliases=table)
+    tgt_t = _specific_tokens(target_topics, aliases=table)
+    tgt_e = _specific_tokens(target_entities, aliases=table)
+
+    return {
+        "cross": sorted((obs_t & tgt_e) | (obs_e & tgt_t)),
+        "shared_topics": sorted(obs_t & tgt_t),
+        "shared_entities": sorted(obs_e & tgt_e),
+        "union": sorted((obs_t | obs_e) & (tgt_t | tgt_e)),
+    }
+
+
 # Computes the fraction of query tokens that appear in the target text.
 def keyword_overlap_score(
     query_tokens: Set[str],
