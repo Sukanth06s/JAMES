@@ -31,7 +31,13 @@ def _log(msg: str) -> None:
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         print(msg.encode(enc, errors="replace").decode(enc, errors="replace"))
 from core.observation import create_observation
-from core.attributes import infer_observation_attribute, is_uncertain_borderline_statement
+from core.attributes import (
+    has_availability_state_change,
+    infer_observation_attribute,
+    is_availability_return,
+    is_temporary_absence,
+    is_uncertain_borderline_statement,
+)
 from core.security import has_sensitive_data, redact_sensitive_text
 from core.stable_memory import derive_stable_memory_from_observation, sync_stable_memory_on_supersede
 from core.episode import evaluate_episode_match, update_episode_with_observation
@@ -94,6 +100,21 @@ def _find_idempotent_match(
     return None
 
 
+def _same_person_overlap(ents_a: set[str], ents_b: set[str]) -> bool:
+    """Match exact entities OR clear short-name prefixes (len >= 3, e.g. 'sid' <-> 'sidhdharth')."""
+    if ents_a & ents_b:
+        return True
+    for a in ents_a:
+        if len(a) < 3:
+            continue
+        for b in ents_b:
+            if len(b) < 3:
+                continue
+            if a.startswith(b) or b.startswith(a):
+                return True
+    return False
+
+
 # Marks earlier active observations in an episode or candidate as superseded when an update
 # replaces the same inferred/explicit attribute or explicitly removes entities.
 def _supersede_conflicting_observations(
@@ -110,24 +131,29 @@ def _supersede_conflicting_observations(
     if not rel_ids:
         return []
 
+    new_text = new_obs.get("text") or ""
+    if is_temporary_absence(new_text):
+        remove_entities = []
+
     remove_lower = {
         str(r).strip().lower()
         for r in (remove_entities or [])
         if r is not None and str(r).strip()
     }
     intent_norm = (intent or new_obs.get("intent") or "").strip().lower()
-    if is_inquiry_intent(intent_norm):
+    is_avail_return = is_availability_return(new_text)
+    if is_inquiry_intent(intent_norm) and not is_avail_return:
         return []
     is_update = intent_norm == "update"
     new_attr = infer_observation_attribute(
-        text=new_obs.get("text"),
+        text=new_text,
         topics=new_obs.get("topics"),
         entities=new_obs.get("entities"),
         explicit_attribute=attribute or (new_obs.get("metadata") or {}).get("attribute"),
         intent=intent_norm,
         remove_entities=remove_entities,
     )
-    if not remove_lower and not new_attr and not is_update:
+    if not remove_lower and not new_attr and not is_update and not is_avail_return:
         return []
 
     new_topics = {str(t).strip().lower() for t in (new_obs.get("topics") or []) if str(t).strip()}
@@ -146,8 +172,9 @@ def _supersede_conflicting_observations(
 
         obs_ents = {str(e).strip().lower() for e in (obs.get("entities") or []) if str(e).strip()}
         obs_topics = {str(t).strip().lower() for t in (obs.get("topics") or []) if str(t).strip()}
+        obs_text = obs.get("text") or ""
         obs_attr = infer_observation_attribute(
-            text=obs.get("text"),
+            text=obs_text,
             topics=obs.get("topics"),
             entities=obs.get("entities"),
             explicit_attribute=meta.get("attribute"),
@@ -156,11 +183,14 @@ def _supersede_conflicting_observations(
         )
 
         should_supersede = False
-        if remove_lower and (obs_ents & remove_lower):
+        if obs_attr == "availability" and is_temporary_absence(obs_text) and _same_person_overlap(obs_ents, new_ents):
+            if is_avail_return or new_attr in {"availability", "tasks"} or intent_norm in {"building", "planning", "update"}:
+                should_supersede = True
+        elif remove_lower and (obs_ents & remove_lower):
             obs_intent_norm = (obs.get("intent") or "").strip().lower()
             if obs_attr == "team" or (not obs_attr and obs_intent_norm in {"update", "statement", "updating"}):
                 should_supersede = True
-        elif new_attr and obs_attr and new_attr == obs_attr and ((obs_ents & new_ents) or (obs_topics & new_topics)):
+        elif new_attr and obs_attr and new_attr == obs_attr and (_same_person_overlap(obs_ents, new_ents) or (obs_topics & new_topics)):
             should_supersede = True
         elif is_update and not new_attr and not obs_attr and (obs_ents & new_ents):
             should_supersede = True
@@ -326,9 +356,22 @@ def process_input(
 
     # ── Step 2: Check if observation worthy & lock write path per tenant ──
     intent_norm = (extracted.get("intent") or "").strip().lower()
+    if is_temporary_absence(user_message):
+        if extracted.get("remove_entities"):
+            extracted["remove_entities"] = []
+        if (extracted.get("attribute") or "").strip().lower() in {"", "team"}:
+            extracted["attribute"] = "availability"
+        if intent_norm in {"none", ""}:
+            intent_norm = "update"
+            extracted["intent"] = "update"
+
     is_inquiry = is_inquiry_intent(intent_norm)
+    avail_state_change = has_availability_state_change(user_message)
+    if is_availability_return(user_message) and (extracted.get("attribute") or "").strip().lower() in {"", "team", "tasks"}:
+        extracted["attribute"] = "availability"
     has_durable_payload = bool(
         extracted.get("contains_new_fact")
+        or avail_state_change
         or (not is_inquiry and (extracted.get("remove_entities") or extracted.get("attribute") or extracted.get("valid_until")))
     )
     is_read_only_query = is_inquiry and not has_durable_payload

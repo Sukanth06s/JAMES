@@ -113,8 +113,10 @@ Entities:
 - Do not infer entities.
 
 Remove_entities:
-- Entities explicitly removed, replaced, or dropped from a project or team
-  (for example, "remove Vijay and add Sid" -> ["Vijay"]). Return [] if none.
+- Entities explicitly and PERMANENTLY removed, replaced, or dropped from a project or team
+  (for example, "remove Vijay and add Sid" -> ["Vijay"]). Do NOT include someone for
+  temporary unavailability ("out of station", "on leave", "busy this week", "for a while",
+  "as of now"). Return [] if none.
 
 Intent:
 - The primary activity explicitly being performed by the user.
