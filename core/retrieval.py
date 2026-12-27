@@ -168,15 +168,79 @@ def has_conflicting_entities(
 
 
 # Tokenizes a collection of strings into non-generic lowercase canonical tokens.
+# When include_folded=True, also adds space/hyphen-folded forms for multi-word
+# phrases (len >= 6) so "Sri Charan" matches "Sricharan".
 def _specific_tokens(
     items: Optional[Iterable[Any]],
     aliases: Optional[Dict[str, str]] = None,
+    include_folded: bool = False,
 ) -> Set[str]:
     table = aliases if aliases is not None else get_active_aliases()
     out: Set[str] = set()
     for item in clean_str_list(items):
         out.update(tokenize(item, aliases=table))
+        if include_folded:
+            parts = [p for p in re.findall(r"[a-zA-Z0-9]+", item.lower()) if len(p) > 1 and not p.isdigit()]
+            if len(parts) >= 2:
+                folded = "".join(parts)
+                if len(folded) >= 6:
+                    out.add(canonicalize_term(folded, table))
     return out - _GENERIC_ENTITY_TOKENS
+
+
+# Returns True when two strings are within Damerau-Levenshtein distance 1
+# (single insertion, deletion, substitution, or adjacent transposition).
+# Restricted strictly to tokens of length >= 6 with the same starting character
+# so short names/acronyms (e.g. ROS/RAM, Sid/Sri) and common rhymes never false-match.
+def _is_fuzzy_anchor_match(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if la < 6 or lb < 6 or abs(la - lb) > 1 or a[0] != b[0]:
+        return False
+    # Equal length: 1 substitution OR 1 adjacent transposition
+    if la == lb:
+        diffs = [i for i in range(la) if a[i] != b[i]]
+        if len(diffs) == 1:
+            return True
+        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+            i, j = diffs
+            return a[i] == b[j] and a[j] == b[i]
+        return False
+    # Length differs by 1: 1 insertion/deletion
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    skipped = False
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            j += 1
+        else:
+            return False
+    return True
+
+
+# Returns canonical target tokens from `tgt` that match any token in `src`
+# exactly or via conservative typo tolerance (_is_fuzzy_anchor_match).
+def _anchor_overlap(src: Set[str], tgt: Set[str]) -> Set[str]:
+    exact = src & tgt
+    if not src or not tgt:
+        return exact
+    matched = set(exact)
+    rem_src = src - exact
+    rem_tgt = tgt - exact
+    for s in rem_src:
+        if len(s) < 6:
+            continue
+        for t in rem_tgt:
+            if _is_fuzzy_anchor_match(s, t):
+                matched.add(t)
+    return matched
 
 
 # Counts in how many distinct candidates/episodes each specific token appears
@@ -198,8 +262,9 @@ def compute_token_doc_freq(
 
 # Finds specific (non-generic) tokens shared across topics and entities/participants.
 # Highlights cross-field matches where a project name lands in `topics` on one side
-# and `entities`/`participants` on the other (e.g. "eyantra" or "drone"), preventing
-# LLM slot drift from hiding strong identity links.
+# and `entities`/`participants` on the other (e.g. "eyantra" or "drone"), and tolerates
+# multi-word name spacing ("Sri Charan" <-> "Sricharan") and 1-edit/transposition typos
+# on longer tokens (len >= 6, e.g. "eynatra" <-> "eyantra").
 def find_shared_anchor_tokens(
     obs_topics: Optional[Iterable[Any]],
     obs_entities: Optional[Iterable[Any]],
@@ -208,16 +273,21 @@ def find_shared_anchor_tokens(
     aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, List[str]]:
     table = aliases if aliases is not None else get_active_aliases()
-    obs_t = _specific_tokens(obs_topics, aliases=table)
-    obs_e = _specific_tokens(obs_entities, aliases=table)
-    tgt_t = _specific_tokens(target_topics, aliases=table)
-    tgt_e = _specific_tokens(target_entities, aliases=table)
+    obs_t = _specific_tokens(obs_topics, aliases=table, include_folded=True)
+    obs_e = _specific_tokens(obs_entities, aliases=table, include_folded=True)
+    tgt_t = _specific_tokens(target_topics, aliases=table, include_folded=True)
+    tgt_e = _specific_tokens(target_entities, aliases=table, include_folded=True)
+
+    cross = _anchor_overlap(obs_t, tgt_e) | _anchor_overlap(obs_e, tgt_t)
+    shared_topics = _anchor_overlap(obs_t, tgt_t)
+    shared_entities = _anchor_overlap(obs_e, tgt_e)
+    union_shared = _anchor_overlap(obs_t | obs_e, tgt_t | tgt_e)
 
     return {
-        "cross": sorted((obs_t & tgt_e) | (obs_e & tgt_t)),
-        "shared_topics": sorted(obs_t & tgt_t),
-        "shared_entities": sorted(obs_e & tgt_e),
-        "union": sorted((obs_t | obs_e) & (tgt_t | tgt_e)),
+        "cross": sorted(cross),
+        "shared_topics": sorted(shared_topics),
+        "shared_entities": sorted(shared_entities),
+        "union": sorted(union_shared),
     }
 
 

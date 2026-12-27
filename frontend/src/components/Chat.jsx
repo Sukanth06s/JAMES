@@ -650,22 +650,8 @@ function Chat({
 
 
             {pendingAmbiguity && (
-                <div
-                    className="ambiguity-banner"
-                    style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "12px",
-                        padding: "10px 14px",
-                        marginBottom: "10px",
-                        borderRadius: "8px",
-                        background: "#f8fafc",
-                        border: "1px solid #cbd5e1",
-                        fontSize: "0.9rem",
-                    }}
-                >
-                    <span>
+                <div className="ambiguity-banner" role="alert">
+                    <span className="ambiguity-text">
                         {pendingAmbiguity.episode ? (
                             <>
                                 Link this to existing episode{" "}
@@ -682,35 +668,20 @@ function Chat({
                             </>
                         )}
                     </span>
-                    <div style={{ display: "flex", gap: "8px", flexShrink: 0 }}>
+                    <div className="ambiguity-actions">
                         <button
                             type="button"
+                            className="ambiguity-btn ambiguity-btn-confirm"
                             onClick={() => handleAmbiguityDecision(true)}
                             disabled={confirming}
-                            style={{
-                                padding: "6px 12px",
-                                borderRadius: "6px",
-                                border: "none",
-                                background: "#059669",
-                                color: "#fff",
-                                fontWeight: 600,
-                                cursor: "pointer",
-                            }}
                         >
                             Yes, Link
                         </button>
                         <button
                             type="button"
+                            className="ambiguity-btn ambiguity-btn-separate"
                             onClick={() => handleAmbiguityDecision(false)}
                             disabled={confirming}
-                            style={{
-                                padding: "6px 12px",
-                                borderRadius: "6px",
-                                border: "1px solid #cbd5e1",
-                                background: "#fff",
-                                color: "#334155",
-                                cursor: "pointer",
-                            }}
                         >
                             No, Keep Separate
                         </button>
