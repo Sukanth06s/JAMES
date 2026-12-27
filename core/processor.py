@@ -277,6 +277,7 @@ def process_input(
     pre_extracted: dict | None = None,
     llm_provider: str = "groq",
     ollama_model: str = "",
+    gemini_model: str = "",
     include_response: bool = True,
     skip_ollama_gpu_check: bool = False,
     pre_retrieved: list | None = None,
@@ -432,7 +433,12 @@ def process_input(
     else:
         preset = _extractor.resolve_preset(model_tier)
         provider_clean = (llm_provider or "groq").strip().lower()
-        display_model = (ollama_model or preset["model"]) if provider_clean == "ollama" else preset["model"]
+        if provider_clean == "ollama":
+            display_model = ollama_model or _extractor.ollama_model
+        elif provider_clean == "gemini":
+            display_model = gemini_model or _extractor.gemini_model
+        else:
+            display_model = preset["model"]
         _log(f"[processor] Extracting signals with {provider_clean} ({display_model})...")
         t1 = time.perf_counter()
         extracted = _extractor.extract(
@@ -442,6 +448,7 @@ def process_input(
             model_tier=preset["tier"],
             llm_provider=provider_clean,
             ollama_model=ollama_model,
+            gemini_model=gemini_model,
             include_response=include_response,
             skip_gpu_check=skip_ollama_gpu_check,
         )
@@ -449,8 +456,16 @@ def process_input(
         receipt = extracted.pop("model_receipt", None) or {}
         model_info = _build_model_info(preset, receipt)
         model_info["provider"] = provider_clean
+        if provider_clean == "gemini":
+            model_info["label"] = "Gemini"
+            model_info["reasoning_level"] = "Flash-Lite" if "lite" in str(model_info["served_model"]).lower() else "Flash"
+            model_info["requested_model"] = receipt.get("requested_model") or display_model
+        elif provider_clean == "ollama":
+            model_info["label"] = "Ollama"
+            model_info["reasoning_level"] = "Local"
+            model_info["requested_model"] = receipt.get("requested_model") or display_model
         _log(
-            f"[processor] Groq receipt -> tier={model_info['tier']} | "
+            f"[processor] {provider_clean.capitalize()} receipt -> tier={model_info['tier']} | "
             f"served={model_info['served_model']} | id={model_info['completion_id']} | "
             f"tokens={model_info['total_tokens']} | verified={model_info['verified']}"
         )

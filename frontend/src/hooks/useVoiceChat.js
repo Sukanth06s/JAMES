@@ -7,6 +7,7 @@ export function useVoiceChat({
   modelTier,
   llmProvider = "groq",
   ollamaModel = "",
+  geminiModel = "",
   onTranscript,
   onResponse,
   onMemoryResult,
@@ -35,6 +36,7 @@ export function useVoiceChat({
   const modelTierRef = useRef(modelTier);
   const llmProviderRef = useRef(llmProvider);
   const ollamaModelRef = useRef(ollamaModel);
+  const geminiModelRef = useRef(geminiModel);
   const onTranscriptRef = useRef(onTranscript);
   const onResponseRef = useRef(onResponse);
   const onMemoryResultRef = useRef(onMemoryResult);
@@ -44,10 +46,11 @@ export function useVoiceChat({
     modelTierRef.current = modelTier;
     llmProviderRef.current = llmProvider;
     ollamaModelRef.current = ollamaModel;
+    geminiModelRef.current = geminiModel;
     onTranscriptRef.current = onTranscript;
     onResponseRef.current = onResponse;
     onMemoryResultRef.current = onMemoryResult;
-  }, [conversation, modelTier, llmProvider, ollamaModel, onTranscript, onResponse, onMemoryResult]);
+  }, [conversation, modelTier, llmProvider, ollamaModel, geminiModel, onTranscript, onResponse, onMemoryResult]);
 
   const notifyPlaybackEnded = useCallback((turnId) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -256,6 +259,7 @@ export function useVoiceChat({
               model_tier: modelTierRef.current,
               llm_provider: llmProviderRef.current,
               ollama_model: ollamaModelRef.current,
+              gemini_model: geminiModelRef.current,
             })
           );
         };
@@ -359,10 +363,11 @@ export function useVoiceChat({
           model_tier: modelTierRef.current,
           llm_provider: llmProviderRef.current,
           ollama_model: ollamaModelRef.current,
+          gemini_model: geminiModelRef.current,
         })
       );
     }
-  }, [conversation, modelTier, llmProvider, ollamaModel]);
+  }, [conversation, modelTier, llmProvider, ollamaModel, geminiModel]);
 
   useEffect(() => {
     return () => {

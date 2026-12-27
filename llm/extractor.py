@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import threading
+import time
 import httpx
 from .client import get_groq_client
 from .prompts import build_prompt
@@ -9,6 +11,110 @@ from groq import APIError
 
 USE_GROQ = 1
 OLLAMA_HOST = (os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_CACHE_LOCK = threading.Lock()
+_GEMINI_MODELS_CACHE: dict = {"ts": 0.0, "key_tag": "", "data": None}
+_GEMINI_CACHE_TTL_S = 300.0
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+
+
+def get_gemini_api_key() -> str:
+    """Return configured Google AI Studio API key from environment (never logged)."""
+    return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+
+
+def _sanitize_gemini_error(msg: str, api_key: str) -> str:
+    cleaned = str(msg or "")
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    return re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", cleaned)
+
+
+def _gemini_sort_key(model_id: str) -> tuple:
+    nums = tuple(int(n) for n in re.findall(r"\d+", model_id)[:3])
+    is_lite = "lite" in model_id
+    is_preview = "preview" in model_id or "exp" in model_id
+    return (nums, not is_preview, not is_lite, model_id)
+
+
+def list_gemini_models(force_refresh: bool = False) -> dict:
+    """Query Google AI Studio for live generateContent-capable Gemini Flash models."""
+    api_key = get_gemini_api_key()
+    if not api_key:
+        return {
+            "configured": False,
+            "models": [],
+            "default_model": DEFAULT_GEMINI_MODEL,
+            "error": "GEMINI_API_KEY is not set in .env.",
+        }
+
+    key_tag = f"{len(api_key)}:{api_key[-4:]}" if len(api_key) >= 4 else str(len(api_key))
+    now = time.time()
+    if not force_refresh:
+        with _GEMINI_CACHE_LOCK:
+            cached = _GEMINI_MODELS_CACHE.get("data")
+            if (
+                cached is not None
+                and _GEMINI_MODELS_CACHE.get("key_tag") == key_tag
+                and (now - float(_GEMINI_MODELS_CACHE.get("ts") or 0.0)) < _GEMINI_CACHE_TTL_S
+            ):
+                return cached
+
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            res = client.get(
+                f"{GEMINI_API_BASE}/models",
+                headers={"x-goog-api-key": api_key},
+                params={"pageSize": 100},
+            )
+            res.raise_for_status()
+            raw_models = res.json().get("models") or []
+    except Exception as exc:
+        return {
+            "configured": True,
+            "models": [
+                {"name": DEFAULT_GEMINI_MODEL, "display_name": "Gemini 3.5 Flash", "is_lite": False},
+                {"name": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash-Lite", "is_lite": True},
+            ],
+            "default_model": DEFAULT_GEMINI_MODEL,
+            "error": _sanitize_gemini_error(str(exc), api_key),
+        }
+
+    flash_models = []
+    for item in raw_models:
+        raw_name = str(item.get("name") or "")
+        model_id = raw_name.removeprefix("models/").strip()
+        methods = item.get("supportedGenerationMethods") or []
+        lower_id = model_id.lower()
+        if "generateContent" not in methods:
+            continue
+        if not lower_id.startswith("gemini-") or "flash" not in lower_id:
+            continue
+        if any(skip in lower_id for skip in ("image", "audio", "tts", "thinking", "embedding", "live")):
+            continue
+        # Hide shut-down legacy 1.x / 2.0 endpoints if newer Flash models are listed
+        if re.match(r"^gemini-(1\.|2\.0-)", lower_id):
+            continue
+        flash_models.append({
+            "name": model_id,
+            "display_name": str(item.get("displayName") or model_id),
+            "is_lite": "lite" in lower_id,
+            "description": str(item.get("description") or "")[:160],
+        })
+
+    flash_models.sort(key=lambda m: _gemini_sort_key(m["name"]), reverse=True)
+    default_model = flash_models[0]["name"] if flash_models else DEFAULT_GEMINI_MODEL
+    data = {
+        "configured": True,
+        "models": flash_models,
+        "default_model": default_model,
+        "error": None if flash_models else "No active Gemini Flash models returned for this API key.",
+    }
+    with _GEMINI_CACHE_LOCK:
+        _GEMINI_MODELS_CACHE["ts"] = now
+        _GEMINI_MODELS_CACHE["key_tag"] = key_tag
+        _GEMINI_MODELS_CACHE["data"] = data
+    return data
 
 
 def list_ollama_models() -> dict:
@@ -140,15 +246,15 @@ MODEL_PRESETS = {
         "reasoning_level": "Low",
         "model": "openai/gpt-oss-20b",
         "reasoning_effort": "low",
-        "description": "Fastest response (20B, low reasoning)",
+        "description": "Fastest response (20B GPT-OSS, low reasoning)",
     },
     "balanced": {
         "tier": "balanced",
-        "label": "Balanced",
+        "label": "Qwen",
         "reasoning_level": "Medium",
-        "model": "openai/gpt-oss-20b",
+        "model": "qwen/qwen3.8-27b",
         "reasoning_effort": "medium",
-        "description": "Balanced speed & extraction depth (20B, medium reasoning)",
+        "description": "Fresher 2025 knowledge & extraction (27B Qwen3.8)",
     },
     "deep": {
         "tier": "deep",
@@ -247,10 +353,11 @@ def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
 
 
 class Extractor:
-    # Initializes the Extractor with default model names for Groq and local Ollama backends.
-    def __init__(self, groq_model="openai/gpt-oss-20b", ollama_model="qwen3:8b"):
+    # Initializes the Extractor with default model names for Groq, Gemini, and local Ollama backends.
+    def __init__(self, groq_model="openai/gpt-oss-20b", ollama_model="qwen3:8b", gemini_model=DEFAULT_GEMINI_MODEL):
         self.groq_model = groq_model
         self.ollama_model = ollama_model
+        self.gemini_model = gemini_model
 
     # Resolves a requested tier ("fast", "balanced", "deep") to its model config.
     def resolve_preset(self, model_tier: str = "balanced") -> dict:
@@ -355,7 +462,76 @@ class Extractor:
         }
         return content, receipt
 
-    # Sends the built prompt to the configured LLM (Groq or local Ollama) to extract topics, entities,
+    def _call_gemini(
+        self,
+        prompt: str,
+        model_name: str,
+        max_tokens: int = 1024,
+    ) -> tuple[str, dict]:
+        api_key = get_gemini_api_key()
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is not set in .env.")
+
+        model_id = (model_name or self.gemini_model or DEFAULT_GEMINI_MODEL).removeprefix("models/").strip()
+        url = f"{GEMINI_API_BASE}/models/{model_id}:generateContent"
+        headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0,
+                "maxOutputTokens": max_tokens,
+                "responseMimeType": "application/json",
+            },
+        }
+        fallback_used = False
+        try:
+            with httpx.Client(timeout=45.0) as client:
+                res = client.post(url, headers=headers, json=body)
+                if res.status_code == 400:
+                    # Retry once without responseMimeType for models rejecting strict JSON mode
+                    fallback_used = True
+                    body_fb = {
+                        "contents": body["contents"],
+                        "generationConfig": {
+                            "temperature": 0,
+                            "maxOutputTokens": max_tokens,
+                        },
+                    }
+                    res = client.post(url, headers=headers, json=body_fb)
+                if res.status_code == 429:
+                    raise RuntimeError("Gemini rate limit reached (free tier quota).")
+                res.raise_for_status()
+                data = res.json()
+        except httpx.HTTPError as exc:
+            raise RuntimeError(_sanitize_gemini_error(str(exc), api_key)) from exc
+
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        content = "".join(
+            str(p.get("text") or "") for p in parts if isinstance(p, dict) and not p.get("thought")
+        )
+        usage = data.get("usageMetadata") or {}
+        prompt_tokens = usage.get("promptTokenCount")
+        completion_tokens = usage.get("candidatesTokenCount")
+        total_tokens = usage.get("totalTokenCount")
+        served_model = data.get("modelVersion") or model_id
+        receipt = {
+            "provider": "gemini",
+            "requested_model": model_id,
+            "served_model": served_model,
+            "completion_id": data.get("responseId"),
+            "system_fingerprint": "google-ai-studio",
+            "reasoning_effort": "flash-lite" if "lite" in model_id.lower() else "flash",
+            "fallback_used": fallback_used,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "verified": bool(served_model),
+            "error": None,
+        }
+        return content, receipt
+
+    # Sends the built prompt to the configured LLM (Groq, Gemini, or local Ollama) to extract topics, entities,
     # remove_entities, intent, attribute, valid_until, eligible, contains_new_fact, summary, takeaway,
     # and optional response, with JSON repair + single retry on malformed output.
     def extract(
@@ -366,6 +542,7 @@ class Extractor:
         model_tier: str = "balanced",
         llm_provider: str = "groq",
         ollama_model: str = "",
+        gemini_model: str = "",
         include_response: bool = True,
         skip_gpu_check: bool = False,
     ):
@@ -377,12 +554,15 @@ class Extractor:
         )
         provider = (llm_provider or "groq").strip().lower()
         preset = self.resolve_preset(model_tier)
-        selected_model = (
-            (ollama_model or self.ollama_model).strip()
-            if provider == "ollama"
-            else (preset["model"] if model_tier in MODEL_PRESETS else self.groq_model)
-        )
-        reasoning_effort = "local" if provider == "ollama" else preset.get("reasoning_effort")
+        if provider == "ollama":
+            selected_model = (ollama_model or self.ollama_model).strip()
+            reasoning_effort = "local"
+        elif provider == "gemini":
+            selected_model = (gemini_model or self.gemini_model or DEFAULT_GEMINI_MODEL).strip()
+            reasoning_effort = "flash-lite" if "lite" in selected_model.lower() else "flash"
+        else:
+            selected_model = preset["model"] if model_tier in MODEL_PRESETS else self.groq_model
+            reasoning_effort = preset.get("reasoning_effort")
         receipt = {
             "provider": provider,
             "requested_model": selected_model,
@@ -401,6 +581,12 @@ class Extractor:
         def _invoke(p: str) -> tuple[str, dict]:
             if provider == "ollama":
                 return self._call_ollama(p, selected_model, skip_gpu_check=skip_gpu_check)
+            if provider == "gemini":
+                return self._call_gemini(
+                    p,
+                    selected_model,
+                    max_tokens=1024 if include_response else 512,
+                )
             if USE_GROQ == 1:
                 return self._call_groq(
                     p,

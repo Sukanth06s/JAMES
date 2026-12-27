@@ -5,7 +5,8 @@ export async function sendMessage(
     conversation = [],
     modelTier = "balanced",
     llmProvider = "groq",
-    ollamaModel = ""
+    ollamaModel = "",
+    geminiModel = ""
 ){
     const response=await fetch(`${API_BASE_URL}/chat`,{
         method:"POST",
@@ -18,6 +19,7 @@ export async function sendMessage(
             model_tier: modelTier,
             llm_provider: llmProvider,
             ollama_model: ollamaModel,
+            gemini_model: geminiModel,
         }),
     });
     if(!response.ok)
@@ -32,6 +34,15 @@ export async function getOllamaModels() {
     const response = await fetch(`${API_BASE_URL}/ollama/models`);
     if (!response.ok) {
         throw new Error(`Failed to query Ollama models: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function getGeminiModels(refresh = false) {
+    const url = refresh ? `${API_BASE_URL}/gemini/models?refresh=true` : `${API_BASE_URL}/gemini/models`;
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`Failed to query Gemini models: ${response.status}`);
     }
     return response.json();
 }

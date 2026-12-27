@@ -58,9 +58,13 @@ from core.embeddings import (
 )
 from llm.client import get_groq_client
 from llm.extractor import (
+    DEFAULT_GEMINI_MODEL,
+    GEMINI_API_BASE,
     MODEL_PRESETS,
     OLLAMA_HOST,
+    get_gemini_api_key,
     is_ollama_model_loaded_in_gpu,
+    list_gemini_models,
     list_ollama_models,
     load_ollama_model_to_gpu,
 )
@@ -113,6 +117,7 @@ class ChatRequest(BaseModel):
     model_tier: str = "fast"
     llm_provider: str = "groq"
     ollama_model: str = ""
+    gemini_model: str = ""
 
 
 class LoadOllamaRequest(BaseModel):
@@ -141,6 +146,11 @@ def get_ollama_models():
     return list_ollama_models()
 
 
+@app.get("/gemini/models")
+def get_gemini_models(refresh: bool = False):
+    return list_gemini_models(force_refresh=refresh)
+
+
 @app.post("/ollama/load")
 def load_ollama_model_endpoint(request: LoadOllamaRequest):
     try:
@@ -166,12 +176,18 @@ def chat(request: ChatRequest):
                 status_code=400,
                 detail=info.get("error") or "Select and load an Ollama model into GPU first.",
             )
+    elif provider == "gemini" and not get_gemini_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="GEMINI_API_KEY is not set in .env. Add a free Google AI Studio key to use Gemini Flash.",
+        )
     result = process_input(
         request.message,
         conversation=request.conversation,
         model_tier=request.model_tier,
         llm_provider=provider,
         ollama_model=request.ollama_model,
+        gemini_model=request.gemini_model,
         skip_ollama_gpu_check=(provider == "ollama"),
     )
     return result
@@ -453,6 +469,7 @@ class VoiceSession:
         self.model_tier: str = "fast"
         self.llm_provider: str = "groq"
         self.ollama_model: str = ""
+        self.gemini_model: str = ""
         self.current_spoken_text: str = ""
 
         self._turn_buffer: list[str] = []
@@ -655,6 +672,8 @@ class VoiceSession:
                     self.llm_provider = ev["llm_provider"].strip().lower() or "groq"
                 if isinstance(ev.get("ollama_model"), str):
                     self.ollama_model = ev["ollama_model"].strip()
+                if isinstance(ev.get("gemini_model"), str):
+                    self.gemini_model = ev["gemini_model"].strip()
                 req_mode = ev.get("mode")
                 if req_mode == "active":
                     await self._cancel_turn_tasks()
@@ -932,6 +951,43 @@ class VoiceSession:
                                     delta = (data.get("message") or {}).get("content")
                                     if delta:
                                         loop.call_soon_threadsafe(token_queue.put_nowait, delta)
+                    elif self.llm_provider == "gemini":
+                        api_key = get_gemini_api_key()
+                        if not api_key:
+                            raise RuntimeError("GEMINI_API_KEY is not set in .env.")
+                        g_model = (self.gemini_model or DEFAULT_GEMINI_MODEL).removeprefix("models/").strip()
+                        gem_contents = []
+                        for m in messages[1:]:
+                            role = "model" if m["role"] == "assistant" else "user"
+                            gem_contents.append({"role": role, "parts": [{"text": m["content"]}]})
+                        gem_body = {
+                            "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
+                            "contents": gem_contents,
+                            "generationConfig": {"temperature": 0.3},
+                        }
+                        with httpx.Client(timeout=45.0) as client:
+                            with client.stream(
+                                "POST",
+                                f"{GEMINI_API_BASE}/models/{g_model}:streamGenerateContent",
+                                params={"alt": "sse"},
+                                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                                json=gem_body,
+                            ) as resp:
+                                resp.raise_for_status()
+                                for line in resp.iter_lines():
+                                    if cancel_event.is_set():
+                                        break
+                                    if not line or not line.startswith("data:"):
+                                        continue
+                                    payload = line[5:].strip()
+                                    if not payload:
+                                        continue
+                                    chunk = json.loads(payload)
+                                    cands = chunk.get("candidates") or []
+                                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                                    for p in parts:
+                                        if isinstance(p, dict) and not p.get("thought") and p.get("text"):
+                                            loop.call_soon_threadsafe(token_queue.put_nowait, str(p["text"]))
                     else:
                         gclient = get_groq_client()
                         groq_kwargs = {
@@ -1017,6 +1073,7 @@ class VoiceSession:
                             model_tier=self.model_tier,
                             llm_provider=self.llm_provider,
                             ollama_model=self.ollama_model,
+                            gemini_model=self.gemini_model,
                             include_response=False,
                             skip_ollama_gpu_check=(self.llm_provider == "ollama"),
                             pre_retrieved=retrieved,

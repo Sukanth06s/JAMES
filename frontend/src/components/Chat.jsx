@@ -3,6 +3,7 @@ import {
     sendMessage,
     confirmEpisodeMatch,
     getAvailableModels,
+    getGeminiModels,
     getOllamaModels,
     loadOllamaModel,
 } from "../services/api";
@@ -10,8 +11,8 @@ import FormattedMessage from "./FormattedMessage";
 import { useVoiceChat } from "../hooks/useVoiceChat";
 
 const DEFAULT_MODEL_TIERS = [
-    { tier: "fast", label: "Fast", reasoning_level: "Low", model: "openai/gpt-oss-20b", description: "Fastest response (20B, low reasoning)" },
-    { tier: "balanced", label: "Balanced", reasoning_level: "Medium", model: "openai/gpt-oss-20b", description: "Balanced speed & extraction depth (20B, medium reasoning)" },
+    { tier: "fast", label: "Fast", reasoning_level: "Low", model: "openai/gpt-oss-20b", description: "Fastest response (20B GPT-OSS, low reasoning)" },
+    { tier: "balanced", label: "Qwen", reasoning_level: "Medium", model: "qwen/qwen3.8-27b", description: "Fresher 2025 knowledge & extraction (27B Qwen3.8)" },
     { tier: "deep", label: "Deep", reasoning_level: "High", model: "qwen/qwen3.8-27b", description: "Deepest synthesis (27B Qwen3.8, high depth)" },
 ];
 
@@ -71,6 +72,14 @@ function Chat({
     const [selectedOllamaModel, setSelectedOllamaModel] = useState("");
     const [refreshingOllama, setRefreshingOllama] = useState(false);
     const [loadingOllama, setLoadingOllama] = useState(false);
+    const [geminiStatus, setGeminiStatus] = useState({
+        configured: false,
+        models: [],
+        default_model: "gemini-3.5-flash",
+        error: null,
+    });
+    const [selectedGeminiModel, setSelectedGeminiModel] = useState("");
+    const [refreshingGemini, setRefreshingGemini] = useState(false);
     const [pendingAmbiguity, setPendingAmbiguity] = useState(null);
     const [confirming, setConfirming] = useState(false);
     const messagesEndRef = useRef(null);
@@ -79,7 +88,33 @@ function Chat({
         (m) => m.name === selectedOllamaModel
     ) || null;
     const ollamaGpuReady = Boolean(selectedOllamaEntry?.gpu_loaded);
-    const canPrompt = llmProvider === "groq" || ollamaGpuReady;
+    const geminiReady = Boolean(geminiStatus.configured && selectedGeminiModel);
+    const canPrompt =
+        llmProvider === "groq" ||
+        (llmProvider === "gemini" && geminiReady) ||
+        (llmProvider === "ollama" && ollamaGpuReady);
+
+    const refreshGemini = useCallback(async (forceRefresh = false) => {
+        setRefreshingGemini(true);
+        try {
+            const data = await getGeminiModels(forceRefresh);
+            setGeminiStatus(data);
+            const models = data.models || [];
+            setSelectedGeminiModel((prev) => {
+                if (prev && models.some((m) => m.name === prev)) return prev;
+                return data.default_model || models[0]?.name || "";
+            });
+        } catch (err) {
+            setGeminiStatus({
+                configured: false,
+                models: [],
+                default_model: "gemini-3.5-flash",
+                error: err.message,
+            });
+        } finally {
+            setRefreshingGemini(false);
+        }
+    }, []);
 
     const refreshOllama = useCallback(async () => {
         setRefreshingOllama(true);
@@ -107,8 +142,10 @@ function Chat({
     useEffect(() => {
         if (llmProvider === "ollama") {
             refreshOllama();
+        } else if (llmProvider === "gemini") {
+            refreshGemini(false);
         }
-    }, [llmProvider, refreshOllama]);
+    }, [llmProvider, refreshOllama, refreshGemini]);
 
     async function handleLoadOllamaGpu() {
         if (!selectedOllamaModel || loadingOllama) return;
@@ -136,6 +173,7 @@ function Chat({
         modelTier,
         llmProvider,
         ollamaModel: selectedOllamaModel,
+        geminiModel: selectedGeminiModel,
         onTranscript: (spokenCommand) => {
             setConversation((previous) => [
                 ...previous,
@@ -210,7 +248,8 @@ function Chat({
                 apiConversation,
                 modelTier,
                 llmProvider,
-                selectedOllamaModel
+                selectedOllamaModel,
+                selectedGeminiModel
             );
 
             setConversation((previous)=>[
@@ -308,9 +347,18 @@ function Chat({
                             className={`provider-btn ${llmProvider === "groq" ? "active" : ""}`}
                             onClick={() => setLlmProvider("groq")}
                             disabled={loading}
-                            title="Online mode using Groq Cloud API"
+                            title="Online mode using Groq Cloud API (GPT-OSS 20B & Qwen 3.8 27B)"
                         >
-                            Online (Groq)
+                            Groq
+                        </button>
+                        <button
+                            type="button"
+                            className={`provider-btn ${llmProvider === "gemini" ? "active" : ""}`}
+                            onClick={() => setLlmProvider("gemini")}
+                            disabled={loading}
+                            title="Online mode using Google AI Studio free tier (Gemini Flash)"
+                        >
+                            Gemini
                         </button>
                         <button
                             type="button"
@@ -319,7 +367,7 @@ function Chat({
                             disabled={loading}
                             title="Full offline mode using local Ollama GPU models"
                         >
-                            Offline (Ollama)
+                            Ollama
                         </button>
                     </div>
 
@@ -348,7 +396,9 @@ function Chat({
                         disabled={loading || !canPrompt}
                         title={
                             !canPrompt
-                                ? "Load a local Ollama model into GPU first"
+                                ? llmProvider === "gemini"
+                                    ? "Add GEMINI_API_KEY to .env first"
+                                    : "Load a local Ollama model into GPU first"
                                 : voiceActive
                                 ? "Turn off JAMES speech recognition"
                                 : "Turn on JAMES speech recognition (say 'Hey JAMES' to speak)"
@@ -372,6 +422,48 @@ function Chat({
                     </div>
                 </div>
             </div>
+
+            {llmProvider === "gemini" && (
+                <div className="ollama-bar">
+                    <div className="ollama-bar-left">
+                        <span className="ollama-label">Gemini Model:</span>
+                        <select
+                            className="ollama-select"
+                            value={selectedGeminiModel}
+                            onChange={(e) => setSelectedGeminiModel(e.target.value)}
+                            disabled={!geminiStatus.configured || (geminiStatus.models || []).length === 0 || refreshingGemini}
+                        >
+                            {!geminiStatus.configured ? (
+                                <option value="">Add GEMINI_API_KEY to .env</option>
+                            ) : (geminiStatus.models || []).length === 0 ? (
+                                <option value="">No Flash models available</option>
+                            ) : (
+                                (geminiStatus.models || []).map((m) => (
+                                    <option key={m.name} value={m.name}>
+                                        {m.display_name || m.name} ({m.name})
+                                    </option>
+                                ))
+                            )}
+                        </select>
+                        <button
+                            type="button"
+                            className="ollama-refresh-btn"
+                            onClick={() => refreshGemini(true)}
+                            disabled={refreshingGemini}
+                            title="Refresh live Gemini Flash models from your Google AI Studio key"
+                        >
+                            {refreshingGemini ? "..." : "Refresh"}
+                        </button>
+                    </div>
+                    <span className={`gpu-status-pill ${geminiReady ? "ready" : "not-ready"}`}>
+                        {geminiReady
+                            ? "Ready · Free Tier (avoid secrets)"
+                            : geminiStatus.error
+                            ? geminiStatus.error
+                            : "GEMINI_API_KEY missing — prompting locked"}
+                    </span>
+                </div>
+            )}
 
             {llmProvider === "ollama" && (
                 <div className="ollama-bar">
@@ -659,6 +751,8 @@ function Chat({
                     placeholder={
                         canPrompt
                             ? "Type a message..."
+                            : llmProvider === "gemini"
+                            ? "Add GEMINI_API_KEY to .env and click Refresh above..."
                             : "Load a local Ollama model into GPU above before prompting..."
                     }
                     rows={3}
@@ -669,7 +763,9 @@ function Chat({
 
                     <span className="input-hint">
                         {!canPrompt
-                            ? "Offline mode locked: select an Ollama model and click 'Load into GPU'."
+                            ? llmProvider === "gemini"
+                                ? "Gemini locked: set GEMINI_API_KEY in .env (free Google AI Studio key) and refresh."
+                                : "Offline mode locked: select an Ollama model and click 'Load into GPU'."
                             : voiceActive
                             ? voiceState === "wake_listening"
                                 ? "Voice: wake listening (say 'Hey James' or click mic)"
