@@ -11,6 +11,27 @@ Deterministic attribute inference and epistemic/uncertainty detection for Wave 1
 import re
 from typing import Iterable
 
+_TEMPORARY_ABSENCE_RE = re.compile(
+    r"\b(out of station|out of town|not in town|away for|on leave|on vacation|traveling|travelling|temporarily|for a while|for now|as of now|unavailable|won'?t be available|can'?t (really )?help.*(as of now|for now|right now|this week|for a while))\b",
+    re.IGNORECASE,
+)
+
+_PERMANENT_REMOVAL_RE = re.compile(
+    r"\b(removed?|kick(?:ed)? out|dropped?|quit|resigned|left the team|no longer (?:on|part of) the team|replaced)\b",
+    re.IGNORECASE,
+)
+
+_AVAILABILITY_RETURN_RE = re.compile(
+    r"\b(?:is|are|was|came|got)\s+back\b|\bback in town\b|\bback from\b|\bhas returned\b|\bavailable again\b|\bfree again\b|\brejoined\b|\bready to help\b",
+    re.IGNORECASE,
+)
+
+# Short-question guard so "is sid back?" doesn't get misclassified as declarative return
+_QUESTION_AVAIL_RE = re.compile(
+    r"^\s*(?:is|are|was|has|have|did|when|where|why|how)\b.*\b(?:back|returned|out of station|out of town|available)\b",
+    re.IGNORECASE,
+)
+
 _ATTRIBUTE_PATTERNS: list[tuple[str, re.Pattern]] = [
     (
         "deadline",
@@ -23,6 +44,13 @@ _ATTRIBUTE_PATTERNS: list[tuple[str, re.Pattern]] = [
         "budget",
         re.compile(
             r"\b(budget|cost|price|pricing|spend|funding|salary|compensation|fee|hourly rate|day rate|billing rate|pay rate)\b|[$€₹£]\s?\d+",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "availability",
+        re.compile(
+            r"\b(out of station|out of town|not in town|on leave|on vacation|unavailable|available again|back in town|came back|is back|has returned|rejoined)\b",
             re.IGNORECASE,
         ),
     ),
@@ -76,6 +104,27 @@ _UNCERTAIN_CUE_RE = re.compile(
 )
 
 
+def is_temporary_absence(text: str | None) -> bool:
+    """Return True when text describes temporary unavailability rather than permanent removal."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    return bool(_TEMPORARY_ABSENCE_RE.search(clean) and not _PERMANENT_REMOVAL_RE.search(clean))
+
+
+def is_availability_return(text: str | None) -> bool:
+    """Return True when text declaratively states someone is back / available again."""
+    clean = (text or "").strip()
+    if not clean or _QUESTION_AVAIL_RE.search(clean):
+        return False
+    return bool(_AVAILABILITY_RETURN_RE.search(clean))
+
+
+def has_availability_state_change(text: str | None) -> bool:
+    """Return True for declarative absence or return updates embedded in mixed messages."""
+    return is_temporary_absence(text) or is_availability_return(text)
+
+
 def infer_observation_attribute(
     text: str | None = "",
     topics: Iterable[str] | None = None,
@@ -86,6 +135,10 @@ def infer_observation_attribute(
 ) -> str:
     """Return explicit attribute if set, otherwise infer a normalized attribute key."""
     explicit = (explicit_attribute or "").strip().lower()
+    if is_temporary_absence(text) and explicit in {"", "team"}:
+        return "availability"
+    if is_availability_return(text) and explicit in {"", "team", "tasks"}:
+        return "availability"
     if explicit:
         return explicit
 

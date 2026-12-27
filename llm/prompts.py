@@ -104,20 +104,20 @@ Output a single valid JSON object ONLY (no markdown fences, no commentary outsid
 Field Rules:
 - topics: 1 to 5 concise lowercase reusable domain/project tags explicitly supported by the message (e.g. ["robotics", "motor control"]).
 - entities: Explicitly named people, projects, organizations, tools, technologies, or places. Do NOT extract generic roles ("friend", "teammate", "user").
-- remove_entities: Entities explicitly removed, replaced, or departing from a project/team (e.g. "Suraj left and Vijay joined" -> ["Suraj"]). Otherwise [].
+- remove_entities: Entities explicitly and PERMANENTLY removed, departing, or replaced from a project/team (e.g. "Suraj left the team and Vijay joined" -> ["Suraj"]). Do NOT put someone in remove_entities for temporary unavailability ("out of station", "on leave", "busy this week", "for a while", "as of now"). Otherwise [].
 - intent: Single lowercase word: "statement", "fact", "preference", "goal", "decision", "update", "learning", "building", "debugging", "planning", "researching", "testing", "inquiring", or "" if filler/greeting.
-- attribute: Short lowercase key if this states/updates a specific replaceable attribute ("deadline", "budget", "team", "stack", "role", "location", "status", "schedule", "preference", "goal", "decision"); otherwise "".
+- attribute: Short lowercase key if this states/updates a specific replaceable attribute ("deadline", "budget", "team", "availability", "stack", "role", "location", "status", "schedule", "preference", "goal", "decision"); otherwise "". Use "availability" (never "team") when someone is temporarily away or back again.
 - valid_until: ISO date "YYYY-MM-DD" ONLY if the user specifies an expiration/temporary window; otherwise null.
 - eligible: Set false ONLY for hedged/uncertain speculation ("maybe", "not sure", "might"); otherwise true.
-- contains_new_fact: Set true if a question/request ALSO reveals a new durable fact, project, teammate, tool, deadline, or preference that should be saved (e.g. "Can you help me debug my SkyBridge drone with Maya?" -> intent="inquiring", contains_new_fact=true).
-- stable_fact: Optional concise atomic third-person/user fact ONLY when this states, updates, or reverses a durable preference, goal, decision, role, location, or standing constraint (e.g. "User prefers PostgreSQL over MySQL for backend services."); otherwise "".
-- stable_action: One of "add", "update", "delete", or "none" describing how stable_fact applies to durable user memory ("delete" when user stops using/reverses a preference; "none" if no durable user fact).
+- contains_new_fact: Set true if a question/request ALSO reveals a new fact, state change, return/absence, project, teammate, tool, deadline, or preference that should be saved (e.g. "Can you help me debug my SkyBridge drone with Maya?" -> intent="inquiring", contains_new_fact=true; "Sid is back in town, can you help assign him tasks?" -> contains_new_fact=true).
+- stable_fact: Optional concise atomic third-person/user fact ONLY when this states, updates, or reverses a durable preference, goal, decision, role, location, or standing constraint (e.g. "User prefers PostgreSQL over MySQL for backend services."); otherwise "". Avoid saving short temporary unavailability as a permanent fact.
+- stable_action: One of "add", "update", "delete", or "none" describing how stable_fact applies to durable user memory ("delete" when user stops using/reverses a preference or an unavailable teammate returns; "none" if no durable user fact).
 - summary: Concise one-sentence factual summary grounded strictly in the current chat.
 - takeaway: Actionable conclusion, decision, or recommendation worth recalling later ("" if none).
 {response_rules}
 Filtering Rules:
 - For pure greetings, farewells, filler, or acknowledgements with no new information in context, return empty topics/entities/intent/summary/takeaway and contains_new_fact=false.
-- Resolve short replies ("yes", "okay", "that one") and pronouns ("it", "he", "she") using <conversation> and <retrieved_memory> without inventing facts.
+- Resolve short replies ("yes", "okay", "that one"), pronouns ("it", "he", "she"), and nicknames ("Sid") to the canonical name in <conversation> or <retrieved_memory> (e.g. "Sidhdharth") without inventing facts.
 - Do not infer personality, emotions, or unstated goals. Prefer missing info over hallucinated info.
 - Keep all JSON strings properly escaped (escape double quotes and newlines).
 

@@ -317,6 +317,53 @@ export async function moveObservationToEpisode(obsId, targetEpisodeId) {
     return response.json();
 }
 
+export async function moveObservationToGroup(obsId, targetId) {
+    const response = await fetch(`${API_BASE_URL}/graph/move-observation`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            obs_id: obsId,
+            target_id: targetId,
+        }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to move note: ${response.status}`);
+    }
+    return data;
+}
+
+export async function mergeGroups(sourceId, targetId) {
+    const response = await fetch(`${API_BASE_URL}/graph/merge-groups`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            source_id: sourceId,
+            target_id: targetId,
+        }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to merge groups: ${response.status}`);
+    }
+    return data;
+}
+
+export async function promoteCandidate(candidateId) {
+    const response = await fetch(`${API_BASE_URL}/candidates/${encodeURIComponent(candidateId)}/promote`, {
+        method: "POST",
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to promote waiting group: ${response.status}`);
+    }
+    return data;
+}
+
 export async function deleteCandidate(candidateId, deleteObservations = false) {
     const response = await fetch(
         `${API_BASE_URL}/candidates/${encodeURIComponent(candidateId)}?delete_observations=${deleteObservations ? "true" : "false"}`,

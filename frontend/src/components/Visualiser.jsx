@@ -4,11 +4,12 @@ import {
     getObservationImpact,
     deleteObservation,
     detachObservation,
-    moveObservationToEpisode,
+    moveObservationToGroup,
+    mergeGroups,
+    promoteCandidate,
     deleteCandidate,
     deleteEpisode,
     deleteStableMemory,
-    mergeEpisodes,
     pinStableMemory,
     sendMessage,
 } from "../services/api";
@@ -290,6 +291,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
     const [selected, setSelected] = useState(null); // { kind: "node"|"edge", id: string }
     const [hoverInfo, setHoverInfo] = useState(null); // { x, y, title, body, health }
     const [dropTargetId, setDropTargetId] = useState(null);
+    const [dropActionLabel, setDropActionLabel] = useState("");
 
     const [reviewMode, setReviewMode] = useState(false);
     const [reviewIndex, setReviewIndex] = useState(0);
@@ -406,6 +408,16 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
     const episodeOptions = useMemo(
         () => (graph?.nodes || []).filter((n) => n.type === "episode"),
         [graph]
+    );
+
+    const candidateOptions = useMemo(
+        () => (graph?.nodes || []).filter((n) => n.type === "candidate"),
+        [graph]
+    );
+
+    const groupOptions = useMemo(
+        () => [...episodeOptions, ...candidateOptions],
+        [episodeOptions, candidateOptions]
     );
 
     const layout = useMemo(
@@ -598,7 +610,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         const d = dragRef.current;
         if (!d) return;
         const dist = Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY);
-        if (dist > 4) d.moved = true;
+        if (dist > 7) d.moved = true;
 
         if (d.mode === "pan") {
             setCamera((cam) => ({
@@ -614,18 +626,29 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                 ...prev,
                 [d.node.id]: { x: nx, y: ny },
             }));
-            if (d.node.type === "observation") {
+            if (d.node.type === "observation" || d.node.type === "episode" || d.node.type === "candidate") {
                 let hit = null;
-                for (const ep of episodeOptions) {
-                    if (ep.id === d.node.parent_id) continue;
-                    const epPos = layout.positions[ep.id];
-                    if (!epPos) continue;
-                    if (Math.hypot(nx - epPos.x, ny - epPos.y) <= (ep.size || 32) + 24) {
-                        hit = ep.id;
-                        break;
+                let bestDist = Infinity;
+                for (const grp of groupOptions) {
+                    if (grp.id === d.node.id) continue;
+                    if (d.node.type === "observation" && grp.id === d.node.parent_id) continue;
+                    const gPos = layout.positions[grp.id];
+                    if (!gPos) continue;
+                    const distToGrp = Math.hypot(nx - gPos.x, ny - gPos.y);
+                    const hitRadius = (grp.size || 30) + 42;
+                    if (distToGrp <= hitRadius && distToGrp < bestDist) {
+                        bestDist = distToGrp;
+                        hit = grp.id;
                     }
                 }
                 setDropTargetId(hit);
+                setDropActionLabel(
+                    hit
+                        ? d.node.type === "observation"
+                            ? "Drop to move"
+                            : "Drop to join"
+                        : ""
+                );
             }
         }
     };
@@ -666,11 +689,13 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                 return;
             }
 
-            // Dropped observation onto another Episode bubble -> move it!
+            // Dropped observation onto ANY Episode or Waiting Group -> move it!
             if (d.node.type === "observation" && dropTargetId) {
-                const targetEp = nodeMap[dropTargetId];
+                const targetGrp = nodeMap[dropTargetId];
                 const obsId = d.node.id;
+                const targetId = dropTargetId;
                 setDropTargetId(null);
+                setDropActionLabel("");
                 setCustomPos((prev) => {
                     const copy = { ...prev };
                     delete copy[obsId];
@@ -678,13 +703,43 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                 });
                 try {
                     setBusy(true);
-                    await moveObservationToEpisode(obsId, dropTargetId);
-                    flashNotice(`Moved note to "${targetEp?.short_label || dropTargetId}".`);
-                    setExpandedIds((prev) => {
-                        const next = new Set(prev);
-                        next.add(dropTargetId);
-                        return next;
-                    });
+                    const res = await moveObservationToGroup(obsId, targetId);
+                    const finalId = res.target_id || targetId;
+                    flashNotice(
+                        res.promoted
+                            ? `Moved note & promoted to Episode "${res.target?.title || finalId}"!`
+                            : `Moved note to "${targetGrp?.short_label || finalId}".`
+                    );
+                    setExpandedIds((prev) => new Set(prev).add(finalId));
+                    await loadGraph();
+                } catch (err) {
+                    setError(err.message);
+                } finally {
+                    setBusy(false);
+                }
+            } else if ((d.node.type === "episode" || d.node.type === "candidate") && dropTargetId) {
+                // Dropped Episode or Waiting Group onto another -> merge them!
+                const srcId = d.node.id;
+                const targetId = dropTargetId;
+                const targetGrp = nodeMap[targetId];
+                setDropTargetId(null);
+                setDropActionLabel("");
+                setCustomPos((prev) => {
+                    const copy = { ...prev };
+                    delete copy[srcId];
+                    return copy;
+                });
+                try {
+                    setBusy(true);
+                    const res = await mergeGroups(srcId, targetId);
+                    const finalId = res.target_id || targetId;
+                    flashNotice(
+                        res.promoted
+                            ? `Joined groups & promoted to Episode "${res.target?.title || finalId}"!`
+                            : `Joined into "${targetGrp?.short_label || finalId}".`
+                    );
+                    setExpandedIds((prev) => new Set(prev).add(finalId));
+                    setSelected({ kind: "node", id: finalId });
                     await loadGraph();
                 } catch (err) {
                     setError(err.message);
@@ -693,6 +748,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                 }
             } else {
                 setDropTargetId(null);
+                setDropActionLabel("");
             }
         }
     };
@@ -752,14 +808,37 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         }
     };
 
-    const execMoveObs = async (obsId, targetEpId) => {
-        if (!targetEpId) return;
+    const execMoveObs = async (obsId, targetId) => {
+        if (!targetId) return;
         try {
             setBusy(true);
-            await moveObservationToEpisode(obsId, targetEpId);
-            setExpandedIds((prev) => new Set(prev).add(targetEpId));
+            const res = await moveObservationToGroup(obsId, targetId);
+            const finalId = res.target_id || targetId;
+            setExpandedIds((prev) => new Set(prev).add(finalId));
             setMoveTargetId("");
-            await refreshAfterAction(`Moved note to "${nodeMap[targetEpId]?.short_label || targetEpId}".`, true);
+            await refreshAfterAction(
+                res.promoted
+                    ? `Moved note & promoted to Episode "${res.target?.title || finalId}"!`
+                    : `Moved note to "${nodeMap[finalId]?.short_label || finalId}".`,
+                true
+            );
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execPromoteCandidate = async (candId) => {
+        try {
+            setBusy(true);
+            const res = await promoteCandidate(candId);
+            const epId = res.episode_id;
+            await refreshAfterAction(`Promoted to Episode "${res.episode?.title || epId}"!`);
+            if (epId) {
+                setExpandedIds((prev) => new Set(prev).add(epId));
+                setSelected({ kind: "node", id: epId });
+            }
         } catch (err) {
             setError(err.message);
         } finally {
@@ -795,14 +874,20 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         }
     };
 
-    const execMergeEpisode = async (sourceId, targetId) => {
-        if (!targetId) return;
+    const execMergeGroups = async (sourceId, targetId) => {
+        if (!targetId || sourceId === targetId) return;
         try {
             setBusy(true);
-            await mergeEpisodes(targetId, sourceId);
+            const res = await mergeGroups(sourceId, targetId);
+            const finalId = res.target_id || targetId;
             setMergeTargetId("");
-            await refreshAfterAction(`Merged into "${nodeMap[targetId]?.short_label || targetId}".`);
-            setSelected({ kind: "node", id: targetId });
+            await refreshAfterAction(
+                res.promoted
+                    ? `Joined groups & promoted to Episode "${res.target?.title || finalId}"!`
+                    : `Joined into "${res.target?.title || nodeMap[finalId]?.short_label || finalId}".`
+            );
+            setExpandedIds((prev) => new Set(prev).add(finalId));
+            setSelected({ kind: "node", id: finalId });
         } catch (err) {
             setError(err.message);
         } finally {
@@ -1345,7 +1430,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                         <g
                                             key={node.id}
                                             transform={`translate(${pos.x},${pos.y})`}
-                                            style={{ cursor: node.type === "observation" ? "grab" : "pointer", opacity }}
+                                            style={{ cursor: node.type === "stable" ? "pointer" : "grab", opacity }}
                                             onPointerDown={(ev) => handleNodePointerDown(ev, node)}
                                             onMouseEnter={(ev) =>
                                                 setHoverInfo({
@@ -1369,13 +1454,32 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                             onMouseLeave={() => setHoverInfo(null)}
                                         >
                                             {isDropTarget && (
-                                                <circle
-                                                    r={node.size + 12}
-                                                    fill="rgba(5,150,105,0.12)"
-                                                    stroke="#059669"
-                                                    strokeWidth="2.5"
-                                                    strokeDasharray="5 3"
-                                                />
+                                                <g pointerEvents="none">
+                                                    <circle
+                                                        r={node.size + 14}
+                                                        fill="rgba(5,150,105,0.16)"
+                                                        stroke="#10b981"
+                                                        strokeWidth="2.8"
+                                                        strokeDasharray="6 3"
+                                                    />
+                                                    <rect
+                                                        x="-48"
+                                                        y={-(node.size + 38)}
+                                                        width="96"
+                                                        height="20"
+                                                        rx="10"
+                                                        fill="#059669"
+                                                    />
+                                                    <text
+                                                        y={-(node.size + 24.5)}
+                                                        textAnchor="middle"
+                                                        fontSize="10"
+                                                        fontWeight="700"
+                                                        fill="#ffffff"
+                                                    >
+                                                        {dropActionLabel || "Drop here"}
+                                                    </text>
+                                                </g>
                                             )}
 
                                             {node.health === "conflict" && (
@@ -1517,7 +1621,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                         <div className="vis-inspector-empty">
                             <div className="empty-symbol">i</div>
                             <h3>Click any shape or line</h3>
-                            <p>Select an episode to expand its notes, click a link to see why two items connect, or drag a note dot onto another episode to move it.</p>
+                            <p>Click a group to expand its notes, join two groups, or move notes. You can also drag a note onto any episode or waiting group to move it, or drag one group onto another to join them.</p>
                             {flaggedItems.length > 0 && (
                                 <div className="vis-flagged-preview">
                                     <span className="card-label">NEEDS ATTENTION ({flaggedItems.length})</span>
@@ -1603,6 +1707,17 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     </div>
 
                                     <div className="vis-action-block">
+                                        {(selectedNode.related_observations?.length || 0) >= 3 && (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-primary"
+                                                disabled={busy}
+                                                onClick={() => execPromoteCandidate(selectedNode.id)}
+                                            >
+                                                Promote to Episode
+                                            </button>
+                                        )}
+
                                         <button
                                             type="button"
                                             className="vis-btn-secondary"
@@ -1642,33 +1757,46 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                         )}
                                     </div>
 
-                                    {episodeOptions.filter((e) => e.id !== selectedNode.id).length > 0 && (
-                                        <details className="vis-dev-details">
-                                            <summary>More actions (merge duplicate episodes)</summary>
-                                            <div className="vis-dev-body">
-                                                <div className="vis-inline-row">
-                                                    <select
-                                                        value={mergeTargetId}
-                                                        onChange={(e) => setMergeTargetId(e.target.value)}
-                                                    >
-                                                        <option value="">Merge into episode…</option>
-                                                        {episodeOptions
-                                                            .filter((e) => e.id !== selectedNode.id)
-                                                            .map((e) => (
-                                                                <option key={e.id} value={e.id}>{e.short_label}</option>
+                                    {groupOptions.filter((g) => g.id !== selectedNode.id).length > 0 && (
+                                        <div className="vis-merge-section">
+                                            <span className="card-label">JOIN WITH ANOTHER GROUP</span>
+                                            <div className="vis-inline-row">
+                                                <select
+                                                    value={mergeTargetId}
+                                                    onChange={(e) => setMergeTargetId(e.target.value)}
+                                                >
+                                                    <option value="">Choose episode or waiting group…</option>
+                                                    {episodeOptions.filter((e) => e.id !== selectedNode.id).length > 0 && (
+                                                        <optgroup label="Episodes">
+                                                            {episodeOptions
+                                                                .filter((e) => e.id !== selectedNode.id)
+                                                                .map((e) => (
+                                                                    <option key={e.id} value={e.id}>
+                                                                        {e.short_label} ({e.obs_count} notes)
+                                                                    </option>
+                                                                ))}
+                                                        </optgroup>
+                                                    )}
+                                                    {candidateOptions.length > 0 && (
+                                                        <optgroup label="Waiting Groups">
+                                                            {candidateOptions.map((c) => (
+                                                                <option key={c.id} value={c.id}>
+                                                                    {c.short_label} ({c.progress})
+                                                                </option>
                                                             ))}
-                                                    </select>
-                                                    <button
-                                                        type="button"
-                                                        className="vis-btn-primary"
-                                                        disabled={!mergeTargetId || busy}
-                                                        onClick={() => execMergeEpisode(selectedNode.id, mergeTargetId)}
-                                                    >
-                                                        Merge
-                                                    </button>
-                                                </div>
+                                                        </optgroup>
+                                                    )}
+                                                </select>
+                                                <button
+                                                    type="button"
+                                                    className="vis-btn-primary"
+                                                    disabled={!mergeTargetId || busy}
+                                                    onClick={() => execMergeGroups(selectedNode.id, mergeTargetId)}
+                                                >
+                                                    Join
+                                                </button>
                                             </div>
-                                        </details>
+                                        </div>
                                     )}
 
                                     {selectedNode.related_observations?.length > 0 && (
@@ -1677,11 +1805,43 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                             {selectedNode.related_observations.map((oid) => {
                                                 const on = nodeMap[oid];
                                                 if (!on) return null;
+                                                const otherGroups = groupOptions.filter((g) => g.id !== selectedNode.id);
                                                 return (
-                                                    <button key={oid} type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
-                                                        <span className="vis-lens-dot" style={{ background: HEALTH_META[on.health]?.color }} />
-                                                        <span className={on.status === "superseded" ? "vis-strike" : ""}>{on.label}</span>
-                                                    </button>
+                                                    <div key={oid} className="vis-mini-row-wrap">
+                                                        <button type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
+                                                            <span className="vis-lens-dot" style={{ background: HEALTH_META[on.health]?.color }} />
+                                                            <span className={on.status === "superseded" ? "vis-strike" : ""}>{on.label}</span>
+                                                        </button>
+                                                        <div className="vis-mini-actions">
+                                                            {otherGroups.length > 0 && (
+                                                                <select
+                                                                    className="vis-inline-move-select"
+                                                                    value=""
+                                                                    disabled={busy}
+                                                                    title="Move this note to another group"
+                                                                    onChange={(e) => {
+                                                                        if (e.target.value) execMoveObs(oid, e.target.value);
+                                                                    }}
+                                                                >
+                                                                    <option value="">Move…</option>
+                                                                    {otherGroups.map((g) => (
+                                                                        <option key={g.id} value={g.id}>
+                                                                            {g.short_label}
+                                                                        </option>
+                                                                    ))}
+                                                                </select>
+                                                            )}
+                                                            <button
+                                                                type="button"
+                                                                className="vis-mini-action-btn"
+                                                                disabled={busy}
+                                                                title="Unlink note from this episode"
+                                                                onClick={() => execDetachObs(oid)}
+                                                            >
+                                                                ×
+                                                            </button>
+                                                        </div>
+                                                    </div>
                                                 );
                                             })}
                                         </div>
@@ -1698,6 +1858,34 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     {selectedNode.summary && <p className="vis-quote">"{selectedNode.summary}"</p>}
 
                                     <div className="vis-action-block">
+                                        {(selectedNode.related_observations?.length || 0) >= 3 && (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-primary"
+                                                disabled={busy}
+                                                onClick={() => execPromoteCandidate(selectedNode.id)}
+                                            >
+                                                Promote to Episode
+                                            </button>
+                                        )}
+
+                                        <button
+                                            type="button"
+                                            className="vis-btn-secondary"
+                                            onClick={() =>
+                                                setExpandedIds((prev) => {
+                                                    const next = new Set(prev);
+                                                    if (next.has(selectedNode.id)) next.delete(selectedNode.id);
+                                                    else next.add(selectedNode.id);
+                                                    return next;
+                                                })
+                                            }
+                                        >
+                                            {effectiveExpanded.has(selectedNode.id)
+                                                ? "Collapse Notes"
+                                                : `Expand ${selectedNode.related_observations?.length || 0} Notes`}
+                                        </button>
+
                                         {confirmAction?.kind === "flush_cand" && confirmAction.targetId === selectedNode.id ? (
                                             <div className="vis-confirm-box">
                                                 <p>Flush waiting group <b>{selectedNode.short_label}</b>?</p>
@@ -1722,17 +1910,91 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                         )}
                                     </div>
 
+                                    {groupOptions.filter((g) => g.id !== selectedNode.id).length > 0 && (
+                                        <div className="vis-merge-section">
+                                            <span className="card-label">JOIN WITH ANOTHER GROUP</span>
+                                            <div className="vis-inline-row">
+                                                <select
+                                                    value={mergeTargetId}
+                                                    onChange={(e) => setMergeTargetId(e.target.value)}
+                                                >
+                                                    <option value="">Choose episode or waiting group…</option>
+                                                    {episodeOptions.length > 0 && (
+                                                        <optgroup label="Episodes">
+                                                            {episodeOptions.map((e) => (
+                                                                <option key={e.id} value={e.id}>
+                                                                    {e.short_label} ({e.obs_count} notes)
+                                                                </option>
+                                                            ))}
+                                                        </optgroup>
+                                                    )}
+                                                    {candidateOptions.filter((c) => c.id !== selectedNode.id).length > 0 && (
+                                                        <optgroup label="Waiting Groups">
+                                                            {candidateOptions
+                                                                .filter((c) => c.id !== selectedNode.id)
+                                                                .map((c) => (
+                                                                    <option key={c.id} value={c.id}>
+                                                                        {c.short_label} ({c.progress})
+                                                                    </option>
+                                                                ))}
+                                                        </optgroup>
+                                                    )}
+                                                </select>
+                                                <button
+                                                    type="button"
+                                                    className="vis-btn-primary"
+                                                    disabled={!mergeTargetId || busy}
+                                                    onClick={() => execMergeGroups(selectedNode.id, mergeTargetId)}
+                                                >
+                                                    Join
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+
                                     {selectedNode.related_observations?.length > 0 && (
                                         <div className="vis-sublist">
                                             <span className="card-label">NOTES INSIDE ({selectedNode.related_observations.length})</span>
                                             {selectedNode.related_observations.map((oid) => {
                                                 const on = nodeMap[oid];
                                                 if (!on) return null;
+                                                const otherGroups = groupOptions.filter((g) => g.id !== selectedNode.id);
                                                 return (
-                                                    <button key={oid} type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
-                                                        <span className="vis-lens-dot" style={{ background: HEALTH_META[on.health]?.color }} />
-                                                        <span>{on.label}</span>
-                                                    </button>
+                                                    <div key={oid} className="vis-mini-row-wrap">
+                                                        <button type="button" className="vis-mini-row" onClick={() => focusNode(oid)}>
+                                                            <span className="vis-lens-dot" style={{ background: HEALTH_META[on.health]?.color }} />
+                                                            <span>{on.label}</span>
+                                                        </button>
+                                                        <div className="vis-mini-actions">
+                                                            {otherGroups.length > 0 && (
+                                                                <select
+                                                                    className="vis-inline-move-select"
+                                                                    value=""
+                                                                    disabled={busy}
+                                                                    title="Move this note to another group"
+                                                                    onChange={(e) => {
+                                                                        if (e.target.value) execMoveObs(oid, e.target.value);
+                                                                    }}
+                                                                >
+                                                                    <option value="">Move…</option>
+                                                                    {otherGroups.map((g) => (
+                                                                        <option key={g.id} value={g.id}>
+                                                                            {g.short_label}
+                                                                        </option>
+                                                                    ))}
+                                                                </select>
+                                                            )}
+                                                            <button
+                                                                type="button"
+                                                                className="vis-mini-action-btn"
+                                                                disabled={busy}
+                                                                title="Unlink note from this waiting group"
+                                                                onClick={() => execDetachObs(oid)}
+                                                            >
+                                                                ×
+                                                            </button>
+                                                        </div>
+                                                    </div>
                                                 );
                                             })}
                                         </div>
@@ -1751,18 +2013,35 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     </div>
 
                                     <div className="vis-action-block">
-                                        {episodeOptions.filter((e) => e.id !== selectedNode.parent_id).length > 0 && (
+                                        {groupOptions.filter((g) => g.id !== selectedNode.parent_id).length > 0 && (
                                             <div className="vis-inline-row">
                                                 <select
                                                     value={moveTargetId}
                                                     onChange={(e) => setMoveTargetId(e.target.value)}
                                                 >
-                                                    <option value="">Move to episode…</option>
-                                                    {episodeOptions
-                                                        .filter((e) => e.id !== selectedNode.parent_id)
-                                                        .map((e) => (
-                                                            <option key={e.id} value={e.id}>{e.short_label}</option>
-                                                        ))}
+                                                    <option value="">Move to group…</option>
+                                                    {episodeOptions.filter((e) => e.id !== selectedNode.parent_id).length > 0 && (
+                                                        <optgroup label="Episodes">
+                                                            {episodeOptions
+                                                                .filter((e) => e.id !== selectedNode.parent_id)
+                                                                .map((e) => (
+                                                                    <option key={e.id} value={e.id}>
+                                                                        {e.short_label} ({e.obs_count} notes)
+                                                                    </option>
+                                                                ))}
+                                                        </optgroup>
+                                                    )}
+                                                    {candidateOptions.filter((c) => c.id !== selectedNode.parent_id).length > 0 && (
+                                                        <optgroup label="Waiting Groups">
+                                                            {candidateOptions
+                                                                .filter((c) => c.id !== selectedNode.parent_id)
+                                                                .map((c) => (
+                                                                    <option key={c.id} value={c.id}>
+                                                                        {c.short_label} ({c.progress})
+                                                                    </option>
+                                                                ))}
+                                                        </optgroup>
+                                                    )}
                                                 </select>
                                                 <button
                                                     type="button"

@@ -3460,6 +3460,101 @@ textarea {
 
 .vis-mini-row:hover { background: var(--surface-tint); }
 
+.vis-merge-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-soft);
+}
+
+.vis-mini-row-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.vis-mini-row-wrap .vis-mini-row {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.vis-mini-row-wrap .vis-mini-row span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.vis-mini-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.vis-inline-move-select {
+    max-width: 82px;
+    padding: 5px 6px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 11px;
+    cursor: pointer;
+}
+
+.vis-inline-move-select:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.vis-mini-action-btn {
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.vis-mini-action-btn:hover:not(:disabled) {
+    background: var(--danger-soft);
+    border-color: var(--danger);
+    color: var(--danger);
+}
+
+.vis-mini-action-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+[data-theme="dark"] .vis-merge-section {
+    background: #121815;
+    border-color: #275844;
+}
+
+[data-theme="dark"] .vis-inline-move-select,
+[data-theme="dark"] .vis-mini-action-btn {
+    background: #141416;
+    border-color: #34343a;
+    color: #e4e4e7;
+}
+
+[data-theme="dark"] .vis-mini-action-btn:hover:not(:disabled) {
+    background: #241214;
+    border-color: #7f1d1d;
+    color: #fca5a5;
+}
+
 .vis-strike {
     text-decoration: line-through;
     color: var(--text-light);

@@ -645,6 +645,17 @@ def move_observation_to_episode(obs_id: str, target_episode_id: str) -> dict:
                 rem = [oid for oid in rel if oid != obs_id]
                 if rem:
                     cand["related_observations"] = rem
+                    rem_obs = [all_obs[oid] for oid in rem if oid in all_obs]
+                    if rem_obs:
+                        c_topics: list = []
+                        c_parts: list = []
+                        for ro in rem_obs:
+                            append_unique_ci(c_topics, ro.get("topics"))
+                            append_unique_ci(c_parts, ro.get("entities"))
+                        cand["topics"] = c_topics
+                        cand["participants"] = c_parts
+                        cand["title"] = " / ".join(c_topics[:3]) or cand.get("title") or "General Context"
+                        cand["summary"] = _truncate_word_safe(rem_obs[-1].get("text", ""), 240)
                     cand["last_updated"] = get_current_time()
                     update_candidate(cand)
                 else:

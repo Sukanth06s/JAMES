@@ -32,6 +32,9 @@ from core.graph import (
     detach_observation,
     flush_candidate,
     flush_episode,
+    merge_groups,
+    move_observation_to_group,
+    promote_candidate_by_id,
 )
 from core.registry import register_alias
 from core.retrieval import (
@@ -361,6 +364,40 @@ def detach_observation_endpoint(obs_id: str):
         return detach_observation(obs_id)
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
+
+
+class MoveObservationGroupRequest(BaseModel):
+    obs_id: str
+    target_id: str
+
+
+class MergeGroupsRequest(BaseModel):
+    source_id: str
+    target_id: str
+
+
+@app.post("/graph/move-observation")
+def move_observation_group_endpoint(request: MoveObservationGroupRequest):
+    try:
+        return move_observation_to_group(request.obs_id, request.target_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.post("/graph/merge-groups")
+def merge_groups_endpoint(request: MergeGroupsRequest):
+    try:
+        return merge_groups(request.source_id, request.target_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.post("/candidates/{candidate_id}/promote")
+def promote_candidate_endpoint(candidate_id: str):
+    try:
+        return promote_candidate_by_id(candidate_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @app.delete("/candidates/{candidate_id}")

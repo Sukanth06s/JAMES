@@ -409,22 +409,21 @@ def evaluate_promotion_correlation(candidate_observations: list[dict]) -> dict:
     min_sim = round(min(pair_sims), 4) if pair_sims else 0.0
 
     aliases = get_active_aliases()
-    tok_sets = []
-    for o in candidate_observations:
-        raw_items = list(o.get("topics") or []) + list(o.get("entities") or [])
-        toks = set().union(*(tokenize(x, aliases=aliases) for x in raw_items)) - _GENERIC_ENTITY_TOKENS if raw_items else set()
-        tok_sets.append(toks)
-
-    # Check connected component via shared non-generic tokens (no stray outlier)
     adj: list[set[int]] = [set() for _ in range(n)]
     shared_all: set[str] = set()
+    pair_anchor_map: dict[tuple[int, int], dict] = {}
     for i in range(n):
+        oi = candidate_observations[i]
         for j in range(i + 1, n):
-            overlap = tok_sets[i] & tok_sets[j]
-            if overlap:
+            oj = candidate_observations[j]
+            pa = find_shared_anchor_tokens(
+                oi.get("topics"), oi.get("entities"), oj.get("topics"), oj.get("entities"), aliases=aliases
+            )
+            pair_anchor_map[(i, j)] = pa
+            if pa["union"]:
                 adj[i].add(j)
                 adj[j].add(i)
-                shared_all.update(overlap)
+                shared_all.update(pa["union"])
 
     visited = {0}
     stack = [0]
@@ -436,7 +435,23 @@ def evaluate_promotion_correlation(candidate_observations: list[dict]) -> dict:
                 stack.append(nxt)
     connected = len(visited) == n
 
+    # Find anchor tokens present across EVERY observation (cross-field, space-folded, or fuzzy)
+    common_anchors: list[str] = []
+    if connected and shared_all:
+        from core.retrieval import _anchor_overlap, _specific_tokens
+
+        obs_all_toks = [
+            _specific_tokens(o.get("topics"), aliases=aliases, include_folded=True)
+            | _specific_tokens(o.get("entities"), aliases=aliases, include_folded=True)
+            for o in candidate_observations
+        ]
+        for tok in sorted(shared_all):
+            if all(_anchor_overlap(tset, {tok}) for tset in obs_all_toks):
+                common_anchors.append(tok)
+
     # Hard conflict guard between distinct named teams (unless remove_entities explains transition)
+    # Uses anchor-aware overlap so "Sri Charan" <-> "Sricharan", "eynatra" <-> "eyantra", and
+    # single-entity hardware/project notes inside a shared-anchor group don't look like rival teams.
     has_conflict = False
     for i in range(n):
         ents_i = clean_str_list(candidate_observations[i].get("entities"))
@@ -448,6 +463,13 @@ def evaluate_promotion_correlation(candidate_observations: list[dict]) -> dict:
             rem_j = clean_str_list((candidate_observations[j].get("metadata") or {}).get("remove_entities"))
             if not ents_j or rem_j:
                 continue
+            pa = pair_anchor_map[(i, j)]
+            if pa["shared_entities"]:
+                continue
+            # Within one shared-project-anchor group, a single-entity note (e.g. ["eyantra"] or ["BLDC"])
+            # is a sub-facet update, not a competing multi-person team.
+            if common_anchors and (len(ents_i) < 2 or len(ents_j) < 2):
+                continue
             if has_conflicting_entities(ents_i, ents_j, ignore_generic_entities=True, aliases=aliases):
                 # Only treat as hard conflict if semantic narrative similarity is also weak
                 if pair_sims and mean_sim < 0.50:
@@ -458,7 +480,8 @@ def evaluate_promotion_correlation(candidate_observations: list[dict]) -> dict:
 
     strong_semantic = (mean_sim >= MIN_PROMOTION_COHERENCE) and (min_sim >= MIN_PROMOTION_MIN_SIM)
     strong_hybrid = connected and (mean_sim >= MIN_PROMOTION_HYBRID_SIM)
-    correlated = (not has_conflict) and (strong_semantic or strong_hybrid)
+    anchor_unity = bool(common_anchors) and (mean_sim >= 0.15)
+    correlated = (not has_conflict) and (strong_semantic or strong_hybrid or anchor_unity)
 
     if has_conflict:
         reason = f"entity_conflict (mean_sim={mean_sim:.4f}, min_sim={min_sim:.4f})"
@@ -466,6 +489,8 @@ def evaluate_promotion_correlation(candidate_observations: list[dict]) -> dict:
         reason = f"strong_semantic (mean_sim={mean_sim:.4f} >= {MIN_PROMOTION_COHERENCE}, min_sim={min_sim:.4f} >= {MIN_PROMOTION_MIN_SIM})"
     elif strong_hybrid:
         reason = f"connected_hybrid (mean_sim={mean_sim:.4f} >= {MIN_PROMOTION_HYBRID_SIM}, shared={sorted(shared_all)[:5]})"
+    elif anchor_unity:
+        reason = f"shared_project_anchor (anchors={common_anchors[:5]}, mean_sim={mean_sim:.4f})"
     else:
         reason = f"weak_correlation (mean_sim={mean_sim:.4f}, min_sim={min_sim:.4f}, connected={connected})"
 
@@ -489,7 +514,16 @@ def check_candidate_coherence(candidate_observations: list[dict]) -> tuple[bool,
 
 # Promotes a candidate into a permanent episode once it accumulates enough strongly correlated
 # active observations (excludes ineligible, expired, superseded, and inquiry observations).
-def promote_candidate(candidate, observations: list | None = None):
+# When force=True (explicit user merge/move/promote action), skips the automatic coherence
+# and entity-conflict deferral while still requiring >= MIN_OBSERVATIONS_FOR_EPISODE active notes
+# (unless min_obs is explicitly overridden).
+def promote_candidate(
+    candidate,
+    observations: list | None = None,
+    *,
+    force: bool = False,
+    min_obs: int | None = None,
+):
     if observations is None:
         observations = load_all_observations()
     observation_ids = set(candidate.get("related_observations", []))
@@ -506,13 +540,22 @@ def promote_candidate(candidate, observations: list | None = None):
         )
     ]
     candidate_observations.sort(key=lambda o: (o.get("timestamp") or "", o.get("id") or ""))
-    if len(candidate_observations) < MIN_OBSERVATIONS_FOR_EPISODE:
+    required_obs = MIN_OBSERVATIONS_FOR_EPISODE if min_obs is None else max(1, int(min_obs))
+    if len(candidate_observations) < required_obs:
         return None
 
     corr = evaluate_promotion_correlation(candidate_observations)
     if not corr["correlated"]:
-        print(f"[candidate] Deferring promotion of {candidate.get('candidate_id')}: {corr['reason']}")
-        return None
+        if force:
+            corr = {
+                **corr,
+                "user_confirmed": True,
+                "auto_gate_reason": corr.get("reason"),
+                "reason": f"user_confirmed_merge (auto_gate={corr.get('reason')})",
+            }
+        else:
+            print(f"[candidate] Deferring promotion of {candidate.get('candidate_id')}: {corr['reason']}")
+            return None
 
     episode = create_episode(candidate_observations[0])
     for observation in candidate_observations[1:]:

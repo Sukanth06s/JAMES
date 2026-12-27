@@ -872,6 +872,29 @@ def compute_observation_impact(obs_id: str) -> dict[str, Any]:
     }
 
 
+def _rebuild_candidate_metadata(cand: dict, all_obs: dict[str, dict]) -> None:
+    """Rebuild a candidate's topics, participants, title, and summary from its remaining observations."""
+    from core.retrieval import append_unique_ci
+
+    rem_ids = cand.get("related_observations") or []
+    rem_obs = [all_obs[oid] for oid in rem_ids if oid in all_obs]
+    if rem_obs:
+        topics: list[str] = []
+        parts: list[str] = []
+        for ro in rem_obs:
+            append_unique_ci(topics, ro.get("topics"))
+            append_unique_ci(parts, ro.get("entities"))
+        cand["topics"] = topics
+        cand["participants"] = parts
+        cand["title"] = " / ".join(topics[:3]) or cand.get("title") or "General Context"
+        first_text = (rem_obs[0].get("text") or "").strip()
+        last_text = (rem_obs[-1].get("text") or "").strip()
+        if len(rem_obs) == 1 or first_text == last_text:
+            cand["summary"] = last_text[:240]
+        else:
+            cand["summary"] = f"{first_text[:120].rstrip('.')}. | Latest: {last_text[:130]}"
+
+
 def detach_observation(obs_id: str) -> dict[str, Any]:
     """Unlink an observation from its episode/candidate without deleting the note itself."""
     with tenant_lock():
@@ -904,6 +927,7 @@ def detach_observation(obs_id: str) -> dict[str, Any]:
                 rem = [oid for oid in rel if oid != obs_id]
                 if rem:
                     cand["related_observations"] = rem
+                    _rebuild_candidate_metadata(cand, all_obs)
                     cand["last_updated"] = get_current_time()
                     update_candidate(cand)
                 else:
@@ -916,6 +940,224 @@ def detach_observation(obs_id: str) -> dict[str, Any]:
             "obs_id": obs_id,
             "removed_from": removed_from,
             "deleted_containers": deleted_containers,
+        }
+
+
+def move_observation_to_group(obs_id: str, target_id: str) -> dict[str, Any]:
+    """Move an observation from any episode/candidate/orphan state into any episode or candidate."""
+    from core.candidate import MIN_OBSERVATIONS_FOR_EPISODE, promote_candidate, update_candidate_with_observation
+    from core.episode import move_observation_to_episode
+    from storage.db import update_candidate
+
+    target_clean = (target_id or "").strip()
+    if not target_clean:
+        raise ValueError("target_id is required.")
+
+    # Episode target reuses existing atomic logic
+    episodes = load_all_episodes()
+    if any(e.get("episode_id") == target_clean for e in episodes):
+        res = move_observation_to_episode(obs_id, target_clean)
+        return {
+            "status": "moved_to_episode",
+            "obs_id": obs_id,
+            "target_id": target_clean,
+            "target_type": "episode",
+            "target": res["target_episode"],
+            "removed_from": res["removed_from"],
+            "promoted": False,
+        }
+
+    # Candidate target
+    with tenant_lock():
+        all_obs_list = load_all_observations()
+        all_obs = {o["id"]: o for o in all_obs_list if o.get("id")}
+        obs = all_obs.get(obs_id)
+        if obs is None:
+            raise ValueError(f"Observation '{obs_id}' not found.")
+
+        candidates = load_all_candidates()
+        target_cand = next((c for c in candidates if c.get("candidate_id") == target_clean), None)
+        if target_cand is None:
+            raise ValueError(f"Target group '{target_clean}' not found.")
+
+        removed_from: list[str] = []
+        for ep in load_all_episodes():
+            rel = ep.get("related_observations") or []
+            if obs_id in rel:
+                ep_id = ep.get("episode_id")
+                rem = [oid for oid in rel if oid != obs_id]
+                if rem:
+                    ep["related_observations"] = rem
+                    _rebuild_episode_from_remaining(ep, all_obs)
+                    ep["last_updated"] = get_current_time()
+                    update_episode(ep)
+                else:
+                    delete_episode(ep_id)
+                removed_from.append(ep_id)
+
+        for cand in candidates:
+            if cand.get("candidate_id") == target_clean:
+                continue
+            rel = cand.get("related_observations") or []
+            if obs_id in rel:
+                cid = cand.get("candidate_id")
+                rem = [oid for oid in rel if oid != obs_id]
+                if rem:
+                    cand["related_observations"] = rem
+                    _rebuild_candidate_metadata(cand, all_obs)
+                    cand["last_updated"] = get_current_time()
+                    update_candidate(cand)
+                else:
+                    delete_candidate(cid)
+                removed_from.append(cid)
+
+        updated_cand = update_candidate_with_observation(target_cand, obs)
+        promoted_ep = None
+        if len(updated_cand.get("related_observations") or []) >= MIN_OBSERVATIONS_FOR_EPISODE:
+            # Explicit user drag/move confirms these notes belong together -> bypass auto entity_conflict gate
+            promoted_ep = promote_candidate(updated_cand, observations=all_obs_list, force=True)
+
+        if promoted_ep is not None:
+            return {
+                "status": "moved_and_promoted",
+                "obs_id": obs_id,
+                "target_id": promoted_ep["episode_id"],
+                "target_type": "episode",
+                "target": promoted_ep,
+                "removed_from": removed_from,
+                "promoted": True,
+            }
+        return {
+            "status": "moved_to_candidate",
+            "obs_id": obs_id,
+            "target_id": updated_cand["candidate_id"],
+            "target_type": "candidate",
+            "target": updated_cand,
+            "removed_from": removed_from,
+            "promoted": False,
+        }
+
+
+def merge_groups(source_id: str, target_id: str) -> dict[str, Any]:
+    """Merge any two groups: Episode+Episode, Candidate+Candidate, or Candidate+Episode."""
+    from core.candidate import MIN_OBSERVATIONS_FOR_EPISODE, promote_candidate
+    from core.episode import merge_episodes, update_episode_with_observation
+    from core.retrieval import append_unique_ci
+    from storage.db import update_candidate
+
+    src_id = (source_id or "").strip()
+    tgt_id = (target_id or "").strip()
+    if not src_id or not tgt_id or src_id == tgt_id:
+        raise ValueError("Select two different groups to merge.")
+
+    with tenant_lock():
+        episodes = {e["episode_id"]: e for e in load_all_episodes() if e.get("episode_id")}
+        candidates = {c["candidate_id"]: c for c in load_all_candidates() if c.get("candidate_id")}
+        all_obs_list = load_all_observations()
+        all_obs = {o["id"]: o for o in all_obs_list if o.get("id")}
+
+        src_is_ep = src_id in episodes
+        src_is_cand = src_id in candidates
+        tgt_is_ep = tgt_id in episodes
+        tgt_is_cand = tgt_id in candidates
+
+        if not (src_is_ep or src_is_cand):
+            raise ValueError(f"Source group '{src_id}' not found.")
+        if not (tgt_is_ep or tgt_is_cand):
+            raise ValueError(f"Target group '{tgt_id}' not found.")
+
+        # Case 1: Episode + Episode
+        if src_is_ep and tgt_is_ep:
+            merged = merge_episodes(tgt_id, src_id)
+            return {
+                "status": "merged_episodes",
+                "target_id": tgt_id,
+                "target_type": "episode",
+                "target": merged,
+                "promoted": False,
+            }
+
+        # Case 2: Candidate + Episode (either direction -> always absorb candidate into episode)
+        if src_is_ep != tgt_is_ep:
+            ep = episodes[tgt_id] if tgt_is_ep else episodes[src_id]
+            cand = candidates[src_id] if src_is_cand else candidates[tgt_id]
+            ep_id = ep["episode_id"]
+            cid = cand["candidate_id"]
+            for oid in cand.get("related_observations") or []:
+                obs = all_obs.get(oid)
+                if obs is not None:
+                    ep = update_episode_with_observation(ep, obs)
+                elif oid not in ep.get("related_observations", []):
+                    ep.setdefault("related_observations", []).append(oid)
+            append_unique_ci(ep["topics"], cand.get("topics"))
+            append_unique_ci(ep["participants"], cand.get("participants"))
+            ep["last_updated"] = get_current_time()
+            update_episode(ep)
+            delete_candidate(cid)
+            return {
+                "status": "merged_candidate_into_episode",
+                "target_id": ep_id,
+                "target_type": "episode",
+                "target": ep,
+                "promoted": False,
+            }
+
+        # Case 3: Candidate + Candidate
+        src_cand = candidates[src_id]
+        tgt_cand = candidates[tgt_id]
+        combined_ids = list(tgt_cand.get("related_observations") or [])
+        for oid in src_cand.get("related_observations") or []:
+            if oid not in combined_ids:
+                combined_ids.append(oid)
+        combined_ids.sort(key=lambda oid: (all_obs.get(oid, {}).get("timestamp") or "", oid))
+
+        tgt_cand["related_observations"] = combined_ids
+        append_unique_ci(tgt_cand["topics"], src_cand.get("topics"))
+        append_unique_ci(tgt_cand["participants"], src_cand.get("participants"))
+        _rebuild_candidate_metadata(tgt_cand, all_obs)
+        tgt_cand["last_updated"] = get_current_time()
+        update_candidate(tgt_cand)
+        delete_candidate(src_id)
+
+        promoted_ep = None
+        if len(combined_ids) >= MIN_OBSERVATIONS_FOR_EPISODE:
+            # Explicit user join/merge confirms these notes belong together -> bypass auto entity_conflict gate
+            promoted_ep = promote_candidate(tgt_cand, observations=all_obs_list, force=True)
+
+        if promoted_ep is not None:
+            return {
+                "status": "merged_and_promoted",
+                "target_id": promoted_ep["episode_id"],
+                "target_type": "episode",
+                "target": promoted_ep,
+                "promoted": True,
+            }
+        return {
+            "status": "merged_candidates",
+            "target_id": tgt_id,
+            "target_type": "candidate",
+            "target": tgt_cand,
+            "promoted": False,
+        }
+
+
+def promote_candidate_by_id(candidate_id: str) -> dict[str, Any]:
+    """Explicitly promote a waiting group into a permanent episode by user request."""
+    from core.candidate import promote_candidate
+
+    cid = (candidate_id or "").strip()
+    with tenant_lock():
+        cand = next((c for c in load_all_candidates() if c.get("candidate_id") == cid), None)
+        if cand is None:
+            raise ValueError(f"Waiting group '{cid}' not found.")
+        all_obs_list = load_all_observations()
+        ep = promote_candidate(cand, observations=all_obs_list, force=True, min_obs=1)
+        if ep is None:
+            raise ValueError("No eligible active notes in this waiting group to promote.")
+        return {
+            "status": "promoted",
+            "episode_id": ep["episode_id"],
+            "episode": ep,
         }
 
 
