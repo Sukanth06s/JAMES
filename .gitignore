@@ -4,16 +4,18 @@
 # Python cache
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Local database
 memory/*.json
+memory/*.npz
 memory/*.tmp*
 memory/users/
 
-node_modules
+# Tooling & environments
+.vscode/
 .venv/
-.env
-__pycache__/
+.cache/
+node_modules/
 frontend/node_modules/
 frontend/dist/
-.cache/
