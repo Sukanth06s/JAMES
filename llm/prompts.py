@@ -10,7 +10,7 @@ Handles:
 """
 
 
-def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 2400) -> str:
+def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 2000) -> str:
     if not conversation:
         return "(none)"
     if isinstance(conversation, str):
@@ -23,14 +23,15 @@ def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 2400
     lines = []
     for turn in recent:
         if isinstance(turn, dict):
-            role = str(turn.get("role") or "user").capitalize()
+            role_raw = str(turn.get("role") or "user").strip().lower()
             content = str(turn.get("content") or "").strip()
             if content:
-                lines.append(f"{role}: {content[:600]}")
+                label = "User" if role_raw == "user" else "Assistant (prior chat only, NOT memory proof)"
+                lines.append(f"{label}: {content[:500]}")
         else:
             s = str(turn).strip()
             if s:
-                lines.append(s[:600])
+                lines.append(s[:500])
 
     joined = "\n".join(lines).strip()
     if len(joined) > max_chars:
@@ -38,7 +39,7 @@ def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 2400
     return joined or "(none)"
 
 
-def _format_retrieved(retrieved_info, max_chars: int = 3000) -> str:
+def _format_retrieved(retrieved_info, max_chars: int = 2700) -> str:
     if not retrieved_info:
         return "(none)"
     text = str(retrieved_info).strip() if not isinstance(retrieved_info, list) else "\n".join(str(x) for x in retrieved_info).strip()
@@ -63,11 +64,11 @@ def build_prompt(
     response_rules = (
         """
 Response:
-- Respond naturally and accurately to the user's latest message.
-- Use relevant retrieved memory only when it improves the answer; do not force unrelated context.
-- If the user refers to someone by role ("my teammate") and retrieved memory names them, use their real name.
-- Never fabricate metrics, dates, or past events not supported by retrieved memory or the current chat.
-- Do not mention internal retrieval mechanics.
+- Truth Hierarchy: Use ONLY <retrieved_memory> and prior User lines in <conversation> as factual evidence for specs, numbers, dates, names, and reasons.
+- NEVER treat prior Assistant replies in <conversation> as verified memory; if they conflict with <retrieved_memory> or cite unverified details, trust <retrieved_memory> and ignore/correct them.
+- Read Current Observations / Stable User Memory for active facts; use Superseded History ONLY for earlier/replaced values.
+- If memory lacks a requested fact or reason (e.g. why something changed), state explicitly that memory does not record it — NEVER invent values or reasons.
+- Resolve role references ("my teammate") via memory; omit internal retrieval details.
 """
         if include_response
         else "\nExtraction-Only Mode:\n- Do NOT include a \"response\" field. Output only the structured extraction fields above.\n"
@@ -111,7 +112,7 @@ Field Rules:
 - eligible: Set false ONLY for hedged/uncertain speculation ("maybe", "not sure", "might"); otherwise true.
 - contains_new_fact: Set true if a question/request ALSO reveals a new fact, state change, return/absence, project, teammate, tool, deadline, or preference that should be saved (e.g. "Can you help me debug my SkyBridge drone with Maya?" -> intent="inquiring", contains_new_fact=true; "Sid is back in town, can you help assign him tasks?" -> contains_new_fact=true).
 - stable_fact: Optional concise atomic third-person/user fact ONLY when this states, updates, or reverses a durable preference, goal, decision, role, location, or standing constraint (e.g. "User prefers PostgreSQL over MySQL for backend services."); otherwise "". Avoid saving short temporary unavailability as a permanent fact.
-- stable_action: One of "add", "update", "delete", or "none" describing how stable_fact applies to durable user memory ("delete" when user stops using/reverses a preference or an unavailable teammate returns; "none" if no durable user fact).
+- stable_action: One of "add", "update", "delete", or "none" describing how stable_fact applies to durable user memory ("update" whenever specs/metrics/preferences change, e.g. 4k -> 1080p; "delete" when reversed or teammate returns; "none" for queries, chitchat, or clarifying remarks like "I meant for X").
 - summary: Concise one-sentence factual summary grounded strictly in the current chat.
 - takeaway: Actionable conclusion, decision, or recommendation worth recalling later ("" if none).
 {response_rules}

@@ -35,6 +35,132 @@ _STOP_WORDS = {
 _AMBIGUOUS_REFS = {"it", "that", "this", "they", "them", "those", "continue"}
 _PURE_PRONOUNS = {"it", "they", "them", "those", "continue"}
 
+_META_RECALL_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:check|search|look|read|scan|verify)\s+(?:the\s+)?(?:memory|notes|history|context)(?:\s+again)?"
+    r"|try\s+again|check\s+again|tell\s+me\s+again|what\s+else|anything\s+else"
+    r"|what\s+did\s+(?:i|we)\s+(?:say|discuss|decide|change)"
+    r"|i\s+meant\b.*|no,?\s*i\s+meant\b.*"
+    r")[\s?!.]*$",
+    re.IGNORECASE,
+)
+
+_FOLLOWUP_CUE_RE = re.compile(
+    r"\b("
+    r"it|its|they|them|their|theirs|this|that|these|those|"
+    r"he|him|his|she|her|hers|such|same|both|"
+    r"we|our|us|ours|did\s+i|didn'?t\s+(?:i|u|you|we)|"
+    r"earlier|previous|previously|former|original|originally|before|"
+    r"old|older|prior|another|other|replacement|replaced|changed|"
+    r"switched|updated|again|reason|why|"
+    r"the\s+(?:data|system|camera|project|res|resolution|fps|framerate|feature|features|req|requirement|requirements|reason|method|transfer|stream|streaming|sensor|sensors|deadline|budget|team)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HISTORY_INTENT_RE = re.compile(
+    r"\b("
+    r"earlier|eariler|previous|previously|former|formerly|original|originally|"
+    r"before|used\s+to|old|older|prior|replaced|replacement|switched|changed|"
+    r"history|timeline|superseded|outdated|before\s+that|what\s+was"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SMALLTALK_NOISE_RE = re.compile(
+    r"^(hey|hi|hello|yo|ok|okay|thanks|thank you|thx|cool|got it|yes|no|yep|nope|sure|bye)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+
+
+def wants_history_context(
+    query_or_message: str,
+    conversation: Optional[List[Dict[str, str]]] = None,
+) -> bool:
+    """Return True when the user asks about earlier, replaced, or historical states.
+
+    Also inspects the last two user turns if the current turn is a brief meta retry
+    (e.g. 'check the memory again') right after a historical question.
+    """
+    text = (query_or_message or "").strip()
+    if not text:
+        return False
+    if _HISTORY_INTENT_RE.search(text):
+        return True
+    words = re.findall(r"[a-zA-Z0-9]+", text.lower())
+    is_meta_followup = bool(_META_RECALL_RE.search(text) or len(words) <= 5)
+    if conversation and is_meta_followup:
+        user_turns = [
+            str(t.get("content") or "").strip()
+            for t in conversation[-6:]
+            if isinstance(t, dict) and t.get("role") == "user" and str(t.get("content") or "").strip()
+        ]
+        for prev in user_turns[-2:]:
+            if _HISTORY_INTENT_RE.search(prev):
+                return True
+    return False
+
+
+def _needs_thread_context(query: str) -> bool:
+    """Return True when query relies on surrounding conversation to identify its subject."""
+    clean = (query or "").strip()
+    if not clean:
+        return False
+    raw_words = re.findall(r"[a-zA-Z0-9]+", clean.lower())
+    if len(raw_words) <= 5:
+        return True
+    if _META_RECALL_RE.search(clean):
+        return True
+    return bool(_FOLLOWUP_CUE_RE.search(clean))
+
+
+def _extract_thread_anchors(
+    conversation: Optional[List[Dict[str, str]]],
+    current_query: str = "",
+    aliases: Optional[Dict[str, str]] = None,
+    max_turns: int = 12,
+    max_anchors: int = 3,
+) -> List[str]:
+    """Walk backwards through user-only turns to recover the active thread subject.
+
+    Prioritizes keeping the founding topic-bearing user turn alongside recent follow-ups
+    so chains of 2-3 follow-up questions don't push the project subject out of window.
+    Assistant replies are always ignored.
+    """
+    if not conversation or not isinstance(conversation, list):
+        return []
+    curr_norm = (current_query or "").strip().lower()
+    candidates: List[str] = []
+    for turn in reversed(conversation[-max_turns:]):
+        if not isinstance(turn, dict) or turn.get("role") != "user":
+            continue
+        txt = str(turn.get("content") or "").strip()
+        if not txt or txt.lower() == curr_norm:
+            continue
+        if _SMALLTALK_NOISE_RE.match(txt) or _META_RECALL_RE.match(txt):
+            continue
+        toks = extract_query_content_tokens(txt, aliases=aliases)
+        if len(toks) < 2:
+            continue
+        candidates.append(txt[:280])
+
+    if not candidates:
+        return []
+    if len(candidates) <= max_anchors:
+        candidates.reverse()
+        return candidates
+
+    # Keep the (max_anchors - 1) most recent turns PLUS the earliest standalone topic turn
+    # (one without unresolved followup cues) in this window so multi-turn follow-ups retain their anchor.
+    recent_slice = candidates[: max_anchors - 1]
+    older_anchor = next(
+        (c for c in candidates[max_anchors - 1 :] if not _FOLLOWUP_CUE_RE.search(c)),
+        candidates[max_anchors - 1],
+    )
+    selected = list(recent_slice) + [older_anchor]
+    selected.reverse()
+    return selected
+
 
 # Safely converts any iterable into a list of stripped non-empty strings (ignoring None).
 def clean_str_list(items: Optional[Iterable[Any]]) -> List[str]:
@@ -56,6 +182,57 @@ def append_unique_ci(target: List[str], items: Optional[Iterable[Any]]) -> None:
         if key not in seen:
             seen.add(key)
             target.append(item)
+
+
+# Conversational meta-words that dilute query keyword recall ("did I tell...", "planning to...")
+_QUERY_META_WORDS = {
+    "did", "does", "do", "had", "has", "have", "would", "could", "should",
+    "tell", "told", "say", "said", "mention", "mentioned", "ask", "asked",
+    "planning", "planned", "plan", "check", "remember", "recall", "discussed",
+    "discuss", "give", "explain", "know", "think", "mean", "meant", "want",
+    "wanted", "need", "needed", "requirement", "requirements", "req", "reqs",
+    "able", "going", "actually", "really", "over", "use", "using", "used",
+    "make", "made", "still", "yet", "already", "earlier", "eariler", "previous",
+    "previously", "old", "before", "why", "reason", "replacement", "replaced",
+    "changed", "switched", "updated", "update", "transfer", "weere",
+}
+
+
+# Strips purely conversational meta verbs from query tokens when domain tokens remain
+# so specific keywords (e.g. "ethernet", "eyantra", "30fps") aren't drowned out by filler.
+def extract_query_content_tokens(text: str, aliases: Optional[Dict[str, str]] = None) -> Set[str]:
+    base = tokenize(text, aliases=aliases)
+    if not base:
+        return base
+    content = base - _QUERY_META_WORDS
+    return content if content else base
+
+
+# Computes exact-match + rare-term specificity bonus for lexical hits against a corpus.
+def rare_term_match_bonus(
+    query_tokens: Set[str],
+    target_text: str,
+    token_df: Optional[Dict[str, int]] = None,
+    corpus_size: int = 0,
+    aliases: Optional[Dict[str, str]] = None,
+) -> float:
+    if not query_tokens or not target_text or not token_df:
+        return 0.0
+    target_tokens = tokenize(target_text, aliases=aliases)
+    shared = query_tokens & target_tokens
+    if not shared:
+        return 0.0
+    rare_cutoff = max(2, corpus_size // 6) if corpus_size >= 6 else 1
+    rare_hits = [
+        t for t in shared
+        if len(t) >= 4
+        and t not in _GENERIC_ENTITY_TOKENS
+        and t not in _QUERY_META_WORDS
+        and 1 <= token_df.get(t, 0) <= rare_cutoff
+    ]
+    if not rare_hits:
+        return 0.0
+    return min(0.30, 0.24 + 0.06 * (len(rare_hits) - 1))
 
 
 # Splits text into lowercase alphanumeric tokens, removing stopwords and 1-char/numeric tokens,
@@ -306,36 +483,47 @@ def keyword_overlap_score(
 
 
 # Builds an immutable query representation (resolved text, dense vector, tokens) ONCE per request.
+# Retains the raw direct query alongside thread-resolved context so topic switches are never polluted.
 def prepare_query(
     query_or_message: str,
     conversation: Optional[List[Dict[str, str]]] = None,
     aliases: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    query = (query_or_message or "").strip()
-    raw_words = re.findall(r"[a-zA-Z0-9]+", query.lower())
-
-    # Only stitch previous user turn for very short queries or genuine unresolved pronouns
-    # (prevents standalone sentences like "That restaurant on Main St was great" from bleeding).
-    starts_with_demo = bool(raw_words and raw_words[0] in {"that", "this", "it", "they", "those"})
-    needs_context = (
-        len(raw_words) <= 4
-        or (len(raw_words) <= 6 and (starts_with_demo or any(w in _PURE_PRONOUNS for w in raw_words)))
-        or (len(raw_words) <= 10 and any(w in _PURE_PRONOUNS for w in raw_words))
-    )
-    if conversation and needs_context:
-        prev_user_turns = [
-            turn.get("content", "").strip()
-            for turn in conversation[-2:]
-            if turn.get("role") == "user" and turn.get("content", "").strip()
-        ]
-        if prev_user_turns:
-            query = f"{prev_user_turns[-1]} {query}".strip()
-
+    direct_text = (query_or_message or "").strip()
     table = aliases if aliases is not None else get_active_aliases()
+    direct_vector = embed_text(direct_text) if direct_text else None
+    direct_tokens = extract_query_content_tokens(direct_text, aliases=table)
+
+    resolved_text = direct_text
+    used_thread = False
+    anchors: List[str] = []
+
+    if conversation and _needs_thread_context(direct_text):
+        anchors = _extract_thread_anchors(
+            conversation,
+            current_query=direct_text,
+            aliases=table,
+        )
+        if anchors:
+            resolved_text = f"{' '.join(anchors)} {direct_text}".strip()
+            used_thread = True
+
+    if used_thread:
+        resolved_vector = embed_text(resolved_text)
+        resolved_tokens = extract_query_content_tokens(resolved_text, aliases=table)
+    else:
+        resolved_vector = direct_vector
+        resolved_tokens = direct_tokens
+
     return {
-        "text": query,
-        "vector": embed_text(query),
-        "tokens": tokenize(query, aliases=table),
+        "text": resolved_text,
+        "vector": resolved_vector,
+        "tokens": resolved_tokens,
+        "direct_text": direct_text,
+        "direct_vector": direct_vector,
+        "direct_tokens": direct_tokens,
+        "thread_anchors": anchors,
+        "used_thread_context": used_thread,
         "aliases": table,
     }
 
@@ -435,6 +623,7 @@ def retrieve_relevant_observations(
     threshold: float = 0.25,
     prepared_query: Optional[Dict[str, Any]] = None,
     include_ineligible: bool = False,
+    superseded_penalty: float = 0.45,
 ) -> List[Dict[str, Any]]:
     from core.observation import is_observation_eligible, is_observation_expired
 
@@ -459,23 +648,54 @@ def retrieve_relevant_observations(
     pq_tokens = pq.get("tokens", set())
     pq_aliases = pq.get("aliases")
 
+    # Precompute corpus token doc-freq once so rare domain terms (e.g. "ethernet")
+    # aren't diluted by conversational phrasing ("did I not tell...")
+    token_df: Dict[str, int] = {}
+    obs_texts_and_toks: List[tuple[Dict[str, Any], str, Set[str]]] = []
+    active_rare_hits: Set[str] = set()
     for obs in eligible_obs:
+        obs_text = str(obs.get("text") or "")
+        obs_topics = clean_str_list(obs.get("topics"))
+        obs_entities = clean_str_list(obs.get("entities"))
+        obs_full_text = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
+        toks = tokenize(obs_full_text, aliases=pq_aliases)
+        for t in toks:
+            token_df[t] = token_df.get(t, 0) + 1
+        obs_meta = obs.get("metadata") or {}
+        if not (isinstance(obs_meta, dict) and obs_meta.get("status") == "superseded"):
+            active_rare_hits.update(toks & pq_tokens)
+        obs_texts_and_toks.append((obs, obs_full_text, toks))
+
+    corpus_size = len(eligible_obs)
+    for obs, obs_full_text, toks in obs_texts_and_toks:
         obs_id = obs.get("id")
+        rare_bonus = rare_term_match_bonus(
+            pq_tokens,
+            obs_full_text,
+            token_df=token_df,
+            corpus_size=corpus_size,
+            aliases=pq_aliases,
+        )
+        obs_text = str(obs.get("text") or "")
         if obs_id and obs_id in dense_map:
-            obs_text = str(obs.get("text") or "")
-            obs_topics = clean_str_list(obs.get("topics"))
-            obs_entities = clean_str_list(obs.get("entities"))
-            obs_full_text = f"{obs_text} {' '.join(obs_topics)} {' '.join(obs_entities)}".strip()
             lexical_sim = keyword_overlap_score(pq_tokens, obs_full_text, aliases=pq_aliases)
-            score = (0.75 * dense_map[obs_id]) + (0.25 * lexical_sim)
+            score = (0.75 * dense_map[obs_id]) + (0.25 * lexical_sim) + rare_bonus
             obs_meta = obs.get("metadata") or {}
             if isinstance(obs_meta, dict) and obs_meta.get("status") == "superseded":
-                score *= 0.45
+                # Keep full penalty if an active obs already covers the queried rare term(s),
+                # but relax slightly when a superseded bundle holds the ONLY matching rare detail (e.g. ethernet)
+                unique_to_superseded = rare_bonus > 0 and bool(
+                    {t for t in (toks & pq_tokens) if len(t) >= 4 and t not in _GENERIC_ENTITY_TOKENS} - active_rare_hits
+                )
+                eff_pen = max(superseded_penalty, 0.80) if unique_to_superseded else superseded_penalty
+                score *= eff_pen
             if is_inquiry_intent(obs.get("intent")) and len(obs_text.split()) <= 12:
                 score *= 0.55
             score = round(score, 4)
         else:
-            score = score_observation(pq, obs)
+            score = score_observation(pq, obs, superseded_penalty=superseded_penalty)
+            if rare_bonus > 0:
+                score = round(score + rare_bonus, 4)
         if score >= threshold:
             scored.append({**obs, "_relevance_score": score})
 
@@ -505,11 +725,91 @@ def retrieve_relevant_episodes(
     return scored[:top_k]
 
 
+def _has_unreplaced_clauses(
+    obs: Dict[str, Any],
+    obs_by_id: Dict[str, Dict[str, Any]],
+    aliases: Optional[Dict[str, str]] = None,
+) -> bool:
+    """True when a superseded multi-spec note carries >= 3 domain terms not covered by its replacement
+    (e.g. a 4-feature bundle where only 4k -> 1080p was overridden, leaving ethernet & IR active)."""
+    meta = obs.get("metadata") or {}
+    if meta.get("status") != "superseded":
+        return False
+    sup_by = meta.get("superseded_by")
+    repl = obs_by_id.get(sup_by) if sup_by else None
+    if not repl:
+        return False
+    obs_toks = (tokenize(str(obs.get("text") or ""), aliases=aliases) - _GENERIC_ENTITY_TOKENS) - _QUERY_META_WORDS
+    repl_toks = tokenize(str(repl.get("text") or ""), aliases=aliases)
+    leftover = obs_toks - repl_toks
+    return len(leftover) >= 3
+
+
+def _obs_to_ctx_item(obs: Dict[str, Any], score: float, partial_superseded: bool = False) -> Dict[str, Any]:
+    obs_meta = obs.get("metadata") or {}
+    return {
+        "id": obs.get("id"),
+        "text": obs.get("text"),
+        "timestamp": obs.get("timestamp"),
+        "topics": obs.get("topics", []),
+        "entities": obs.get("entities", []),
+        "intent": obs.get("intent", ""),
+        "status": obs_meta.get("status", "active"),
+        "superseded_by": obs_meta.get("superseded_by"),
+        "superseded_at": obs_meta.get("superseded_at"),
+        "partial_superseded": partial_superseded,
+        "score": score,
+    }
+
+
+def _select_active_query_view(
+    pq: Dict[str, Any],
+    active_observations: List[Dict[str, Any]],
+    episodes: List[Dict[str, Any]],
+    sup_penalty: float,
+    include_ineligible: bool,
+) -> Dict[str, Any]:
+    """Use direct query when it clearly names a stored topic (preventing thread bleed on topic switch);
+    otherwise use the conversation-anchored query view when available."""
+    if not pq.get("used_thread_context"):
+        return pq
+    direct_toks = pq.get("direct_tokens") or set()
+    direct_vec = pq.get("direct_vector")
+    if len(direct_toks) < 2 or direct_vec is None or _META_RECALL_RE.search(pq.get("direct_text") or ""):
+        return pq
+
+    pq_direct = {
+        "text": pq.get("direct_text") or pq["text"],
+        "vector": direct_vec,
+        "tokens": direct_toks,
+        "aliases": pq.get("aliases"),
+    }
+    direct_obs = retrieve_relevant_observations(
+        query=pq_direct["text"],
+        observations=active_observations,
+        top_k=1,
+        threshold=0.48,
+        prepared_query=pq_direct,
+        include_ineligible=include_ineligible,
+        superseded_penalty=sup_penalty,
+    )
+    direct_eps = retrieve_relevant_episodes(
+        query=pq_direct["text"],
+        episodes=episodes,
+        top_k=1,
+        threshold=0.48,
+        prepared_query=pq_direct,
+    )
+    if direct_obs or direct_eps:
+        return pq_direct
+    return pq
+
+
 # Main retrieval entry point for JAMES:
-# 1. Prepares the query once.
-# 2. Searches all observations AND all episodes independently (so neither gates the other).
-# 3. Merges matched observations with their parent episodes, plus any directly matched episodes
-#    (preserving episode-level knowledge even if member observations are missing).
+# 1. Prepares the query once (keeping both direct & conversation-anchored views).
+# 2. Probes direct match first on topic switches, falling back to thread context on follow-ups/misses.
+# 3. Searches all observations AND all episodes independently (so neither gates the other).
+# 4. Expands episode members & superseded chains when include_history=True.
 def retrieve_context(
     query_or_message: str,
     conversation: Optional[List[Dict[str, str]]] = None,
@@ -519,6 +819,7 @@ def retrieve_context(
     prepared_query: Optional[Dict[str, Any]] = None,
     episodes: Optional[List[Dict[str, Any]]] = None,
     observations: Optional[List[Dict[str, Any]]] = None,
+    include_history: bool = False,
 ) -> List[Dict[str, Any]]:
     from core.observation import is_observation_eligible, is_observation_expired
 
@@ -533,24 +834,33 @@ def retrieve_context(
     )
 
     pq = prepared_query if prepared_query is not None else prepare_query(query_or_message, conversation=conversation)
+    sup_penalty = 0.90 if include_history else 0.45
+    active_pq = _select_active_query_view(
+        pq=pq,
+        active_observations=active_observations,
+        episodes=episodes,
+        sup_penalty=sup_penalty,
+        include_ineligible=include_ineligible,
+    )
 
     # 1. Independent observation search (excludes ineligible/expired by default; Candidates never queried)
     top_obs = retrieve_relevant_observations(
-        query=pq["text"],
+        query=active_pq["text"],
         observations=active_observations,
         top_k=top_k_observations,
         threshold=0.28,
-        prepared_query=pq,
+        prepared_query=active_pq,
         include_ineligible=include_ineligible,
+        superseded_penalty=sup_penalty,
     )
 
     # 2. Independent episode search
     top_eps = retrieve_relevant_episodes(
-        query=pq["text"],
+        query=active_pq["text"],
         episodes=episodes,
         top_k=top_k_episodes,
         threshold=0.28,
-        prepared_query=pq
+        prepared_query=active_pq,
     )
 
     if not top_obs and not top_eps:
@@ -590,7 +900,7 @@ def retrieve_context(
                 if ep_id_val in ep_score_map:
                     ep_score = ep_score_map[ep_id_val]
                 else:
-                    ep_score = score_episode(pq, parent_ep)
+                    ep_score = score_episode(active_pq, parent_ep)
                     ep_score_map[ep_id_val] = ep_score
                 ep_meta = parent_ep.get("metadata") or {}
                 grouped[group_key] = {
@@ -615,21 +925,10 @@ def retrieve_context(
                     "observations": [],
                 }
 
-        obs_meta = obs.get("metadata") or {}
-        grouped[group_key]["observations"].append({
-            "id": obs_id,
-            "text": obs.get("text"),
-            "timestamp": obs.get("timestamp"),
-            "topics": obs.get("topics", []),
-            "entities": obs.get("entities", []),
-            "intent": obs.get("intent", ""),
-            "status": obs_meta.get("status", "active"),
-            "superseded_by": obs_meta.get("superseded_by"),
-            "score": obs["_relevance_score"],
-        })
+        grouped[group_key]["observations"].append(_obs_to_ctx_item(obs, obs["_relevance_score"]))
 
     # Add directly matched episodes that were not already represented via top_obs
-    max_expanded_members = max(top_k_observations, 6)
+    max_expanded_members = max(top_k_observations, 10 if include_history else 8)
     for ep in top_eps:
         ep_id = ep.get("episode_id")
         if ep_id and ep_id not in grouped:
@@ -640,22 +939,12 @@ def retrieve_context(
                     continue
                 if not include_ineligible and (not is_observation_eligible(member) or is_observation_expired(member)):
                     continue
-                m_meta = member.get("metadata") or {}
                 m_score = obs_score_map.get(oid)
                 if m_score is None:
-                    m_score = score_observation(pq, member)
+                    m_score = score_observation(active_pq, member, superseded_penalty=sup_penalty)
                     obs_score_map[oid] = m_score
-                ep_obs_list.append({
-                    "id": oid,
-                    "text": member.get("text"),
-                    "timestamp": member.get("timestamp"),
-                    "topics": member.get("topics", []),
-                    "entities": member.get("entities", []),
-                    "intent": member.get("intent", ""),
-                    "status": m_meta.get("status", "active"),
-                    "superseded_by": m_meta.get("superseded_by"),
-                    "score": m_score,
-                })
+                is_partial = _has_unreplaced_clauses(member, obs_by_id, aliases=pq.get("aliases"))
+                ep_obs_list.append(_obs_to_ctx_item(member, m_score, partial_superseded=is_partial))
             if len(ep_obs_list) > max_expanded_members:
                 # Preserve founding obs + highest-scoring remaining observations
                 first = ep_obs_list[0]
@@ -674,7 +963,8 @@ def retrieve_context(
                 "observations": ep_obs_list,
             }
 
-    # Guarantee each matched episode retains its founding observation (if eligible & unexpired)
+    # Also expand unreplaced multi-spec superseded notes & founding obs in every matched episode
+    max_expanded_members = max(top_k_observations, 10 if include_history else 8)
     for ep_id, entry in grouped.items():
         if ep_id == "standalone":
             continue
@@ -682,26 +972,31 @@ def retrieve_context(
         if not parent_ep or not parent_ep.get("related_observations"):
             continue
         seen_ids = {o.get("id") for o in entry["observations"]}
-        origin_id = parent_ep["related_observations"][0]
-        if origin_id not in seen_ids and origin_id in obs_by_id:
-            origin_obs = obs_by_id[origin_id]
-            if not include_ineligible and (not is_observation_eligible(origin_obs) or is_observation_expired(origin_obs)):
+        rel_ids = parent_ep["related_observations"]
+        # Mark existing items if they are partial-supersession bundles
+        for item in entry["observations"]:
+            orig = obs_by_id.get(item.get("id"))
+            if orig and _has_unreplaced_clauses(orig, obs_by_id, aliases=pq.get("aliases")):
+                item["partial_superseded"] = True
+        for oid in rel_ids:
+            if oid in seen_ids or len(entry["observations"]) >= max_expanded_members:
                 continue
-            o_meta = origin_obs.get("metadata") or {}
-            o_score = obs_score_map.get(origin_id)
-            if o_score is None:
-                o_score = score_observation(pq, origin_obs)
-            entry["observations"].append({
-                "id": origin_id,
-                "text": origin_obs.get("text"),
-                "timestamp": origin_obs.get("timestamp"),
-                "topics": origin_obs.get("topics", []),
-                "entities": origin_obs.get("entities", []),
-                "intent": origin_obs.get("intent", ""),
-                "status": o_meta.get("status", "active"),
-                "superseded_by": o_meta.get("superseded_by"),
-                "score": o_score,
-            })
+            member = obs_by_id.get(oid)
+            if not member:
+                continue
+            if not include_ineligible and (not is_observation_eligible(member) or is_observation_expired(member)):
+                continue
+            is_partial = _has_unreplaced_clauses(member, obs_by_id, aliases=pq.get("aliases"))
+            if not include_history and not is_partial and oid != rel_ids[0]:
+                # Keep active members of directly matched episode when slots allow
+                if (member.get("metadata") or {}).get("status") == "superseded":
+                    continue
+            m_score = obs_score_map.get(oid)
+            if m_score is None:
+                m_score = score_observation(active_pq, member, superseded_penalty=sup_penalty)
+                obs_score_map[oid] = m_score
+            entry["observations"].append(_obs_to_ctx_item(member, m_score, partial_superseded=is_partial))
+            seen_ids.add(oid)
 
     results = list(grouped.values())
     results.sort(key=lambda x: x["score"], reverse=True)
@@ -719,14 +1014,28 @@ def format_retrieved_context_for_prompt(
 
     lines = []
     if stable_items:
-        lines.append("Stable User Memory (durable facts & preferences):")
-        for item in stable_items:
-            cat = item.get("category", "fact")
-            txt = str(item.get("text") or "").strip()
-            sid = item.get("id", "")
-            pin_tag = " [pinned]" if item.get("pinned") else ""
-            lines.append(f"  - [{sid} | {cat}{pin_tag}] \"{txt}\"")
-        lines.append("")
+        active_stable = [it for it in stable_items if it.get("status", "active") == "active"]
+        hist_stable = [it for it in stable_items if it.get("status", "active") != "active"]
+        if active_stable:
+            lines.append("Stable User Memory (active durable facts & preferences):")
+            for item in active_stable:
+                cat = item.get("category", "fact")
+                txt = str(item.get("text") or "").strip()
+                sid = item.get("id", "")
+                pin_tag = " [pinned]" if item.get("pinned") else ""
+                lines.append(f"  - [{sid} | {cat}{pin_tag}] \"{txt}\"")
+            lines.append("")
+        if include_history and hist_stable:
+            lines.append("Superseded / Historical Stable Memory (no longer current):")
+            for item in hist_stable:
+                cat = item.get("category", "fact")
+                txt = str(item.get("text") or "").strip()
+                sid = item.get("id", "")
+                by_sid = item.get("superseded_by")
+                st = str(item.get("status") or "superseded").upper()
+                rep = f"{st} by {by_sid}" if by_sid else st
+                lines.append(f"  - [{sid} | {cat} | {rep}] \"{txt}\"")
+            lines.append("")
 
     for ep in (retrieved_context or []):
         title = ep.get("title", "Untitled Context")
@@ -748,7 +1057,12 @@ def format_retrieved_context_for_prompt(
             ep.get("observations", []),
             key=lambda o: o.get("timestamp") or ""
         )
+        obs_lookup = {o.get("id"): o for o in obs_list if o.get("id")}
         active_obs = [o for o in obs_list if o.get("status") != "superseded"]
+        partial_sup_obs = [
+            o for o in obs_list
+            if o.get("status") == "superseded" and o.get("partial_superseded")
+        ]
         superseded_obs = [o for o in obs_list if o.get("status") == "superseded"]
 
         if active_obs:
@@ -763,7 +1077,7 @@ def format_retrieved_context_for_prompt(
                 lines.append(f"    - [{obs_id}{ts_str}]{intent_str} \"{text}\"")
 
         if include_history and superseded_obs:
-            lines.append("  Superseded History (outdated):")
+            lines.append("  Superseded History (no longer current — historical record only):")
             for obs in superseded_obs:
                 obs_id = obs.get("id", "")
                 ts = obs.get("timestamp", "")
@@ -772,6 +1086,19 @@ def format_retrieved_context_for_prompt(
                 by_id = obs.get("superseded_by")
                 sup_flag = f" [SUPERSEDED by {by_id}]" if by_id else " [SUPERSEDED]"
                 lines.append(f"    - [{obs_id}{ts_str}]{sup_flag} \"{text}\"")
+                if by_id and by_id in obs_lookup:
+                    repl = obs_lookup[by_id]
+                    r_ts = repl.get("timestamp") or ""
+                    r_txt = str(repl.get("text") or "").strip()[:140]
+                    lines.append(f"      -> Replaced at {r_ts} by [{by_id}]: \"{r_txt}\"")
+        elif partial_sup_obs:
+            lines.append("  Earlier Multi-Spec Notes (replaced spec noted; unreplaced specs below remain valid):")
+            for obs in partial_sup_obs:
+                obs_id = obs.get("id", "")
+                by_id = obs.get("superseded_by")
+                text = obs.get("text", "").strip()
+                sup_tag = f" [partially updated by {by_id}]" if by_id else ""
+                lines.append(f"    - [{obs_id}{sup_tag}] \"{text}\"")
         elif superseded_obs:
             lines.append(f"  Superseded History: {len(superseded_obs)} outdated observation(s) hidden (pass include_history=True to view).")
         lines.append("")

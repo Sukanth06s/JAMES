@@ -67,6 +67,19 @@ _TRANSITION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SPEC_VALUE_TOKEN_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(k|p|hz|khz|mhz|ghz|fps|ms|s|sec|min|hr|hrs|h|m|cm|mm|km|kb|mb|gb|tb|usd|eur|inr|rs|v|a|w|mah|%|x)?\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_REPLACE_CUE_RE = re.compile(
+    r"\b(?:not\s+[a-z0-9_-]{2,20}|instead\s+of|rather\s+than|switched|changed|replaced|migrated|updated)\b",
+    re.IGNORECASE,
+)
+_CONVERSATIONAL_CLARIFICATION_RE = re.compile(
+    r"^\s*(?:i\s+meant\b|i\s+mean\b|sorry,?\s*i\s+meant\b|no,?\s*i\s+meant\b|yes,?\s*(?:for|the)\b|for\s+my\s+[\w\s-]{2,35}$)",
+    re.IGNORECASE,
+)
+
 _VALID_CATEGORIES = {"preference", "goal", "fact", "person", "interest", "decision"}
 _DURABLE_INTENTS = {"preference", "goal", "decision"}
 _EPISODE_BACKED_INTENTS = {
@@ -124,7 +137,7 @@ def _compute_evidence_tier(obs: dict, routing_status: str) -> str | None:
     if not is_observation_eligible(obs) or is_observation_expired(obs):
         return None
     meta = obs.get("metadata") or {}
-    if meta.get("status") == "superseded":
+    if meta.get("status") == "superseded" or meta.get("conversational_only"):
         return None
     if routing_status == "ambiguous":
         return None
@@ -134,6 +147,13 @@ def _compute_evidence_tier(obs: dict, routing_status: str) -> str | None:
 
     intent = str(obs.get("intent") or "").strip().lower()
     if is_inquiry_intent(intent):
+        return None
+    if (
+        _CONVERSATIONAL_CLARIFICATION_RE.match(text)
+        and len(text.split()) <= 10
+        and not _SPEC_VALUE_TOKEN_RE.search(text)
+        and not (meta.get("stable_action") in {"add", "update", "delete"} and meta.get("stable_fact"))
+    ):
         return None
 
     confirmations = int(meta.get("confirmations") or 1)
@@ -311,6 +331,35 @@ def _extract_transition_old_term(text: str) -> str:
     return m.group(1).strip(" .,;:").lower()
 
 
+def _extract_value_tokens(text: str) -> set[str]:
+    """Extract normalized numeric/unit spec tokens (e.g. '4k', '1080p', '60fps', '50000') for conflict diffing."""
+    vals: set[str] = set()
+    for num, unit in _SPEC_VALUE_TOKEN_RE.findall(text or ""):
+        vals.add(f"{num}{(unit or '').lower()}")
+    return vals
+
+
+def _has_value_or_state_contradiction(
+    new_text: str,
+    raw_text: str,
+    old_text: str,
+    obs_intent: str = "",
+    hint_action: str = "",
+    old_term: str = "",
+) -> bool:
+    """Detect value/spec updates (e.g. 4k -> 1080p) so high cosine similarity never degrades into NOOP."""
+    if old_term or obs_intent == "update" or hint_action == "update":
+        return True
+    if _EXPLICIT_REPLACE_CUE_RE.search(raw_text or ""):
+        return True
+    new_vals = _extract_value_tokens(f"{raw_text} {new_text}")
+    old_vals = _extract_value_tokens(old_text)
+    if new_vals != old_vals and (new_vals or old_vals):
+        # e.g. '4k, 60fps' vs '1080p, 60fps' (one changed, or value swapped)
+        return True
+    return False
+
+
 def _is_expired_item(item: dict) -> bool:
     vu = item.get("valid_until")
     if not vu:
@@ -439,9 +488,21 @@ def derive_stable_memory_from_observation(
             return exact_match
 
         best_sim, best_item = top_neighbors[0] if top_neighbors else (0.0, None)
+        best_has_conflict = (
+            _has_value_or_state_contradiction(
+                new_text=text,
+                raw_text=raw_text,
+                old_text=str(best_item.get("text") or ""),
+                obs_intent=obs_intent,
+                hint_action=hint_action,
+                old_term=old_term,
+            )
+            if best_item is not None
+            else False
+        )
 
-        # NOOP: semantically identical (>= 0.88) and no transition/negation
-        if best_item is not None and best_sim >= _NOOP_SIM_THRESHOLD and not old_term:
+        # NOOP: semantically identical (>= 0.88) ONLY when values/specs and state match (no update/spec change)
+        if best_item is not None and best_sim >= _NOOP_SIM_THRESHOLD and not best_has_conflict:
             src_ids = list(best_item.get("source_obs_ids") or [])
             if obs_id and obs_id not in src_ids:
                 src_ids.append(obs_id)
@@ -459,7 +520,8 @@ def derive_stable_memory_from_observation(
 
         # SUPERSEDE (bi-temporal conflict resolution):
         # 1. Explicit "switched/migrated from X to Y" matching neighbor mentioning X
-        # 2. Same non-empty attribute + overlapping canonical entity (or same base id)
+        # 2. High-similarity spec/value conflict (e.g. 4k -> 1080p at sim=0.95)
+        # 3. Same non-empty attribute + overlapping canonical entity (or same base id)
         conflict_targets: list[tuple[dict, str]] = []
         if old_term:
             old_tokens = tokenize(old_term, aliases=aliases)
@@ -483,11 +545,26 @@ def derive_stable_memory_from_observation(
                         or (not obs_ent_canon and not item_ent_canon and item.get("category") == cat)
                     )
                 )
-                if same_id or (same_attr_ent and (obs_intent == "update" or hint_action == "update" or sim < _UPDATE_SIM_THRESHOLD)):
+                val_conflict = (
+                    sim >= _UPDATE_SIM_THRESHOLD
+                    and _has_value_or_state_contradiction(
+                        new_text=text,
+                        raw_text=raw_text,
+                        old_text=str(item.get("text") or ""),
+                        obs_intent=obs_intent,
+                        hint_action=hint_action,
+                        old_term=old_term,
+                    )
+                )
+                if same_id or val_conflict or (same_attr_ent and (obs_intent == "update" or hint_action == "update" or sim < _UPDATE_SIM_THRESHOLD)):
                     # Never silently supersede a pinned preference via casual inferred remark
                     if item.get("pinned") and evidence_tier not in {"explicit_stated"} and obs_intent != "update":
                         continue
-                    reason_tag = "same_id_conflict" if same_id else f"attribute_conflict({attr})"
+                    reason_tag = (
+                        "same_id_conflict"
+                        if same_id
+                        else ("value_spec_update" if val_conflict else f"attribute_conflict({attr})")
+                    )
                     conflict_targets.append((item, reason_tag))
 
         if conflict_targets:
@@ -496,6 +573,7 @@ def derive_stable_memory_from_observation(
             if (
                 not old_term
                 and not is_delete_stmt
+                and not best_has_conflict
                 and obs_intent != "update"
                 and hint_action != "update"
                 and best_item is primary_old
@@ -856,11 +934,13 @@ def forget_stable_memory(item_id: str, hard_delete: bool = False) -> bool:
 def retrieve_stable_memory(
     query_tokens: set[str],
     query_vec,
-    top_k: int = 4,
+    top_k: int = 6,
     threshold: float = 0.25,
     include_history: bool = False,
+    boost_episode_ids: set[str] | None = None,
+    boost_obs_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank Stable User Memory items via cached (N, D) matrix matmul + canonical lexical overlap."""
+    """Rank Stable User Memory items via cached (N, D) matrix matmul + canonical lexical/rare overlap + episode affinity."""
     raw_items = list_stable_memory(include_inactive=include_history)
     if not raw_items:
         return []
@@ -874,24 +954,47 @@ def retrieve_stable_memory(
     aliases = get_active_aliases()
     canon_query = canonicalize_tokens(query_tokens, aliases=aliases)
     dense_map = _score_neighbors(query_vec, items)
-    scored: list[dict[str, Any]] = []
+
+    # Precompute canonical token doc-freq across active/visible stable items
+    token_df: dict[str, int] = {}
+    parsed_items: list[tuple[dict[str, Any], set[str]]] = []
     for item in items:
         txt = str(item.get("text") or "").strip()
         if not txt:
             continue
-        iid = str(item.get("id") or "")
-        dense_sim = dense_map.get(iid, 0.0)
         item_tokens = canonicalize_tokens(
             list(tokenize(txt, aliases=aliases)) + list(item.get("entities") or []) + list(item.get("topics") or []),
             aliases=aliases,
         )
-        lex_sim = (len(canon_query & item_tokens) / len(canon_query)) if canon_query else 0.0
+        for t in item_tokens:
+            token_df[t] = token_df.get(t, 0) + 1
+        parsed_items.append((item, item_tokens))
+
+    ep_boost_set = {str(x) for x in (boost_episode_ids or []) if x and x != "standalone"}
+    obs_boost_set = {str(x) for x in (boost_obs_ids or []) if x}
+    rare_cutoff = max(2, len(parsed_items) // 5) if len(parsed_items) >= 5 else 1
+
+    scored: list[dict[str, Any]] = []
+    for item, item_tokens in parsed_items:
+        iid = str(item.get("id") or "")
+        dense_sim = dense_map.get(iid, 0.0)
+        shared = canon_query & item_tokens
+        lex_sim = (len(shared) / len(canon_query)) if canon_query else 0.0
+        rare_hits = [t for t in shared if len(t) >= 4 and 1 <= token_df.get(t, 0) <= rare_cutoff]
+        rare_bonus = min(0.28, 0.22 + 0.06 * (len(rare_hits) - 1)) if rare_hits else 0.0
+
+        ep_affinity = 0.0
+        item_ep = str(item.get("episode_id") or "")
+        item_srcs = {str(o) for o in (item.get("source_obs_ids") or []) if o}
+        if (item_ep and item_ep in ep_boost_set) or bool(item_srcs & obs_boost_set):
+            ep_affinity = 0.22
+
         conf = float(item.get("confidence") or 0.8)
-        score = (0.70 * dense_sim) + (0.22 * lex_sim) + (0.08 * conf)
+        score = (0.68 * dense_sim) + (0.24 * lex_sim) + (0.08 * conf) + rare_bonus + ep_affinity
         if item.get("pinned"):
             score += 0.05
         if item.get("status", "active") != "active":
-            score *= 0.50
+            score *= 0.85 if include_history else 0.50
         if score >= threshold:
             scored.append({**item, "_relevance_score": round(score, 4)})
 

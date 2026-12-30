@@ -43,6 +43,7 @@ from core.retrieval import (
     format_retrieved_context_for_prompt,
     retrieve_relevant_episodes,
     retrieve_relevant_observations,
+    wants_history_context,
 )
 from core.security import has_sensitive_data
 from core.stable_memory import (
@@ -197,7 +198,7 @@ def chat(request: ChatRequest):
 
 @app.get("/retrieve")
 def get_retrieve(q: str):
-    return retrieve_context(query_or_message=q)
+    return retrieve_context(query_or_message=q, include_history=wants_history_context(q))
 
 @app.post("/retrieve")
 def post_retrieve(request: RetrieveRequest):
@@ -205,7 +206,8 @@ def post_retrieve(request: RetrieveRequest):
         query_or_message=request.query,
         conversation=request.conversation,
         top_k_episodes=request.top_k_episodes,
-        top_k_observations=request.top_k_observations
+        top_k_observations=request.top_k_observations,
+        include_history=wants_history_context(request.query, conversation=request.conversation),
     )
 
 @app.get("/episodes")
@@ -488,6 +490,8 @@ def clear_memory_endpoint():
 _VOICE_SYSTEM_PROMPT = (
     "You are JAMES, a helpful voice-interactive AI assistant. "
     "Reply in concise, natural spoken sentences suitable for text-to-speech. "
+    "Treat Memory context and prior user statements as your only factual evidence; "
+    "if memory does not state a requested past value or reason, say so instead of guessing. "
     "Do not use Markdown, code blocks, bullet lists, or emojis."
 )
 
@@ -930,21 +934,38 @@ class VoiceSession:
         try:
             def _fetch_context():
                 pq = prepare_query(command, conversation=history_snapshot)
+                history_mode = wants_history_context(command, conversation=history_snapshot)
                 ret = retrieve_context(
                     command,
                     conversation=history_snapshot,
                     prepared_query=pq,
+                    include_history=history_mode,
                 )
+                boost_eps = {
+                    str(e.get("episode_id"))
+                    for e in (ret or [])
+                    if e.get("episode_id") and e.get("episode_id") != "standalone"
+                }
+                boost_obs = {
+                    str(o.get("id"))
+                    for e in (ret or [])
+                    for o in (e.get("observations") or [])
+                    if o.get("id")
+                }
                 stable = retrieve_stable_memory(
                     query_tokens=pq.get("tokens", set()),
                     query_vec=pq.get("vector"),
-                    top_k=4,
+                    top_k=6,
+                    include_history=history_mode,
+                    boost_episode_ids=boost_eps,
+                    boost_obs_ids=boost_obs,
                 )
-                return ret, stable
+                return ret, stable, history_mode
 
-            retrieved, stable_matches = await asyncio.to_thread(_fetch_context)
+            retrieved, stable_matches, history_mode = await asyncio.to_thread(_fetch_context)
             formatted_retrieval = format_retrieved_context_for_prompt(
                 retrieved,
+                include_history=history_mode,
                 stable_items=stable_matches,
             )
             preset = MODEL_PRESETS.get(self.model_tier, MODEL_PRESETS["fast"])

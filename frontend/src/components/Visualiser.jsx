@@ -39,114 +39,244 @@ const TYPE_LABELS = {
     stable: "Core Fact",
 };
 
-function computeLayout(graph, expandedIds, customPos) {
-    const positions = {};
-    if (!graph) return { positions, visibleNodeIds: new Set(), orphanLabelPos: null };
+function isOutdatedNode(node) {
+    return (
+        node &&
+        (node.type === "observation" || node.type === "stable") &&
+        (node.status === "superseded" || node.health === "superseded")
+    );
+}
 
+function resolveStableClusterOwners(nodes, edges) {
+    const owners = {};
+    const groupIds = new Set(
+        nodes.filter((n) => n.type === "episode" || n.type === "candidate").map((n) => n.id)
+    );
+    const obsParent = {};
+    for (const n of nodes) {
+        if (n.type === "observation" && n.parent_id && groupIds.has(n.parent_id)) {
+            obsParent[n.id] = n.parent_id;
+        }
+    }
+    for (const n of nodes) {
+        if (n.type !== "stable") continue;
+        if (n.episode_id && groupIds.has(n.episode_id)) {
+            owners[n.id] = n.episode_id;
+            continue;
+        }
+        const matchedSrc = (n.source_obs_ids || []).find((oid) => obsParent[oid]);
+        if (matchedSrc) {
+            owners[n.id] = obsParent[matchedSrc];
+            continue;
+        }
+        const relEdge = (edges || []).find(
+            (e) =>
+                (e.type === "episode_anchor" && e.target === n.id && groupIds.has(e.source)) ||
+                (e.type === "derived_from" && e.target === n.id && obsParent[e.source])
+        );
+        if (relEdge) {
+            owners[n.id] = relEdge.type === "episode_anchor" ? relEdge.source : obsParent[relEdge.source];
+        }
+    }
+    return owners;
+}
+
+function computeLayout(graph, expandedIds, customPos, { showOutdated = false, lens = "all" } = {}) {
+    const positions = {};
+    const visibleNodeIds = new Set();
+    if (!graph) {
+        return { positions, visibleNodeIds, orphanLabelPos: null, globalStableLabelPos: null, candLabelPos: null };
+    }
+
+    const revealOutdated = showOutdated || lens === "superseded";
     const nodes = graph.nodes || [];
+    const edges = graph.edges || [];
     const episodes = nodes.filter((n) => n.type === "episode");
     const candidates = nodes.filter((n) => n.type === "candidate");
-    const stables = nodes.filter((n) => n.type === "stable");
-    const observations = nodes.filter((n) => n.type === "observation");
+    const stables = nodes.filter((n) => n.type === "stable" && (revealOutdated || !isOutdatedNode(n)));
+    const observations = nodes.filter((n) => n.type === "observation" && (revealOutdated || !isOutdatedNode(n)));
 
-    // 1. Place Episodes in a spacious ring (or centered if only 1)
-    if (episodes.length === 1) {
-        positions[episodes[0].id] = { x: -40, y: -10 };
-    } else if (episodes.length > 1) {
-        const epRadius = Math.max(155, 105 + episodes.length * 42);
-        episodes.forEach((ep, i) => {
-            const angle = -Math.PI / 2 + (2 * Math.PI * i) / episodes.length;
-            positions[ep.id] = {
-                x: Math.cos(angle) * epRadius,
-                y: Math.sin(angle) * epRadius * 0.85,
-            };
-        });
-    }
-
-    // 2. Place Stable Memory items in an inner core ring / upper anchor
-    if (stables.length > 0) {
-        if (episodes.length <= 1) {
-            const span = Math.min(360, (stables.length - 1) * 115);
-            stables.forEach((s, i) => {
-                positions[s.id] = {
-                    x: -40 - span / 2 + i * (stables.length > 1 ? span / (stables.length - 1) : 0),
-                    y: -175,
-                };
-            });
+    const groupNodes = [...episodes, ...candidates];
+    const stableOwners = resolveStableClusterOwners(nodes, edges);
+    const stablesByCluster = {};
+    const globalStables = [];
+    for (const s of stables) {
+        const owner = stableOwners[s.id];
+        if (owner) {
+            (stablesByCluster[owner] = stablesByCluster[owner] || []).push(s);
         } else {
-            const stRadius = stables.length === 1 ? 0 : Math.min(95, 42 + stables.length * 14);
-            stables.forEach((s, i) => {
-                const angle = -Math.PI / 2 + (2 * Math.PI * i) / stables.length;
-                positions[s.id] = {
-                    x: Math.cos(angle) * stRadius,
-                    y: Math.sin(angle) * stRadius,
-                };
-            });
+            globalStables.push(s);
         }
-    }
-
-    // 3. Place Candidate Episodes along an outer right/lower dashed arc
-    if (candidates.length > 0) {
-        const epOuter = episodes.length <= 1 ? 195 : Math.max(295, 225 + episodes.length * 42);
-        candidates.forEach((cand, i) => {
-            if (episodes.length === 0) {
-                const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, candidates.length);
-                const r = candidates.length === 1 ? 0 : Math.max(120, candidates.length * 42);
-                positions[cand.id] = { x: Math.cos(angle) * r, y: Math.sin(angle) * r };
-            } else if (candidates.length === 1) {
-                positions[cand.id] = { x: epOuter * 0.92, y: 18 };
-            } else {
-                const startA = -Math.PI * 0.35;
-                const endA = Math.PI * 0.45;
-                const t = i / (candidates.length - 1);
-                const angle = startA + (endA - startA) * t;
-                positions[cand.id] = {
-                    x: Math.cos(angle) * epOuter,
-                    y: Math.sin(angle) * epOuter * 0.85,
-                };
-            }
-        });
-    }
-
-    // Apply user drag overrides for primary clusters BEFORE laying out orbiting observations
-    for (const [id, pt] of Object.entries(customPos || {})) {
-        if (positions[id]) {
-            positions[id] = { x: pt.x, y: pt.y };
-        }
-    }
-
-    // 4. Determine visible nodes & lay out orbiting Observations
-    const visibleNodeIds = new Set();
-    for (const n of [...episodes, ...candidates, ...stables]) {
-        visibleNodeIds.add(n.id);
     }
 
     const obsByParent = {};
     const orphanObs = [];
     for (const o of observations) {
-        if (o.parent_id && positions[o.parent_id]) {
+        if (o.parent_id && groupNodes.some((g) => g.id === o.parent_id)) {
             (obsByParent[o.parent_id] = obsByParent[o.parent_id] || []).push(o);
         } else {
             orphanObs.push(o);
         }
     }
 
+    // Estimate each cluster island's spatial radius so nothing collides horizontally or vertically
+    const footprint = {};
+    const calcRingGeometry = (grp) => {
+        const sz = grp.size || 30;
+        const isExp = expandedIds.has(grp.id);
+        const childCount = isExp ? (obsByParent[grp.id]?.length || 0) : 0;
+        const crownCount = stablesByCluster[grp.id]?.length || 0;
+
+        // Notes live primarily in lower hemisphere when Core Facts occupy the upper crown
+        const firstArcCount = Math.min(childCount, 6);
+        const arcSpan = crownCount > 0 ? Math.PI * 0.88 : Math.PI * 1.78;
+        const rNotes1 =
+            childCount > 0
+                ? Math.max(sz + 104, 148, (firstArcCount * 126) / Math.max(1.2, arcSpan))
+                : sz + 24;
+        const extraRings = childCount > 6 ? Math.ceil((childCount - 6) / 6) : 0;
+        const maxNoteR = childCount > 0 ? rNotes1 + extraRings * 94 : sz + 24;
+
+        const crownSpan = Math.PI * 0.54;
+        const rCrown =
+            crownCount > 0
+                ? Math.max(
+                      sz + (isExp && childCount > 0 ? 136 : 108),
+                      (crownCount * 148) / Math.max(1.0, crownSpan)
+                  )
+                : 0;
+        const radius = Math.max(150, maxNoteR + 56, rCrown + 56);
+        return { rNotes1, rCrown, radius };
+    };
+
+    for (const grp of groupNodes) {
+        footprint[grp.id] = calcRingGeometry(grp);
+    }
+
+    // 1. Place Episodes cleanly in spacious non-overlapping horizontal/landscape islands
+    if (episodes.length === 1) {
+        positions[episodes[0].id] = { x: 0, y: 20 };
+    } else if (episodes.length === 2) {
+        const fp0 = footprint[episodes[0].id].radius;
+        const fp1 = footprint[episodes[1].id].radius;
+        const sepX = Math.max(540, fp0 + fp1 + 100);
+        positions[episodes[0].id] = { x: -sepX / 2, y: 20 };
+        positions[episodes[1].id] = { x: sepX / 2, y: 20 };
+    } else if (episodes.length > 2) {
+        const cols = episodes.length <= 4 ? 2 : 3;
+        const maxFp = Math.max(...episodes.map((e) => footprint[e.id].radius), 180);
+        const colGap = maxFp * 2 + 110;
+        const rowGap = maxFp * 2 + 120;
+        const rows = Math.ceil(episodes.length / cols);
+        episodes.forEach((ep, i) => {
+            const r = Math.floor(i / cols);
+            const c = i % cols;
+            const rowCount = Math.min(cols, episodes.length - r * cols);
+            const rowW = (rowCount - 1) * colGap;
+            positions[ep.id] = {
+                x: -rowW / 2 + c * colGap + (r % 2 === 1 ? colGap * 0.14 : 0),
+                y: -((rows - 1) * rowGap) / 2 + r * rowGap,
+            };
+        });
+    }
+
+    // 2. Place Waiting Groups cleanly in a dedicated right-hand column (or center grid if 0 episodes)
+    let candLabelPos = null;
+    if (candidates.length > 0) {
+        const maxCandFp = Math.max(...candidates.map((c) => footprint[c.id].radius), 150);
+        if (episodes.length === 0) {
+            const cols = candidates.length <= 2 ? candidates.length : 3;
+            const gapX = maxCandFp * 2 + 95;
+            const gapY = maxCandFp * 2 + 95;
+            candidates.forEach((cand, i) => {
+                const r = Math.floor(i / cols);
+                const c = i % cols;
+                const rowCount = Math.min(cols, candidates.length - r * cols);
+                positions[cand.id] = {
+                    x: -((rowCount - 1) * gapX) / 2 + c * gapX,
+                    y: r * gapY,
+                };
+            });
+        } else {
+            const maxEpRight = episodes.reduce(
+                (m, ep) => Math.max(m, (positions[ep.id]?.x || 0) + footprint[ep.id].radius),
+                0
+            );
+            const candX = maxEpRight + maxCandFp + 115;
+            const gapY = maxCandFp * 2 + 65;
+            const startY = -((candidates.length - 1) * gapY) / 2 + 20;
+            candLabelPos = { x: candX, y: startY - maxCandFp - 22 };
+            candidates.forEach((cand, i) => {
+                positions[cand.id] = { x: candX, y: startY + i * gapY };
+            });
+        }
+    }
+
+    // Apply user drag overrides for primary clusters BEFORE placing orbiting Notes & Core Facts
+    for (const [id, pt] of Object.entries(customPos || {})) {
+        if (positions[id]) {
+            positions[id] = { x: pt.x, y: pt.y };
+        }
+    }
+
+    for (const grp of groupNodes) {
+        visibleNodeIds.add(grp.id);
+    }
+
+    // 3. Place each cluster's Core Facts cleanly in an UPPER CROWN arc strictly above equator (-134° to -46°)
+    for (const [cid, ownedStables] of Object.entries(stablesByCluster)) {
+        const center = positions[cid];
+        if (!center) continue;
+        const { rCrown } = footprint[cid];
+        const n = ownedStables.length;
+        const minA = -Math.PI * 0.74;
+        const maxA = -Math.PI * 0.26;
+        ownedStables.forEach((s, idx) => {
+            visibleNodeIds.add(s.id);
+            if (customPos && customPos[s.id]) {
+                positions[s.id] = customPos[s.id];
+                return;
+            }
+            const angle = n === 1 ? -Math.PI / 2 : minA + ((maxA - minA) * idx) / (n - 1);
+            positions[s.id] = {
+                x: center.x + Math.cos(angle) * rCrown,
+                y: center.y + Math.sin(angle) * rCrown,
+            };
+        });
+    }
+
+    // 4. Place expanded Notes strictly in the LOWER hemisphere (+11° to +169°) when a crown exists above
     for (const [pid, children] of Object.entries(obsByParent)) {
         if (!expandedIds.has(pid)) continue;
-        const parentNode = nodes.find((n) => n.id === pid);
         const center = positions[pid];
-        const baseR = (parentNode?.size || 30) + 52;
+        if (!center) continue;
+        const hasCrown = (stablesByCluster[pid]?.length || 0) > 0;
+        const { rNotes1 } = footprint[pid];
+
         children.forEach((child, idx) => {
             visibleNodeIds.add(child.id);
             if (customPos && customPos[child.id]) {
                 positions[child.id] = customPos[child.id];
                 return;
             }
-            const ring = Math.floor(idx / 8);
-            const inRing = Math.min(8, children.length - ring * 8);
-            const posInRing = idx % 8;
-            const r = baseR + ring * 34;
-            const angle = -Math.PI * 0.78 + (2 * Math.PI * posInRing) / Math.max(1, inRing) + ring * 0.35;
+            const ring = Math.floor(idx / 6);
+            const countInRing = Math.min(6, children.length - ring * 6);
+            const posInRing = idx % 6;
+            const r = rNotes1 + ring * 94;
+
+            let angle;
+            if (hasCrown) {
+                const startA = Math.PI * 0.06 + ring * 0.05;
+                const endA = Math.PI * 0.94 - ring * 0.05;
+                angle = countInRing === 1 ? Math.PI * 0.36 : startA + ((endA - startA) * posInRing) / (countInRing - 1);
+            } else {
+                const startA = -Math.PI * 0.72 + ring * 0.26;
+                angle = startA + (2 * Math.PI * posInRing) / Math.max(1, countInRing);
+                if (Math.abs(angle - Math.PI / 2) < 0.20) {
+                    angle += 0.26;
+                }
+            }
+
             positions[child.id] = {
                 x: center.x + Math.cos(angle) * r,
                 y: center.y + Math.sin(angle) * r,
@@ -154,24 +284,42 @@ function computeLayout(graph, expandedIds, customPos) {
         });
     }
 
-    // 5. Place Orphan Observations in a tidy left-side column
-    let orphanLabelPos = null;
-    if (orphanObs.length > 0) {
-        const minX = Object.values(positions).reduce((m, p) => Math.min(m, p.x), -100);
-        const trayX = minX - 150;
-        const startY = -((orphanObs.length - 1) * 44) / 2;
-        orphanLabelPos = { x: trayX, y: startY - 38 };
-        orphanObs.forEach((o, i) => {
-            visibleNodeIds.add(o.id);
-            if (customPos && customPos[o.id]) {
-                positions[o.id] = customPos[o.id];
-            } else {
-                positions[o.id] = { x: trayX, y: startY + i * 44 };
-            }
+    // 5. Place Global (unlinked) Core Facts cleanly in a top horizontal rail above everything
+    let globalStableLabelPos = null;
+    if (globalStables.length > 0) {
+        const minY = Array.from(visibleNodeIds).reduce(
+            (m, id) => Math.min(m, positions[id]?.y ?? 0),
+            0
+        );
+        const railY = minY - 195;
+        const gap = 185;
+        const startX = -((globalStables.length - 1) * gap) / 2;
+        globalStableLabelPos = { x: 0, y: railY - 42 };
+        globalStables.forEach((s, i) => {
+            visibleNodeIds.add(s.id);
+            positions[s.id] =
+                customPos && customPos[s.id] ? customPos[s.id] : { x: startX + i * gap, y: railY };
         });
     }
 
-    return { positions, visibleNodeIds, orphanLabelPos };
+    // 6. Place Unlinked Notes in a tidy left-side column
+    let orphanLabelPos = null;
+    if (orphanObs.length > 0) {
+        const minX = Array.from(visibleNodeIds).reduce(
+            (m, id) => Math.min(m, positions[id]?.x ?? 0),
+            0
+        );
+        const trayX = minX - 210;
+        const startY = -((orphanObs.length - 1) * 68) / 2;
+        orphanLabelPos = { x: trayX, y: startY - 42 };
+        orphanObs.forEach((o, i) => {
+            visibleNodeIds.add(o.id);
+            positions[o.id] =
+                customPos && customPos[o.id] ? customPos[o.id] : { x: trayX, y: startY + i * 68 };
+        });
+    }
+
+    return { positions, visibleNodeIds, orphanLabelPos, globalStableLabelPos, candLabelPos };
 }
 
 function diamondPath(cx, cy, r) {
@@ -284,7 +432,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
     const [entityFilter, setEntityFilter] = useState("");
     const [entityQuery, setEntityQuery] = useState("");
     const [expandAll, setExpandAll] = useState(false);
-    const [showOutdated, setShowOutdated] = useState(true);
+    const [showOutdated, setShowOutdated] = useState(false);
     const [expandedIds, setExpandedIds] = useState(() => new Set());
     const [customPos, setCustomPos] = useState({});
 
@@ -292,6 +440,13 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
     const [hoverInfo, setHoverInfo] = useState(null); // { x, y, title, body, health }
     const [dropTargetId, setDropTargetId] = useState(null);
     const [dropActionLabel, setDropActionLabel] = useState("");
+
+    // In-graph Select & Move workflow:
+    // moveMode: false | "pick" (select 1+ notes OR 1 group on canvas) | "target" (click destination group)
+    const [moveMode, setMoveMode] = useState(false);
+    const [moveSelection, setMoveSelection] = useState([]); // array of selected node ids
+    const [moveSelectionType, setMoveSelectionType] = useState(null); // "observation" | "group" | null
+    const [moveManualTarget, setMoveManualTarget] = useState("");
 
     const [reviewMode, setReviewMode] = useState(false);
     const [reviewIndex, setReviewIndex] = useState(0);
@@ -324,13 +479,12 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         return () => ro.disconnect();
     }, [loading]);
 
-    const loadGraph = useCallback(async (opts = {}) => {
-        const incSup = opts.showOutdated !== undefined ? opts.showOutdated : showOutdated;
+    const loadGraph = useCallback(async () => {
         try {
             setError("");
             const data = await getMemoryGraph({
-                includeSuperseded: incSup,
-                includeStableHistory: incSup,
+                includeSuperseded: true,
+                includeStableHistory: true,
             });
             setGraph(data);
             const eps = (data?.nodes || []).filter((n) => n.type === "episode");
@@ -344,13 +498,13 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         } finally {
             setLoading(false);
         }
-    }, [showOutdated]);
+    }, []);
 
     useEffect(() => {
         let cancelled = false;
         getMemoryGraph({
-            includeSuperseded: showOutdated,
-            includeStableHistory: showOutdated,
+            includeSuperseded: true,
+            includeStableHistory: true,
         })
             .then((data) => {
                 if (!cancelled) {
@@ -371,7 +525,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         return () => {
             cancelled = true;
         };
-    }, [showOutdated]);
+    }, []);
 
     // Auto-expand parents when user switches to a health lens or clicks Expand all
     const effectiveExpanded = useMemo(() => {
@@ -421,8 +575,8 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
     );
 
     const layout = useMemo(
-        () => computeLayout(graph, effectiveExpanded, customPos),
-        [graph, effectiveExpanded, customPos]
+        () => computeLayout(graph, effectiveExpanded, customPos, { showOutdated, lens }),
+        [graph, effectiveExpanded, customPos, showOutdated, lens]
     );
 
     const fitCamera = useCallback((customLayout = null) => {
@@ -439,14 +593,14 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         const h = Math.max(280, rect.height || 540);
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
         for (const p of pts) {
-            minX = Math.min(minX, p.x - 85);
-            maxX = Math.max(maxX, p.x + 85);
-            minY = Math.min(minY, p.y - 75);
-            maxY = Math.max(maxY, p.y + 75);
+            minX = Math.min(minX, p.x - 135);
+            maxX = Math.max(maxX, p.x + 135);
+            minY = Math.min(minY, p.y - 95);
+            maxY = Math.max(maxY, p.y + 95);
         }
-        const bw = Math.max(240, maxX - minX);
-        const bh = Math.max(200, maxY - minY);
-        const k = Math.max(0.45, Math.min(1.25, Math.min((w * 0.86) / bw, (h * 0.84) / bh)));
+        const bw = Math.max(280, maxX - minX);
+        const bh = Math.max(220, maxY - minY);
+        const k = Math.max(0.35, Math.min(1.18, Math.min((w * 0.88) / bw, (h * 0.85) / bh)));
         setCamera({ x: (minX + maxX) / 2, y: (minY + maxY) / 2, k });
     }, [layout]);
 
@@ -502,6 +656,119 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         setReviewIndex(nextIdx);
         focusNode(flagged[nextIdx].id);
     };
+
+    // Neighbor focus set when inspecting a single node cleanly (outside filter/move-target)
+    const focusedNeighborhood = useMemo(() => {
+        if (!selected || selected.kind !== "node" || moveMode === "target") return null;
+        const focusId = selected.id;
+        const keep = new Set([focusId]);
+        for (const e of graph?.edges || []) {
+            if (e.source === focusId) keep.add(e.target);
+            else if (e.target === focusId) keep.add(e.source);
+        }
+        return keep;
+    }, [selected, graph, moveMode]);
+
+    // Valid target episodes/candidates for current Move Mode selection
+    const validMoveTargetIds = useMemo(() => {
+        const out = new Set();
+        if (!moveSelection.length) return out;
+        if (moveSelectionType === "group") {
+            const srcId = moveSelection[0];
+            for (const g of groupOptions) {
+                if (g.id !== srcId) out.add(g.id);
+            }
+            return out;
+        }
+        if (moveSelectionType === "observation") {
+            const parents = new Set(moveSelection.map((id) => nodeMap[id]?.parent_id || "__none__"));
+            const soleCommonParent = parents.size === 1 ? Array.from(parents)[0] : null;
+            for (const g of groupOptions) {
+                if (soleCommonParent && soleCommonParent !== "__none__" && g.id === soleCommonParent) continue;
+                out.add(g.id);
+            }
+        }
+        return out;
+    }, [moveSelection, moveSelectionType, groupOptions, nodeMap]);
+
+    const exitMoveMode = useCallback(() => {
+        setMoveMode(false);
+        setMoveSelection([]);
+        setMoveSelectionType(null);
+        setMoveManualTarget("");
+    }, []);
+
+    const startSelectAndMove = useCallback((initialNode = null) => {
+        setConfirmAction(null);
+        setMoveManualTarget("");
+        if (initialNode) {
+            if (initialNode.type === "observation") {
+                setMoveSelection([initialNode.id]);
+                setMoveSelectionType("observation");
+                setMoveMode("target");
+                return;
+            }
+            if (initialNode.type === "episode" || initialNode.type === "candidate") {
+                setMoveSelection([initialNode.id]);
+                setMoveSelectionType("group");
+                setMoveMode("target");
+                return;
+            }
+        }
+        setMoveSelection([]);
+        setMoveSelectionType(null);
+        setMoveMode("pick");
+    }, []);
+
+    const toggleNodeForMove = useCallback((node) => {
+        if (!node) return;
+        if (node.type === "observation") {
+            setMoveSelection((prev) => {
+                const base = moveSelectionType === "group" ? [] : prev;
+                const next = base.includes(node.id)
+                    ? base.filter((id) => id !== node.id)
+                    : [...base, node.id];
+                setMoveSelectionType(next.length > 0 ? "observation" : null);
+                return next;
+            });
+            return;
+        }
+        if (node.type === "episode" || node.type === "candidate") {
+            setMoveSelection((prev) => {
+                const already = moveSelectionType === "group" && prev[0] === node.id;
+                if (already) {
+                    setMoveSelectionType(null);
+                    return [];
+                }
+                setMoveSelectionType("group");
+                return [node.id];
+            });
+        }
+    }, [moveSelectionType]);
+
+    const selectGroupNotesForMove = useCallback((groupNode) => {
+        if (!groupNode) return;
+        const revealOutdated = showOutdated || lens === "superseded";
+        const obsIds = (groupNode.related_observations || []).filter((oid) => {
+            const o = nodeMap[oid];
+            return o && (revealOutdated || !isOutdatedNode(o));
+        });
+        if (!obsIds.length) return;
+        setExpandedIds((prev) => new Set(prev).add(groupNode.id));
+        setMoveSelectionType("observation");
+        setMoveSelection(obsIds);
+        setMoveMode("pick");
+    }, [nodeMap, showOutdated, lens]);
+
+    useEffect(() => {
+        const onKeyDown = (ev) => {
+            if (ev.key === "Escape" && moveMode) {
+                exitMoveMode();
+            }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [moveMode, exitMoveMode]);
 
     // Filtering visibility / dimming
     const matchesFilter = useCallback((node) => {
@@ -665,8 +932,12 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
 
         if (d.mode === "pan") {
             if (!d.moved) {
-                setSelected(null);
-                setConfirmAction(null);
+                if (moveMode === "target") {
+                    setMoveMode("pick");
+                } else if (!moveMode) {
+                    setSelected(null);
+                    setConfirmAction(null);
+                }
             }
             return;
         }
@@ -674,6 +945,36 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
         if (d.mode === "node") {
             if (!d.moved) {
                 const n = d.node;
+                if (moveMode === "target") {
+                    if (validMoveTargetIds.has(n.id)) {
+                        await execBatchMove(n.id);
+                    } else if (n.type === "episode" || n.type === "candidate") {
+                        setExpandedIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(n.id)) next.delete(n.id);
+                            else next.add(n.id);
+                            return next;
+                        });
+                    }
+                    return;
+                }
+                if (moveMode === "pick") {
+                    if (n.type === "observation") {
+                        toggleNodeForMove(n);
+                        setSelected({ kind: "node", id: n.id });
+                        return;
+                    }
+                    if (n.type === "episode" || n.type === "candidate") {
+                        setExpandedIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(n.id)) next.delete(n.id);
+                            else next.add(n.id);
+                            return next;
+                        });
+                        setSelected({ kind: "node", id: n.id });
+                        return;
+                    }
+                }
                 setSelected({ kind: "node", id: n.id });
                 setConfirmAction(null);
                 setMoveTargetId("");
@@ -822,6 +1123,69 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                     : `Moved note to "${nodeMap[finalId]?.short_label || finalId}".`,
                 true
             );
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execBatchMove = async (targetId) => {
+        if (!targetId || !moveSelection.length) return;
+        try {
+            setBusy(true);
+            let finalId = targetId;
+            let promoted = false;
+            let targetTitle = nodeMap[targetId]?.short_label || targetId;
+            if (moveSelectionType === "group") {
+                const res = await mergeGroups(moveSelection[0], targetId);
+                finalId = res.target_id || targetId;
+                promoted = Boolean(res.promoted);
+                targetTitle = res.target?.title || targetTitle;
+                flashNotice(
+                    promoted
+                        ? `Joined & promoted to Episode "${targetTitle}"!`
+                        : `Joined group into "${targetTitle}".`
+                );
+            } else {
+                const count = moveSelection.length;
+                for (const obsId of moveSelection) {
+                    const res = await moveObservationToGroup(obsId, finalId);
+                    finalId = res.target_id || finalId;
+                    if (res.promoted) promoted = true;
+                    if (res.target?.title) targetTitle = res.target.title;
+                }
+                flashNotice(
+                    promoted
+                        ? `Moved ${count} note${count === 1 ? "" : "s"} & promoted to "${targetTitle}"!`
+                        : `Moved ${count} note${count === 1 ? "" : "s"} to "${targetTitle}".`
+                );
+            }
+            exitMoveMode();
+            setCustomPos({});
+            setExpandedIds((prev) => new Set(prev).add(finalId));
+            setSelected({ kind: "node", id: finalId });
+            await loadGraph();
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const execBatchUnlink = async () => {
+        if (moveSelectionType !== "observation" || !moveSelection.length) return;
+        const linked = moveSelection.filter((id) => nodeMap[id]?.parent_id);
+        if (!linked.length) return;
+        try {
+            setBusy(true);
+            for (const obsId of linked) {
+                await detachObservation(obsId);
+            }
+            exitMoveMode();
+            setCustomPos({});
+            flashNotice(`Unlinked ${linked.length} note${linked.length === 1 ? "" : "s"} from group.`);
+            await loadGraph();
         } catch (err) {
             setError(err.message);
         } finally {
@@ -978,6 +1342,16 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                     >
                         + Add
                     </button>
+                    {(graph?.nodes || []).some((n) => n.type === "observation" || n.type === "candidate" || n.type === "episode") && (
+                        <button
+                            type="button"
+                            className={`vis-move-mode-btn ${moveMode ? "active" : ""}`}
+                            onClick={() => (moveMode ? exitMoveMode() : startSelectAndMove(null))}
+                            title="Select notes or groups right on the graph to move or join them"
+                        >
+                            {moveMode ? "✕ Exit Move" : "⇅ Select & Move"}
+                        </button>
+                    )}
                     {flaggedItems.length > 0 && (
                         <button type="button" className="vis-review-btn" onClick={startReviewFlagged}>
                             Review {flaggedItems.length} Flagged
@@ -1254,7 +1628,27 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                 fill="url(#visDotGrid)"
                             />
 
-                            {/* Unlinked tray header */}
+                            {/* Tray headers */}
+                            {layout.globalStableLabelPos && (
+                                <text
+                                    x={layout.globalStableLabelPos.x}
+                                    y={layout.globalStableLabelPos.y}
+                                    textAnchor="middle"
+                                    className="vis-tray-label"
+                                >
+                                    CORE PROFILE
+                                </text>
+                            )}
+                            {layout.candLabelPos && (
+                                <text
+                                    x={layout.candLabelPos.x}
+                                    y={layout.candLabelPos.y}
+                                    textAnchor="middle"
+                                    className="vis-tray-label"
+                                >
+                                    WAITING GROUPS
+                                </text>
+                            )}
                             {layout.orphanLabelPos && (
                                 <text
                                     x={layout.orphanLabelPos.x}
@@ -1276,11 +1670,16 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     const srcNode = nodeMap[edge.source];
                                     const tgtNode = nodeMap[edge.target];
                                     const isSelected = selected?.kind === "edge" && selected.id === edge.id;
-                                    const isDimmed =
+                                    const isFilterDimmed =
                                         hasActiveFilter &&
                                         !matchesFilter(srcNode || {}) &&
                                         !matchesFilter(tgtNode || {}) &&
                                         !(lens !== "all" && edge.health === lens);
+                                    const isFocusDimmed =
+                                        focusedNeighborhood &&
+                                        !focusedNeighborhood.has(edge.source) &&
+                                        !focusedNeighborhood.has(edge.target);
+                                    const isDimmed = isFilterDimmed || (moveMode === "target") || isFocusDimmed;
 
                                     let stroke = pal.edgeDefault;
                                     let dash = "";
@@ -1320,7 +1719,7 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
 
                                     const d = edgeCurvePath(p1, p2, curveOffset);
                                     const mid = edgeMidpoint(p1, p2, curveOffset);
-                                    const opacity = isDimmed ? 0.12 : edge.health === "superseded" ? 0.45 : isSelected ? 1 : 0.82;
+                                    const opacity = isDimmed ? 0.14 : edge.health === "superseded" ? 0.45 : isSelected ? 1 : 0.78;
                                     const pillLabel =
                                         edge.type === "conflict"
                                             ? "CONFLICT"
@@ -1413,7 +1812,14 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     const isSelected = selected?.kind === "node" && selected.id === node.id;
                                     const isDropTarget = dropTargetId === node.id;
                                     const isExpanded = effectiveExpanded.has(node.id);
-                                    const isDimmed = hasActiveFilter && !matchesFilter(node);
+                                    const isCheckedForMove = moveSelection.includes(node.id);
+                                    const isValidMoveDest = moveMode === "target" && validMoveTargetIds.has(node.id);
+                                    const isFilterDimmed = hasActiveFilter && !matchesFilter(node);
+                                    const isTargetDimmed =
+                                        moveMode === "target" && !isValidMoveDest && !isCheckedForMove;
+                                    const isFocusDimmed =
+                                        focusedNeighborhood && !focusedNeighborhood.has(node.id);
+                                    const isDimmed = isFilterDimmed || isTargetDimmed || isFocusDimmed;
                                     const hm = HEALTH_META[node.health] || HEALTH_META.healthy;
 
                                     // Compute child warning dot for collapsed Episode / Candidate
@@ -1424,13 +1830,20 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                         else if (node.health === "orphan") childBadgeColor = "#64748b";
                                     }
 
-                                    const opacity = isDimmed ? 0.16 : node.status === "superseded" ? 0.6 : 1;
+                                    const opacity = isDimmed ? 0.24 : node.status === "superseded" ? 0.68 : 1;
+                                    const cursorStyle = isValidMoveDest
+                                        ? "pointer"
+                                        : moveMode === "pick" && node.type === "observation"
+                                        ? "pointer"
+                                        : node.type === "stable"
+                                        ? "pointer"
+                                        : "grab";
 
                                     return (
                                         <g
                                             key={node.id}
                                             transform={`translate(${pos.x},${pos.y})`}
-                                            style={{ cursor: node.type === "stable" ? "pointer" : "grab", opacity }}
+                                            style={{ cursor: cursorStyle, opacity }}
                                             onPointerDown={(ev) => handleNodePointerDown(ev, node)}
                                             onMouseEnter={(ev) =>
                                                 setHoverInfo({
@@ -1438,7 +1851,15 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                                     y: ev.clientY,
                                                     title: `${TYPE_LABELS[node.type]} · ${node.short_label}`,
                                                     body:
-                                                        node.flags?.length > 0
+                                                        isValidMoveDest
+                                                            ? moveSelectionType === "group"
+                                                                ? `Click to join "${node.short_label}"`
+                                                                : `Click to move ${moveSelection.length} note${moveSelection.length === 1 ? "" : "s"} into "${node.short_label}"`
+                                                            : moveMode === "pick" && node.type === "observation"
+                                                            ? isCheckedForMove
+                                                                ? "Selected for move — click to unselect."
+                                                                : "Click to select this note for moving."
+                                                            : node.flags?.length > 0
                                                             ? node.flags[0].message
                                                             : node.type === "episode"
                                                             ? `Click to ${isExpanded ? "collapse" : "expand"} ${node.obs_count} notes.`
@@ -1453,33 +1874,48 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                             }
                                             onMouseLeave={() => setHoverInfo(null)}
                                         >
-                                            {isDropTarget && (
+                                            {(isDropTarget || isValidMoveDest) && (
                                                 <g pointerEvents="none">
                                                     <circle
                                                         r={node.size + 14}
-                                                        fill="rgba(5,150,105,0.16)"
+                                                        fill={isDropTarget ? "rgba(5,150,105,0.20)" : "rgba(16,185,129,0.11)"}
                                                         stroke="#10b981"
-                                                        strokeWidth="2.8"
+                                                        strokeWidth={isDropTarget ? "3" : "2.4"}
                                                         strokeDasharray="6 3"
                                                     />
                                                     <rect
-                                                        x="-48"
-                                                        y={-(node.size + 38)}
-                                                        width="96"
+                                                        x="-54"
+                                                        y={-(node.size + 39)}
+                                                        width="108"
                                                         height="20"
                                                         rx="10"
                                                         fill="#059669"
                                                     />
                                                     <text
-                                                        y={-(node.size + 24.5)}
+                                                        y={-(node.size + 25.5)}
                                                         textAnchor="middle"
                                                         fontSize="10"
                                                         fontWeight="700"
                                                         fill="#ffffff"
                                                     >
-                                                        {dropActionLabel || "Drop here"}
+                                                        {isDropTarget
+                                                            ? dropActionLabel || "Drop here"
+                                                            : moveSelectionType === "group"
+                                                            ? "Join here"
+                                                            : "Move here"}
                                                     </text>
                                                 </g>
+                                            )}
+
+                                            {isCheckedForMove && (
+                                                <circle
+                                                    r={node.size + 7}
+                                                    fill="none"
+                                                    stroke="#10b981"
+                                                    strokeWidth="2.5"
+                                                    strokeDasharray="4 3"
+                                                    pointerEvents="none"
+                                                />
                                             )}
 
                                             {node.health === "conflict" && (
@@ -1572,8 +2008,8 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                                 </>
                                             )}
 
-                                            {/* Alert indicator badge */}
-                                            {(childBadgeColor || (node.type !== "episode" && node.type !== "candidate" && ["conflict", "weak", "orphan"].includes(node.health))) && (
+                                            {/* Alert indicator badge (hidden when move checkbox occupies corner) */}
+                                            {!moveMode && (childBadgeColor || (node.type !== "episode" && node.type !== "candidate" && ["conflict", "weak", "orphan"].includes(node.health))) && (
                                                 <g transform={`translate(${(node.size || 14) * 0.72},${-(node.size || 14) * 0.72})`}>
                                                     <circle
                                                         r="6.5"
@@ -1583,11 +2019,169 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                                     />
                                                 </g>
                                             )}
+
+                                            {/* Select & Move checkbox / group pill directly on graph nodes */}
+                                            {moveMode === "pick" && node.type === "observation" && (
+                                                <g
+                                                    transform={`translate(${(node.size || 12) * 0.85},${-(node.size || 12) * 0.85})`}
+                                                    pointerEvents="none"
+                                                >
+                                                    <circle
+                                                        r="8.5"
+                                                        fill={isCheckedForMove ? "#059669" : pal.badgeBg}
+                                                        stroke={isCheckedForMove ? "#ffffff" : "#059669"}
+                                                        strokeWidth="1.8"
+                                                    />
+                                                    {isCheckedForMove && (
+                                                        <text y="3.5" textAnchor="middle" fontSize="10" fontWeight="900" fill="#ffffff">
+                                                            ✓
+                                                        </text>
+                                                    )}
+                                                </g>
+                                            )}
+                                            {moveMode === "pick" && (node.type === "episode" || node.type === "candidate") && (
+                                                <g
+                                                    transform={`translate(0,${-(node.size + 18)})`}
+                                                    style={{ cursor: "pointer" }}
+                                                    onPointerDown={(ev) => {
+                                                        ev.stopPropagation();
+                                                        toggleNodeForMove(node);
+                                                    }}
+                                                >
+                                                    <rect
+                                                        x="-44"
+                                                        y="-10"
+                                                        width="88"
+                                                        height="20"
+                                                        rx="10"
+                                                        fill={isCheckedForMove ? "#059669" : pal.badgeBg}
+                                                        stroke={isCheckedForMove ? "#10b981" : "#64748b"}
+                                                        strokeWidth="1.4"
+                                                    />
+                                                    <text
+                                                        y="3.5"
+                                                        textAnchor="middle"
+                                                        fontSize="9.5"
+                                                        fontWeight="700"
+                                                        fill={isCheckedForMove ? "#ffffff" : (isDark ? "#e4e4e7" : "#334155")}
+                                                    >
+                                                        {isCheckedForMove ? "✓ Group" : "☐ Join group"}
+                                                    </text>
+                                                </g>
+                                            )}
                                         </g>
                                     );
                                 })}
                             </g>
                         </svg>
+                    )}
+
+                    {/* Floating in-graph Select & Move dock */}
+                    {moveMode && (
+                        <div className="vis-move-dock" onPointerDown={(ev) => ev.stopPropagation()}>
+                            <div className="vis-move-dock-status">
+                                {moveMode === "pick" ? (
+                                    moveSelection.length === 0 ? (
+                                        <span>
+                                            <b>Step 1:</b> Click notes directly on the graph to select (click groups to expand, or click <em>Join group</em> to merge)
+                                        </span>
+                                    ) : (
+                                        <span>
+                                            <b>{moveSelection.length}</b>{" "}
+                                            {moveSelectionType === "group"
+                                                ? `group (${nodeMap[moveSelection[0]]?.short_label}) selected`
+                                                : `note${moveSelection.length === 1 ? "" : "s"} selected`}
+                                        </span>
+                                    )
+                                ) : (
+                                    <span>
+                                        <b>Step 2:</b> Click a glowing{" "}
+                                        {moveSelectionType === "group" ? "group to join into" : "Episode / Waiting Group to move into"}
+                                    </span>
+                                )}
+                            </div>
+                            <div className="vis-move-dock-actions">
+                                {moveMode === "pick" &&
+                                    selectedNode &&
+                                    (selectedNode.type === "episode" || selectedNode.type === "candidate") &&
+                                    (selectedNode.related_observations?.length || 0) > 0 && (
+                                        <button
+                                            type="button"
+                                            className="vis-btn-secondary"
+                                            onClick={() => selectGroupNotesForMove(selectedNode)}
+                                        >
+                                            Select notes in {selectedNode.short_label}
+                                        </button>
+                                    )}
+                                {moveMode === "pick" && moveSelection.length > 0 && (
+                                    <>
+                                        <button
+                                            type="button"
+                                            className="vis-btn-primary"
+                                            disabled={busy || validMoveTargetIds.size === 0}
+                                            onClick={() => setMoveMode("target")}
+                                        >
+                                            Pick Destination on Graph &rarr;
+                                        </button>
+                                        {moveSelectionType === "observation" &&
+                                            moveSelection.some((id) => nodeMap[id]?.parent_id) && (
+                                                <button
+                                                    type="button"
+                                                    className="vis-btn-secondary"
+                                                    disabled={busy}
+                                                    onClick={execBatchUnlink}
+                                                >
+                                                    Unlink
+                                                </button>
+                                            )}
+                                        <button
+                                            type="button"
+                                            className="vis-btn-ghost"
+                                            onClick={() => {
+                                                setMoveSelection([]);
+                                                setMoveSelectionType(null);
+                                            }}
+                                        >
+                                            Clear
+                                        </button>
+                                    </>
+                                )}
+                                {moveMode === "target" && validMoveTargetIds.size > 0 && (
+                                    <>
+                                        <select
+                                            className="vis-inline-move-select vis-dock-select"
+                                            value={moveManualTarget}
+                                            disabled={busy}
+                                            onChange={(e) => {
+                                                const v = e.target.value;
+                                                setMoveManualTarget(v);
+                                                if (v) execBatchMove(v);
+                                            }}
+                                        >
+                                            <option value="">Or choose target…</option>
+                                            {groupOptions
+                                                .filter((g) => validMoveTargetIds.has(g.id))
+                                                .map((g) => (
+                                                    <option key={g.id} value={g.id}>
+                                                        {TYPE_LABELS[g.type]}: {g.short_label}
+                                                    </option>
+                                                ))}
+                                        </select>
+                                        <button
+                                            type="button"
+                                            className="vis-btn-secondary"
+                                            disabled={busy}
+                                            onClick={() => setMoveMode("pick")}
+                                        >
+                                            &larr; Back
+                                        </button>
+                                    </>
+                                )}
+                                <button type="button" className="vis-btn-ghost" disabled={busy} onClick={exitMoveMode}>
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
                     )}
 
                     {/* Compact bottom-left Legend */}
@@ -1707,14 +2301,14 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     </div>
 
                                     <div className="vis-action-block">
-                                        {(selectedNode.related_observations?.length || 0) >= 3 && (
+                                        {groupOptions.filter((g) => g.id !== selectedNode.id).length > 0 && (
                                             <button
                                                 type="button"
                                                 className="vis-btn-primary"
                                                 disabled={busy}
-                                                onClick={() => execPromoteCandidate(selectedNode.id)}
+                                                onClick={() => startSelectAndMove(selectedNode)}
                                             >
-                                                Promote to Episode
+                                                Join on Graph &rarr;
                                             </button>
                                         )}
 
@@ -1869,6 +2463,17 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                             </button>
                                         )}
 
+                                        {groupOptions.filter((g) => g.id !== selectedNode.id).length > 0 && (
+                                            <button
+                                                type="button"
+                                                className="vis-btn-secondary"
+                                                disabled={busy}
+                                                onClick={() => startSelectAndMove(selectedNode)}
+                                            >
+                                                Join on Graph &rarr;
+                                            </button>
+                                        )}
+
                                         <button
                                             type="button"
                                             className="vis-btn-secondary"
@@ -2014,44 +2619,54 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
 
                                     <div className="vis-action-block">
                                         {groupOptions.filter((g) => g.id !== selectedNode.parent_id).length > 0 && (
-                                            <div className="vis-inline-row">
-                                                <select
-                                                    value={moveTargetId}
-                                                    onChange={(e) => setMoveTargetId(e.target.value)}
-                                                >
-                                                    <option value="">Move to group…</option>
-                                                    {episodeOptions.filter((e) => e.id !== selectedNode.parent_id).length > 0 && (
-                                                        <optgroup label="Episodes">
-                                                            {episodeOptions
-                                                                .filter((e) => e.id !== selectedNode.parent_id)
-                                                                .map((e) => (
-                                                                    <option key={e.id} value={e.id}>
-                                                                        {e.short_label} ({e.obs_count} notes)
-                                                                    </option>
-                                                                ))}
-                                                        </optgroup>
-                                                    )}
-                                                    {candidateOptions.filter((c) => c.id !== selectedNode.parent_id).length > 0 && (
-                                                        <optgroup label="Waiting Groups">
-                                                            {candidateOptions
-                                                                .filter((c) => c.id !== selectedNode.parent_id)
-                                                                .map((c) => (
-                                                                    <option key={c.id} value={c.id}>
-                                                                        {c.short_label} ({c.progress})
-                                                                    </option>
-                                                                ))}
-                                                        </optgroup>
-                                                    )}
-                                                </select>
+                                            <>
                                                 <button
                                                     type="button"
                                                     className="vis-btn-primary"
-                                                    disabled={!moveTargetId || busy}
-                                                    onClick={() => execMoveObs(selectedNode.id, moveTargetId)}
+                                                    disabled={busy}
+                                                    onClick={() => startSelectAndMove(selectedNode)}
                                                 >
-                                                    Move
+                                                    Select &amp; Move on Graph &rarr;
                                                 </button>
-                                            </div>
+                                                <div className="vis-inline-row">
+                                                    <select
+                                                        value={moveTargetId}
+                                                        onChange={(e) => setMoveTargetId(e.target.value)}
+                                                    >
+                                                        <option value="">Move to group…</option>
+                                                        {episodeOptions.filter((e) => e.id !== selectedNode.parent_id).length > 0 && (
+                                                            <optgroup label="Episodes">
+                                                                {episodeOptions
+                                                                    .filter((e) => e.id !== selectedNode.parent_id)
+                                                                    .map((e) => (
+                                                                        <option key={e.id} value={e.id}>
+                                                                            {e.short_label} ({e.obs_count} notes)
+                                                                        </option>
+                                                                    ))}
+                                                            </optgroup>
+                                                        )}
+                                                        {candidateOptions.filter((c) => c.id !== selectedNode.parent_id).length > 0 && (
+                                                            <optgroup label="Waiting Groups">
+                                                                {candidateOptions
+                                                                    .filter((c) => c.id !== selectedNode.parent_id)
+                                                                    .map((c) => (
+                                                                        <option key={c.id} value={c.id}>
+                                                                            {c.short_label} ({c.progress})
+                                                                        </option>
+                                                                    ))}
+                                                            </optgroup>
+                                                        )}
+                                                    </select>
+                                                    <button
+                                                        type="button"
+                                                        className="vis-btn-primary"
+                                                        disabled={!moveTargetId || busy}
+                                                        onClick={() => execMoveObs(selectedNode.id, moveTargetId)}
+                                                    >
+                                                        Move
+                                                    </button>
+                                                </div>
+                                            </>
                                         )}
 
                                         {selectedNode.parent_id && (

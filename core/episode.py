@@ -63,7 +63,7 @@ def _evolve_episode_metadata(
     obs_meta = observation.get("metadata", {}) if isinstance(observation.get("metadata"), dict) else {}
     ext = extracted or {}
     # Never let read-only questions overwrite episode summaries, current_state, or remove participants
-    if is_inquiry_intent(observation.get("intent")):
+    if is_inquiry_intent(observation.get("intent")) or obs_meta.get("conversational_only"):
         return
 
     # 1. Handle non-destructive entity/participant removals (e.g., team or stack changes)

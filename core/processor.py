@@ -51,6 +51,8 @@ from core.retrieval import (
     is_inquiry_intent,
     prepare_query,
     retrieve_context,
+    tokenize,
+    wants_history_context,
 )
 from core.embeddings import store_observation_vector
 from core.candidate import (
@@ -137,6 +139,71 @@ def _find_idempotent_match(
     return None
 
 
+_CLARIFICATION_PREFIX_RE = re.compile(
+    r"^\s*(?:i\s+meant|i\s+mean|sorry,?\s*i\s+meant|no,?\s*i\s+meant|yes,?\s*(?:for|the)|for\s+my)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_NEG_REPLACE_RE = re.compile(
+    r"\b(?:not|instead\s+of|rather\s+than)\s+([a-z0-9_-]{2,24})\b|\bfrom\s+([a-z0-9_-]{2,24})\s+to\s+([a-z0-9_-]{2,24})\b",
+    re.IGNORECASE,
+)
+_SPEC_DIFF_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(k|p|hz|khz|mhz|ghz|fps|ms|s|sec|min|hr|hrs|h|m|cm|mm|km|kb|mb|gb|tb|usd|eur|inr|rs|v|a|w|mah|%|x)?\b",
+    re.IGNORECASE,
+)
+_PURE_WH_QUESTION_RE = re.compile(
+    r"^\s*(?:(?:hey|so|also|btw|quick\s+question),?\s+)?(?:what|which|who|when|where|why|how)(?:'s|'re|\s+(?:is|are|was|were|did|does|do|has|have|had|can|could|should|would|will))\b",
+    re.IGNORECASE,
+)
+_STATE_CHANGE_CUE_IN_TEXT_RE = re.compile(
+    r"\b(?:changed|moved|switched|updated|replaced|set\s+to|make\s+it|remove|removed|actually|let'?s\s+(?:go|use|set|change|make|switch))\b",
+    re.IGNORECASE,
+)
+_GENERIC_SUP_ATTRS = {"", "preference", "goal", "decision", "fact", "statement"}
+
+
+def _is_conversational_clarification(user_message: str, extracted: dict) -> bool:
+    """Detect short thread-routing clarifications ('I meant for my shop-lifting system')
+    that resolve active episode context without stating durable specs or user facts."""
+    clean = (user_message or "").strip()
+    if not clean or len(clean.split()) > 12:
+        return False
+    if not _CLARIFICATION_PREFIX_RE.match(clean):
+        return False
+    if _SPEC_DIFF_RE.search(clean):
+        return False
+    if extracted.get("remove_entities") or extracted.get("valid_until"):
+        return False
+    attr = (extracted.get("attribute") or "").strip().lower()
+    if attr in {"deadline", "budget", "availability", "team", "stack", "role", "location", "status", "preference", "goal", "decision"}:
+        return False
+    intent = (extracted.get("intent") or "").strip().lower()
+    if intent in {"preference", "goal", "decision", "update"}:
+        return False
+    return True
+
+
+def _spec_tokens(text: str) -> set[str]:
+    return {f"{n}{(u or '').lower()}" for n, u in _SPEC_DIFF_RE.findall(text or "")}
+
+
+def _has_spec_replacement(obs_text: str, new_text: str) -> bool:
+    """True when an update explicitly negates/replaces a spec value or token from obs_text."""
+    obs_low = (obs_text or "").lower()
+    for grp in _EXPLICIT_NEG_REPLACE_RE.findall(new_text or ""):
+        for term in grp[:2]:
+            t = term.strip().lower()
+            if t and re.search(rf"\b{re.escape(t)}\b", obs_low):
+                return True
+    old_specs = _spec_tokens(obs_text)
+    new_specs = _spec_tokens(new_text)
+    if old_specs and new_specs and old_specs != new_specs:
+        shared_subject = tokenize(obs_text) & tokenize(new_text)
+        if shared_subject:
+            return True
+    return False
+
+
 def _same_person_overlap(ents_a: set[str], ents_b: set[str]) -> bool:
     """Match exact entities OR clear short-name prefixes (len >= 3, e.g. 'sid' <-> 'sidhdharth')."""
     if ents_a & ents_b:
@@ -220,6 +287,14 @@ def _supersede_conflicting_observations(
         )
 
         should_supersede = False
+        has_topic_or_ent = _same_person_overlap(obs_ents, new_ents) or bool(obs_topics & new_topics)
+        attrs_conflict_distinct = (
+            bool(new_attr)
+            and bool(obs_attr)
+            and new_attr != obs_attr
+            and new_attr not in _GENERIC_SUP_ATTRS
+            and obs_attr not in _GENERIC_SUP_ATTRS
+        )
         # Reversing a temporary unavailability when the teammate returns OR gets assigned active tasks
         if obs_attr == "availability" and is_temporary_absence(obs_text) and _same_person_overlap(obs_ents, new_ents):
             if is_avail_return or new_attr in {"availability", "tasks"} or intent_norm in {"building", "planning", "update"}:
@@ -230,7 +305,9 @@ def _supersede_conflicting_observations(
             obs_intent_norm = (obs.get("intent") or "").strip().lower()
             if obs_attr == "team" or (not obs_attr and obs_intent_norm in {"update", "statement", "updating"}):
                 should_supersede = True
-        elif new_attr and obs_attr and new_attr == obs_attr and (_same_person_overlap(obs_ents, new_ents) or (obs_topics & new_topics)):
+        elif new_attr and obs_attr and new_attr == obs_attr and has_topic_or_ent:
+            should_supersede = True
+        elif is_update and not attrs_conflict_distinct and has_topic_or_ent and _has_spec_replacement(obs_text, new_text):
             should_supersede = True
         elif is_update and not new_attr and not obs_attr and (obs_ents & new_ents):
             should_supersede = True
@@ -398,6 +475,7 @@ def process_input(
     # ── Step 0: Context Retrieval (Episodes + Observations + Stable User Memory) ──
     t0 = time.perf_counter()
     pq = prepare_query(user_message, conversation=conversation)
+    history_mode = wants_history_context(user_message, conversation=conversation)
     if pre_retrieved is not None:
         retrieved_context = pre_retrieved
     else:
@@ -406,14 +484,30 @@ def process_input(
             user_message,
             conversation=conversation,
             prepared_query=pq,
+            include_history=history_mode,
         )
+    boost_eps = {
+        str(e.get("episode_id"))
+        for e in (retrieved_context or [])
+        if e.get("episode_id") and e.get("episode_id") != "standalone"
+    }
+    boost_obs = {
+        str(o.get("id"))
+        for e in (retrieved_context or [])
+        for o in (e.get("observations") or [])
+        if o.get("id")
+    }
     retrieved_stable = retrieve_stable_memory(
         query_tokens=pq.get("tokens", set()),
         query_vec=pq.get("vector"),
-        top_k=4,
+        top_k=6,
+        include_history=history_mode,
+        boost_episode_ids=boost_eps,
+        boost_obs_ids=boost_obs,
     )
     formatted_retrieval = format_retrieved_context_for_prompt(
         retrieved_context,
+        include_history=history_mode,
         stable_items=retrieved_stable,
     )
     retrieval_ms = 0.0 if pre_retrieved is not None else (time.perf_counter() - t0) * 1000.0
@@ -547,6 +641,20 @@ def process_input(
 
     is_inquiry = is_inquiry_intent(intent_norm)
     avail_state_change = has_availability_state_change(user_message)
+    if (
+        pre_extracted is None
+        and not is_inquiry
+        and _PURE_WH_QUESTION_RE.search(user_message or "")
+        and not extracted.get("contains_new_fact")
+        and not avail_state_change
+        and not extracted.get("remove_entities")
+        and not extracted.get("valid_until")
+        and not _STATE_CHANGE_CUE_IN_TEXT_RE.search(user_message or "")
+        and intent_norm in {"", "none", "fact", "statement"}
+    ):
+        is_inquiry = True
+        intent_norm = "inquiring"
+        extracted["intent"] = "inquiring"
     if is_availability_return(user_message) and (extracted.get("attribute") or "").strip().lower() in {"", "team", "tasks"}:
         extracted["attribute"] = "availability"
     # Never let read-only questions trigger supersession or bypass skipping just because
@@ -656,6 +764,13 @@ def process_input(
             observation["metadata"]["stable_fact"] = extracted["stable_fact"]
         if extracted.get("stable_action") and extracted.get("stable_action") != "none":
             observation["metadata"]["stable_action"] = extracted["stable_action"]
+        if (
+            not (extracted.get("stable_fact") and extracted.get("stable_action") in {"add", "update", "delete"})
+            and _is_conversational_clarification(user_message, extracted)
+        ):
+            observation["metadata"]["conversational_only"] = True
+            observation["metadata"].pop("stable_fact", None)
+            observation["metadata"].pop("stable_action", None)
         print(f"[processor] Built observation: {observation['id']} (eligible={observation['metadata'].get('eligible')})")
 
         # ── Step 3: Persist observation ───────────────────────────────────
