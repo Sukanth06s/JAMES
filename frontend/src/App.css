@@ -6347,3 +6347,165 @@ textarea {
     padding: 16px 20px;
     gap: 14px;
 }
+
+/* ── Structured User Model Dossier ────────────────────────────── */
+.um-consolidate-btn {
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-soft);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.um-consolidate-btn:hover:not(:disabled) {
+    border-color: #059669;
+    color: #059669;
+}
+
+.um-consolidate-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.um-identity-bar {
+    display: grid;
+    grid-template-columns: 1fr 1.3fr 1fr auto;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.um-identity-bar input {
+    padding: 8px 11px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    background: var(--surface);
+    color: var(--text);
+}
+
+.um-skills-strip,
+.um-hypotheses-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+}
+
+.um-strip-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.um-quad-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.um-quad-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: var(--surface-soft);
+}
+
+.um-quad-card h4 {
+    margin: 0 0 10px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text);
+}
+
+.um-empty-hint {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+}
+
+.um-item-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.um-item-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--text);
+}
+
+.um-hyp-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.um-hyp-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+}
+
+.um-hyp-btn {
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+}
+
+.um-hyp-btn.accept {
+    border-color: #059669;
+    color: #059669;
+    font-weight: 600;
+}
+
+[data-theme="dark"] .um-quad-card,
+[data-theme="dark"] .um-skills-strip,
+[data-theme="dark"] .um-hypotheses-bar {
+    background: #101114;
+    border-color: var(--border);
+}
+
+[data-theme="dark"] .um-item-list li,
+[data-theme="dark"] .um-hyp-chip,
+[data-theme="dark"] .um-identity-bar input {
+    background: var(--surface-soft);
+    border-color: var(--border-strong);
+    color: var(--text);
+}
+
+@media (max-width: 900px) {
+    .um-identity-bar,
+    .um-quad-grid {
+        grid-template-columns: 1fr;
+    }
+}
+

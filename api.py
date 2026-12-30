@@ -48,12 +48,16 @@ from core.retrieval import (
 from core.security import has_sensitive_data
 from core.stable_memory import (
     forget_stable_memory,
+    get_core_dossier_text,
     get_stable_memory_stats,
+    get_user_model,
     list_stable_memory,
+    patch_user_model,
     pin_stable_memory,
     remove_stable_memory_for_obs,
     retrieve_stable_memory,
 )
+from core.user_consolidator import consolidate_user_model, schedule_user_model_consolidation
 from core.embeddings import (
     get_embedding_model,
     _ensure_vector_store_loaded,
@@ -194,6 +198,15 @@ def chat(request: ChatRequest):
         gemini_model=request.gemini_model,
         skip_ollama_gpu_check=(provider == "ollama"),
     )
+    try:
+        schedule_user_model_consolidation(
+            dirty_threshold=4,
+            use_llm=True,
+            model_tier=request.model_tier,
+            llm_provider=provider,
+        )
+    except Exception:
+        pass
     return result
 
 @app.get("/retrieve")
@@ -288,6 +301,25 @@ class PinStableMemoryRequest(BaseModel):
     category: str = "fact"
     entities: list[str] = []
     attribute: str = ""
+    relation_type: str = ""
+
+
+class UserModelPatchRequest(BaseModel):
+    identity: Optional[dict] = None
+    upsert_goals: list[dict] = []
+    upsert_interests: list[dict] = []
+    upsert_relationships: list[dict] = []
+    upsert_rules: list[dict] = []
+    delete_ids: list[str] = []
+    approve_hypothesis_ids: list[str] = []
+    dismiss_hypothesis_ids: list[str] = []
+
+
+class ConsolidateUserModelRequest(BaseModel):
+    use_llm: bool = False
+    model_tier: str = "fast"
+    llm_provider: str = "groq"
+    purge_legacy_project_chatter: bool = True
 
 
 class RegisterAliasRequest(BaseModel):
@@ -436,6 +468,7 @@ def pin_stable_memory_endpoint(request: PinStableMemoryRequest):
             category=request.category,
             entities=request.entities,
             attribute=request.attribute,
+            relation_type=request.relation_type,
         )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
@@ -446,6 +479,29 @@ def delete_stable_memory_endpoint(item_id: str):
     if not forget_stable_memory(item_id):
         raise HTTPException(status_code=404, detail=f"Stable memory item '{item_id}' not found")
     return {"status": "deleted", "item_id": item_id}
+
+
+@app.get("/user-model")
+def get_user_model_endpoint():
+    return get_user_model()
+
+
+@app.patch("/user-model")
+def patch_user_model_endpoint(request: UserModelPatchRequest):
+    try:
+        return patch_user_model(request.model_dump(exclude_none=True))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.post("/user-model/consolidate")
+def consolidate_user_model_endpoint(request: ConsolidateUserModelRequest = ConsolidateUserModelRequest()):
+    return consolidate_user_model(
+        use_llm=request.use_llm,
+        model_tier=request.model_tier,
+        llm_provider=request.llm_provider,
+        purge_legacy_project_chatter=request.purge_legacy_project_chatter,
+    )
 
 
 @app.post("/aliases")
@@ -967,6 +1023,7 @@ class VoiceSession:
                 retrieved,
                 include_history=history_mode,
                 stable_items=stable_matches,
+                core_dossier=get_core_dossier_text(),
             )
             preset = MODEL_PRESETS.get(self.model_tier, MODEL_PRESETS["fast"])
             model_name = preset["model"]

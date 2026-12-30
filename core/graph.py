@@ -20,7 +20,7 @@ from core.episode import _rebuild_episode_from_remaining
 from core.observation import is_observation_eligible
 from core.registry import canonicalize_tokens, get_active_aliases
 from core.retrieval import clean_str_list, is_inquiry_intent, token_jaccard_similarity, tokenize
-from core.stable_memory import list_stable_memory, remove_stable_memory_for_obs
+from core.stable_memory import get_user_model, list_stable_memory, remove_stable_memory_for_obs
 from core.utils import get_current_time
 from storage.db import (
     delete_candidate,
@@ -388,6 +388,9 @@ def build_memory_graph(
 
         parent_info = obs_parent.get(oid)
         parent_id, parent_type = parent_info if parent_info else (None, None)
+        if not parent_id and meta.get("user_model_only"):
+            # Pure identity/user-model statements already live in CORE PROFILE; skip stray UNLINKED clutter
+            continue
         canon_ents = _track_entities(o.get("entities"))
         flags: list[dict] = []
 
@@ -645,6 +648,8 @@ def build_memory_graph(
             "text": item.get("text") or "",
             "category": item.get("category") or "fact",
             "attribute": item.get("attribute") or "",
+            "relation_type": item.get("relation_type") or "",
+            "scope": item.get("scope") or "global",
             "evidence_tier": tier,
             "pinned": pinned,
             "status": status,
@@ -668,6 +673,14 @@ def build_memory_graph(
         nodes.append(node)
         stable_nodes_by_id[sid] = node
 
+    um_snapshot = get_user_model()
+    rel_shared_map: dict[str, list[str]] = {}
+    for rel in (um_snapshot.get("relationships") or []):
+        if isinstance(rel, dict) and rel.get("status", "active") == "active":
+            pname = str(rel.get("person") or "").strip().lower()
+            if pname:
+                rel_shared_map[pname] = [str(e) for e in (rel.get("shared_episodes") or []) if e]
+
     for sid, snode in stable_nodes_by_id.items():
         linked_to_obs = False
         for oid in snode["source_obs_ids"]:
@@ -678,21 +691,28 @@ def build_memory_graph(
                     "source": oid,
                     "target": sid,
                     "type": "derived_from",
-                    "label": "This note backs up the saved fact.",
+                    "label": "This note backs up the saved user trait.",
                     "health": "superseded" if snode["status"] != "active" else "healthy",
                     "flags": [],
                     "weight": 0.6,
                     "technical": {"evidence_tier": snode["evidence_tier"]},
                 })
-        # Also draw a clean anchor line to the owning episode when present (great for Level-1 overview!)
+        anchor_eps: list[str] = []
         ep_id = snode.get("episode_id")
         if ep_id and ep_id in ep_nodes_by_id:
+            anchor_eps.append(ep_id)
+        if snode.get("category") == "person":
+            for ent in (snode.get("entities") or []):
+                for sep in rel_shared_map.get(str(ent).lower(), []):
+                    if sep in ep_nodes_by_id and sep not in anchor_eps:
+                        anchor_eps.append(sep)
+        for aep in anchor_eps:
             edges.append({
-                "id": f"e_anc_{ep_id}_{sid}",
-                "source": ep_id,
+                "id": f"e_anc_{aep}_{sid}",
+                "source": aep,
                 "target": sid,
                 "type": "episode_anchor",
-                "label": "Saved long-term fact backed by this episode.",
+                "label": "Linked to this project episode.",
                 "health": "superseded" if snode["status"] != "active" else "healthy",
                 "flags": [],
                 "weight": 0.55,
@@ -811,6 +831,7 @@ def build_memory_graph(
         "nodes": nodes,
         "edges": edges,
         "entities": top_entities,
+        "user_model": um_snapshot,
         "stats": {
             "episodes": len(ep_nodes_by_id),
             "candidates": len(cand_nodes_by_id),

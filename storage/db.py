@@ -36,6 +36,8 @@ from config import (
 
 load_dotenv()
 
+from storage.schema import empty_user_profile, normalize_user_model
+
 _CURRENT_USER_ID: ContextVar[str] = ContextVar("james_user_id", default="default")
 _CURRENT_DATABASE_URL: ContextVar[str | None] = ContextVar("james_database_url", default=None)
 _LOCK_MAP_MUTEX = threading.Lock()
@@ -320,12 +322,14 @@ def ensure_pg_schema() -> tuple[bool, str | None]:
                     preferences jsonb not null default '[]'::jsonb,
                     important_people jsonb not null default '[]'::jsonb,
                     facts jsonb not null default '[]'::jsonb,
-                    aliases jsonb not null default '{}'::jsonb
+                    aliases jsonb not null default '{}'::jsonb,
+                    user_model jsonb not null default '{}'::jsonb
                 );
                 """
             )
             conn.execute("alter table user_profiles add column if not exists facts jsonb not null default '[]'::jsonb;")
             conn.execute("alter table user_profiles add column if not exists aliases jsonb not null default '{}'::jsonb;")
+            conn.execute("alter table user_profiles add column if not exists user_model jsonb not null default '{}'::jsonb;")
             conn.execute(
                 """
                 create table if not exists id_counters (
@@ -463,15 +467,7 @@ def append_json(path: str, item: dict):
 # ── User profile helpers ─────────────────────────────────────────────────────
 
 def load_user_profile() -> dict:
-    default_profile = {
-        "name": "",
-        "interests": [],
-        "goals": [],
-        "preferences": [],
-        "important_people": [],
-        "facts": [],
-        "aliases": {},
-    }
+    default_profile = empty_user_profile()
     key = get_vector_cache_key()
     rev = get_tenant_revision(key)
     with _PROFILE_CACHE_LOCK:
@@ -485,7 +481,8 @@ def load_user_profile() -> dict:
         data = load_json(USER_PROFILE_FILE, default=default_profile)
         if isinstance(data, dict):
             for k, v in default_profile.items():
-                data.setdefault(k, list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
+                data.setdefault(k, copy.deepcopy(v))
+            data["user_model"] = normalize_user_model(data.get("user_model"))
             profile = data
         else:
             profile = default_profile
@@ -493,7 +490,7 @@ def load_user_profile() -> dict:
         uid = get_current_user_id()
         with _get_pg_conn() as conn:
             row = conn.execute(
-                "SELECT name, interests, goals, preferences, important_people, facts, aliases "
+                "SELECT name, interests, goals, preferences, important_people, facts, aliases, user_model "
                 "FROM user_profiles WHERE user_id = %s",
                 (uid,),
             ).fetchone()
@@ -508,6 +505,7 @@ def load_user_profile() -> dict:
                     "important_people": row[4] or [],
                     "facts": row[5] or [],
                     "aliases": row[6] or {},
+                    "user_model": normalize_user_model(row[7] if len(row) > 7 else None),
                 }
 
     with _PROFILE_CACHE_LOCK:
@@ -519,6 +517,7 @@ def load_user_profile() -> dict:
 
 
 def save_user_profile(profile: dict):
+    profile["user_model"] = normalize_user_model(profile.get("user_model"))
     if not is_postgres_enabled():
         save_json(USER_PROFILE_FILE, profile)
         return
@@ -527,8 +526,8 @@ def save_user_profile(profile: dict):
     with _get_pg_conn() as conn:
         conn.execute(
             """
-            INSERT INTO user_profiles (user_id, name, interests, goals, preferences, important_people, facts, aliases)
-            VALUES (%s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
+            INSERT INTO user_profiles (user_id, name, interests, goals, preferences, important_people, facts, aliases, user_model)
+            VALUES (%s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)
             ON CONFLICT (user_id) DO UPDATE SET
                 name = EXCLUDED.name,
                 interests = EXCLUDED.interests,
@@ -536,7 +535,8 @@ def save_user_profile(profile: dict):
                 preferences = EXCLUDED.preferences,
                 important_people = EXCLUDED.important_people,
                 facts = EXCLUDED.facts,
-                aliases = EXCLUDED.aliases
+                aliases = EXCLUDED.aliases,
+                user_model = EXCLUDED.user_model
             """,
             (
                 uid,
@@ -547,6 +547,7 @@ def save_user_profile(profile: dict):
                 _json_param(profile.get("important_people", [])),
                 _json_param(profile.get("facts", [])),
                 _json_param(profile.get("aliases", {})),
+                _json_param(profile.get("user_model", {})),
             ),
         )
     bump_tenant_revision()
@@ -1227,15 +1228,7 @@ def clear_all_memory():
             save_json(CANDIDATES_FILE, [])
             save_json(EPISODES_FILE, [])
             save_json(DECISION_LOGBOOK_FILE, [])
-            save_json(USER_PROFILE_FILE, {
-                "name": "",
-                "interests": [],
-                "goals": [],
-                "preferences": [],
-                "important_people": [],
-                "facts": [],
-                "aliases": {},
-            })
+            save_json(USER_PROFILE_FILE, empty_user_profile())
             vec_path = _user_local_path(VECTORS_FILE)
             if os.path.exists(vec_path):
                 os.remove(vec_path)

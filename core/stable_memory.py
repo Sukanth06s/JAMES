@@ -1,24 +1,23 @@
 """
 core/stable_memory.py
 ---------------------
-Layer 3: Evidence-Gated Stable User Memory (Mem0 AUDN + Graphiti Bi-Temporal).
+Layer 3: Dual-Horizon User Model & Evidence-Gated Stable Memory
+(Letta Core Dossier + LangMem Structured Profile + Mem0 AUDN + Graphiti Bi-Temporal + LoGo Corroboration).
 
-Combines the best of both worlds with ZERO extra LLM latency on the hot path:
-1. Active Write-Time AUDN Lifecycle (ADD / UPDATE / SUPERSEDE / DELETE / NOOP):
-   - Semantic neighborhood lookup using a cached contiguous (N, 384) float32 matrix.
-   - Explicit negation / reversal / attribute-conflict resolution at write time so
-     retrieval never hands the LLM contradicting active facts.
-   - Optional host/extractor hints (`stable_fact`, `stable_action`) supported in-line.
-2. Non-Destructive Bi-Temporal History:
-   - Replaced/deleted facts stay auditable (`status="superseded"|"deleted"|"archived"`,
-     `valid_from`, `valid_until`, `invalid_at`, `superseded_by`, `version`, `history[]`).
-3. Evidence-Gated Promotion (No Profile Bloat):
-   - Explicit pins/statements, durable intents (`preference`, `goal`, `decision`),
-     corroborated facts (`confirmations >= 2`), and episode-backed active facts.
-   - Protects user-pinned items from silent overwrite by inferred updates.
-4. Soft Retention Archival:
-   - Caps active unpinned items at 120 using recency x confidence x reinforcement,
-     archiving instead of silently deleting, plus up to 200 history entries.
+Key Architectural Boundary:
+- Episodes (ep_*) own project tasks, deadlines, budgets, temporary availability,
+  momentary work ("soldering right now"), and project-scoped specs ("1080p", "30fps").
+- Stable User Memory / User Model owns durable CROSS-PROJECT traits of the USER:
+  1. Identity (`name`, `role`, `location`, `expertise_domains`)
+  2. Long-Term Goals (`long_term_goals[]`, bi-temporal valid_from / invalid_at)
+  3. Interests & Domain Affinities (`interests[]`, evidence-weighted across sessions)
+  4. People & Relationships (`relationships[]`, typed collaborator/friend/mentor edges)
+  5. Global Rules & Standing Preferences (`global_rules[]`, cross-project rules)
+  6. Implicit Hypotheses (`implicit_hypotheses[]`, LoGo/PersonaMem staging buffer requiring
+     >= 2 independent observations/sessions before promoting into settled traits)
+
+Zero extra LLM calls on the live /chat hot path; deeper cross-episode synthesis runs
+asynchronously via core/user_consolidator.py.
 """
 
 from collections import OrderedDict
@@ -44,12 +43,67 @@ from storage.db import (
     save_user_profile,
     tenant_lock,
 )
+from storage.schema import normalize_user_model
+
+# ── Regexes for explicit cues, negation, transitions, and project-scope filtering ──
 
 _EXPLICIT_REMEMBER_RE = re.compile(
     r"\b("
-    r"remember that|always remember|always use|prefer|preference|my goal is|don't forget|"
-    r"i always|i never|call me|my name is|i am based in|i live in|i work as|my timezone is"
+    r"remember that|always remember|always use|prefer|preference|my goal is|"
+    r"my long[- ]term goal|don't forget|i always|i never|call me|my name is|"
+    r"i am based in|i live in|i work as|my timezone is"
     r")\b",
+    re.IGNORECASE,
+)
+
+_PURE_IDENTITY_RE = re.compile(
+    r"^\s*(?:hi[,!\s]*|hello[,!\s]*|hey[,!\s]*)?"
+    r"(?:my name is|call me|i am based in|i live in|i work as)\b",
+    re.IGNORECASE,
+)
+
+_NAME_CUE_RE = re.compile(
+    r"\b(?:my name is)\s+([A-Za-z][A-Za-z' -]{1,35}?)(?=[.,;!?\n]|$|\s+(?:and|from|in)\b)"
+    r"|(?:call me)\s+([A-Z][A-Za-z'-]{1,25})(?=[.,;!?\n]|$)",
+)
+
+_LOCATION_CUE_RE = re.compile(
+    r"\b(?:i live in|i am based in|i'm based in)\s+([A-Za-z0-9 ,'-]{2,45}?)(?=[.,;!?\n]|$)",
+    re.IGNORECASE,
+)
+
+_ROLE_CUE_RE = re.compile(
+    r"\b(?:i work as|i am an?|i'm an?)\s+([A-Za-z0-9 ,/'&-]{3,55}?)(?=[.,;!?\n]|$)",
+    re.IGNORECASE,
+)
+
+_REL_IS_MY_RE = re.compile(
+    r"\b([A-Z][A-Za-z'-]{1,28})\s+is\s+(?:my|a|an)\s+"
+    r"(best friend|close friend|friend|teammate|team mate|mentor|advisor|brother|sister|"
+    r"cousin|manager|boss|partner|colleague|coworker|classmate|roommate|lab partner)\b",
+)
+
+_MY_REL_NAME_RE = re.compile(
+    r"\bmy\s+(best friend|close friend|friend|teammate|mentor|advisor|brother|sister|"
+    r"manager|partner|colleague|coworker|classmate|roommate)\s+([A-Z][A-Za-z'-]{1,28})\b",
+)
+
+_WITH_COLLAB_RE = re.compile(
+    r"\b(?:me and|together with|along with|paired with|working with|helping)\s+"
+    r"([A-Za-z][A-Za-z'-]{1,28})\b",
+    re.IGNORECASE,
+)
+
+_INTEREST_CUE_RE = re.compile(
+    r"\b(?:i really enjoy|i love|i am interested in|i'm interested in|"
+    r"i'm passionate about|i am passionate about|my hobby is|my interests include)\s+"
+    r"([^.,;!?\n]{3,65})",
+    re.IGNORECASE,
+)
+
+_LONG_TERM_GOAL_RE = re.compile(
+    r"\b(?:my (?:long[- ]term |main |life |career )?goal is(?:\s+to)?|i want to become|in the long run i want to)\s+"
+    r"([^.,;!?\n]{4,110})",
     re.IGNORECASE,
 )
 
@@ -71,20 +125,61 @@ _SPEC_VALUE_TOKEN_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*(k|p|hz|khz|mhz|ghz|fps|ms|s|sec|min|hr|hrs|h|m|cm|mm|km|kb|mb|gb|tb|usd|eur|inr|rs|v|a|w|mah|%|x)?\b",
     re.IGNORECASE,
 )
+
+_MOMENTARY_OR_TASK_RE = re.compile(
+    r"\b("
+    r"right now|at the moment|going to start|just started|currently\s+\w+ing|"
+    r"today we|this week we|for now|for a while|out of station|on leave|back in town|"
+    r"task\s*\d+|assigns?\s+\w+\s+to|deadline|extended|soldering|soldeing|perfboard|"
+    r"budget|approved at|kickoff|set to\b|changed the\b"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_GLOBAL_SCOPE_RE = re.compile(
+    r"\b(always|globally|in general|across all|all my projects|every project|as a rule|concise|brief|direct)\b",
+    re.IGNORECASE,
+)
+
 _EXPLICIT_REPLACE_CUE_RE = re.compile(
     r"\b(?:not\s+[a-z0-9_-]{2,20}|instead\s+of|rather\s+than|switched|changed|replaced|migrated|updated)\b",
     re.IGNORECASE,
 )
+
 _CONVERSATIONAL_CLARIFICATION_RE = re.compile(
     r"^\s*(?:i\s+meant\b|i\s+mean\b|sorry,?\s*i\s+meant\b|no,?\s*i\s+meant\b|yes,?\s*(?:for|the)\b|for\s+my\s+[\w\s-]{2,35}$)",
     re.IGNORECASE,
 )
 
 _VALID_CATEGORIES = {"preference", "goal", "fact", "person", "interest", "decision"}
-_DURABLE_INTENTS = {"preference", "goal", "decision"}
-_EPISODE_BACKED_INTENTS = {
-    "fact", "update", "statement", "building", "implementing",
-    "planning", "learning", "debugging", "researching", "testing",
+_DURABLE_GLOBAL_INTENTS = {"preference", "goal", "decision", "interest"}
+
+_PROJECT_ONLY_ATTRIBUTES = {
+    "deadline", "budget", "availability", "schedule", "team",
+    "resolution", "framerate", "fps", "transfer", "sensor", "hardware", "tasks",
+}
+
+_GENERIC_STOP_TOPICS = {
+    "general", "chat", "query", "question", "help", "task", "update", "status",
+    "fact", "statement", "clarification", "memory", "conversation", "misc", "promo",
+    "identity", "personal", "profile", "communication", "style", "user model", "user",
+}
+
+_GENERIC_NON_PERSON_NAMES = {
+    "me", "you", "user", "assistant", "james", "it", "this", "that", "them", "they",
+    "we", "he", "she", "friend", "teammate", "colleague", "mentor", "team", "robot",
+    "camera", "cameras", "system", "project", "something", "someone",
+}
+
+_ROLE_STOP_PHRASES = {"a test", "an example", "working", "building", "debugging", "going", "planning", "back"}
+
+_RELATION_RANK = {
+    "family": 5, "brother": 5, "sister": 5, "partner": 5,
+    "best friend": 4, "close friend": 4, "friend": 4,
+    "mentor": 4, "advisor": 4, "manager": 3, "boss": 3,
+    "teammate": 3, "team mate": 3, "lab partner": 3,
+    "colleague": 2, "coworker": 2, "classmate": 2, "roommate": 2,
+    "collaborator": 1, "contact": 0,
 }
 
 _MAX_ACTIVE_STABLE_ITEMS = 120
@@ -93,17 +188,23 @@ _MAX_CACHED_TENANTS = 64
 
 _NOOP_SIM_THRESHOLD = 0.88
 _UPDATE_SIM_THRESHOLD = 0.72
-_CONFLICT_SIM_THRESHOLD = 0.45
+_IMPLICIT_PROMOTE_THRESHOLD = 2
 
 _STABLE_VEC_LOCK = RLock()
 # cache_key -> (tenant_rev, signature_hash, id_to_idx, matrix)
 _STABLE_VEC_CACHE: "OrderedDict[str, tuple[int, str, dict[str, int], np.ndarray]]" = OrderedDict()
 
 
+# ── ID & Vector Cache Helpers ────────────────────────────────────────────────
+
 def _make_item_id(category: str, attribute: str, entities: list[str], text: str) -> str:
     ent_key = ",".join(sorted({e.strip().lower() for e in (entities or []) if str(e).strip()}))
     basis = f"{category}:{attribute}:{ent_key}" if (attribute and ent_key) else f"{category}:{text.strip().lower()[:80]}"
     return "sm_" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:10]
+
+
+def _make_model_entry_id(prefix: str, key: str) -> str:
+    return f"{prefix}_" + hashlib.sha1(key.strip().lower().encode("utf-8")).hexdigest()[:10]
 
 
 def _make_versioned_id(base_id: str, now: str, text: str) -> str:
@@ -117,154 +218,18 @@ def _item_repr(item: dict) -> str:
     return f"{txt} {ents}".strip()
 
 
-def _classify_category(obs: dict, explicit_category: str = "") -> str:
-    if explicit_category in _VALID_CATEGORIES:
-        return explicit_category
-    intent = str(obs.get("intent") or "").strip().lower()
-    if intent == "preference":
-        return "preference"
-    if intent == "goal":
-        return "goal"
-    if intent == "decision":
-        return "decision"
-    return "fact"
-
-
-def _compute_evidence_tier(obs: dict, routing_status: str) -> str | None:
-    """Return evidence tier string if observation passes evidence gating, else None."""
-    if not isinstance(obs, dict):
-        return None
-    if not is_observation_eligible(obs) or is_observation_expired(obs):
-        return None
-    meta = obs.get("metadata") or {}
-    if meta.get("status") == "superseded" or meta.get("conversational_only"):
-        return None
-    if routing_status == "ambiguous":
-        return None
-    text = str(obs.get("text") or "").strip()
-    if not text or has_sensitive_data(text):
-        return None
-
-    intent = str(obs.get("intent") or "").strip().lower()
-    if is_inquiry_intent(intent):
-        return None
-    if (
-        _CONVERSATIONAL_CLARIFICATION_RE.match(text)
-        and len(text.split()) <= 10
-        and not _SPEC_VALUE_TOKEN_RE.search(text)
-        and not (meta.get("stable_action") in {"add", "update", "delete"} and meta.get("stable_fact"))
-    ):
-        return None
-
-    confirmations = int(meta.get("confirmations") or 1)
-    if _EXPLICIT_REMEMBER_RE.search(text):
-        return "explicit_stated"
-    if intent in _DURABLE_INTENTS:
-        return "durable_intent"
-    if confirmations >= 2:
-        return "corroborated"
-    if routing_status in {"matched", "promoted"} and intent in _EPISODE_BACKED_INTENTS:
-        return "episode_backed"
-    if meta.get("stable_action") in {"add", "update", "delete"} and meta.get("stable_fact"):
-        return "explicit_stated"
-    return None
-
-
-def _rebuild_summary_lists(profile: dict) -> None:
-    """Keep legacy user_profiles summary arrays synced cleanly with active derived facts."""
-    facts = [
-        f for f in (profile.get("facts") or [])
-        if isinstance(f, dict) and f.get("status", "active") == "active"
-    ]
-    prefs: list[str] = []
-    goals: list[str] = []
-    interests: list[str] = []
-    people: list[str] = []
-
-    def _add_unique(lst: list[str], val: str) -> None:
-        v = (val or "").strip()
-        if v and v not in lst:
-            lst.append(v)
-
-    for item in facts:
-        cat = item.get("category", "fact")
-        txt = item.get("text", "")
-        if cat == "preference":
-            _add_unique(prefs, txt)
-        elif cat == "goal":
-            _add_unique(goals, txt)
-        elif cat == "interest":
-            _add_unique(interests, txt)
-        for ent in (item.get("entities") or []):
-            if cat == "person":
-                _add_unique(people, ent)
-
-    profile["preferences"] = prefs[:40]
-    profile["goals"] = goals[:40]
-    profile["interests"] = interests[:40]
-    if people:
-        profile["important_people"] = people[:40]
-
-
-def _retention_score(item: dict) -> float:
-    """Rank unpinned active facts for soft archival (higher = keep)."""
-    conf = float(item.get("confidence") or 0.7)
-    confs = max(1, int(item.get("confirmations") or 1))
-    accesses = max(0, int(item.get("access_count") or 0))
-    reinforcement = 1.0 + 0.35 * math.log1p(confs + accesses)
-    ts = str(item.get("last_accessed_at") or item.get("updated_at") or "")
-    recency = 1.0
-    if ts:
-        try:
-            from datetime import datetime
-            dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
-            age_days = max(0.0, (datetime.now() - dt).total_seconds() / 86400.0)
-            recency = 1.0 / (1.0 + (age_days / 90.0))
-        except ValueError:
-            pass
-    return conf * reinforcement * recency
-
-
-def _enforce_retention_caps(profile: dict, now: str) -> int:
-    """Soft-archive lowest-retention unpinned active facts past cap; trim oldest history past 200."""
-    facts = [f for f in (profile.get("facts") or []) if isinstance(f, dict)]
-    active = [f for f in facts if f.get("status", "active") == "active"]
-    history = [f for f in facts if f.get("status", "active") != "active"]
-    archived_count = 0
-
-    if len(active) > _MAX_ACTIVE_STABLE_ITEMS:
-        pinned = [f for f in active if f.get("pinned")]
-        unpinned = [f for f in active if not f.get("pinned")]
-        keep_budget = max(0, _MAX_ACTIVE_STABLE_ITEMS - len(pinned))
-        unpinned.sort(key=_retention_score, reverse=True)
-        kept = unpinned[:keep_budget]
-        to_archive = unpinned[keep_budget:]
-        for item in to_archive:
-            item["status"] = "archived"
-            item["invalid_at"] = now
-            item["updated_at"] = now
-            item["last_audn_action"] = "ARCHIVE"
-            item["last_audn_reason"] = f"Soft-archived under active cap ({_MAX_ACTIVE_STABLE_ITEMS})."
-            history.append(item)
-            archived_count += 1
-        active = pinned + kept
-
-    if len(history) > _MAX_HISTORY_STABLE_ITEMS:
-        history.sort(key=lambda x: str(x.get("invalid_at") or x.get("updated_at") or ""), reverse=True)
-        history = history[:_MAX_HISTORY_STABLE_ITEMS]
-
-    profile["facts"] = active + history
-    return archived_count
-
-
-def _invalidate_stable_vector_cache() -> None:
+def invalidate_stable_vector_cache() -> None:
     key = get_vector_cache_key()
     with _STABLE_VEC_LOCK:
         _STABLE_VEC_CACHE.pop(key, None)
 
 
+def _invalidate_stable_vector_cache() -> None:
+    invalidate_stable_vector_cache()
+
+
 def _get_stable_matrix(items: list[dict]) -> tuple[dict[str, int], np.ndarray]:
-    """Return cached contiguous (N, D) float32 matrix for the given stable memory items."""
+    """Return cached contiguous (N, D) float32 matrix for stable memory items."""
     if not items:
         return {}, np.empty((0, 0), dtype=np.float32)
 
@@ -318,6 +283,80 @@ def _score_neighbors(query_vec, items: list[dict]) -> dict[str, float]:
     return {iid: float(sims[idx]) for iid, idx in id_to_idx.items()}
 
 
+# ── Scope & Gate Classifiers ─────────────────────────────────────────────────
+
+def is_pure_user_model_statement(text: str, user_signals: list[dict] | None = None) -> bool:
+    """Return True when a turn only updates user identity/global persona without project payload."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if _PURE_IDENTITY_RE.match(clean) and not _MOMENTARY_OR_TASK_RE.search(clean) and len(clean.split()) <= 14:
+        return True
+    if user_signals and all(str(s.get("dimension") or "") in {"identity", "global_rule"} for s in user_signals):
+        if len(clean.split()) <= 14 and not _SPEC_VALUE_TOKEN_RE.search(clean) and not _MOMENTARY_OR_TASK_RE.search(clean):
+            return bool(_PURE_IDENTITY_RE.search(clean))
+    return False
+
+
+def _is_project_scoped_statement(
+    raw_text: str,
+    text: str,
+    attr: str,
+    intent: str,
+    user_signals: list[dict] | None = None,
+) -> bool:
+    """Reject project specs, deadlines, budgets, availability, and momentary tasks from User Model."""
+    combined = f"{raw_text or ''} {text or ''}".strip()
+    attr_low = (attr or "").strip().lower()
+    has_global_cue = bool(_GLOBAL_SCOPE_RE.search(combined))
+
+    # Momentary tasks / team assignments / deadlines / temporary availability always belong to Episodes
+    if _MOMENTARY_OR_TASK_RE.search(combined) and not has_global_cue:
+        return True
+    if attr_low in _PROJECT_ONLY_ATTRIBUTES and not has_global_cue:
+        return True
+
+    # Project numeric specs (1080p, 4k, 30fps, 60fps, 50000 USD) stay inside Episodes
+    if _SPEC_VALUE_TOKEN_RE.search(combined) and not has_global_cue:
+        return True
+
+    # If user explicitly supplied durable cross-project user_signals and passed above guards, allow it
+    if user_signals:
+        return False
+
+    # Unscoped statement / building / update / debugging should NOT dump straight into User Model
+    if (intent or "").lower() not in _DURABLE_GLOBAL_INTENTS and not _EXPLICIT_REMEMBER_RE.search(raw_text or ""):
+        return True
+    return False
+
+
+def _classify_category(obs: dict, explicit_category: str = "", user_signals: list[dict] | None = None) -> str:
+    if explicit_category in _VALID_CATEGORIES:
+        return explicit_category
+    if user_signals:
+        dim = str(user_signals[0].get("dimension") or "").strip().lower()
+        dim_map = {
+            "goal": "goal",
+            "interest": "interest",
+            "relationship": "person",
+            "global_rule": "preference",
+            "identity": "fact",
+        }
+        if dim in dim_map:
+            return dim_map[dim]
+    intent = str(obs.get("intent") or "").strip().lower()
+    if intent in {"preference", "goal", "decision", "interest"}:
+        return intent
+    text = str(obs.get("text") or "")
+    if _REL_IS_MY_RE.search(text) or _MY_REL_NAME_RE.search(text):
+        return "person"
+    if _INTEREST_CUE_RE.search(text):
+        return "interest"
+    if _LONG_TERM_GOAL_RE.search(text):
+        return "goal"
+    return "fact"
+
+
 def _is_negation_or_delete(text: str, explicit_action: str = "") -> bool:
     if (explicit_action or "").strip().lower() == "delete":
         return True
@@ -332,7 +371,6 @@ def _extract_transition_old_term(text: str) -> str:
 
 
 def _extract_value_tokens(text: str) -> set[str]:
-    """Extract normalized numeric/unit spec tokens (e.g. '4k', '1080p', '60fps', '50000') for conflict diffing."""
     vals: set[str] = set()
     for num, unit in _SPEC_VALUE_TOKEN_RE.findall(text or ""):
         vals.add(f"{num}{(unit or '').lower()}")
@@ -347,7 +385,6 @@ def _has_value_or_state_contradiction(
     hint_action: str = "",
     old_term: str = "",
 ) -> bool:
-    """Detect value/spec updates (e.g. 4k -> 1080p) so high cosine similarity never degrades into NOOP."""
     if old_term or obs_intent == "update" or hint_action == "update":
         return True
     if _EXPLICIT_REPLACE_CUE_RE.search(raw_text or ""):
@@ -355,7 +392,6 @@ def _has_value_or_state_contradiction(
     new_vals = _extract_value_tokens(f"{raw_text} {new_text}")
     old_vals = _extract_value_tokens(old_text)
     if new_vals != old_vals and (new_vals or old_vals):
-        # e.g. '4k, 60fps' vs '1080p, 60fps' (one changed, or value swapped)
         return True
     return False
 
@@ -367,29 +403,817 @@ def _is_expired_item(item: dict) -> bool:
     return is_observation_expired({"metadata": {"valid_until": vu}})
 
 
+# ── Regex Cue Extraction (Zero-LLM fallback when host/preset omits user_signals) ──
+
+def _extract_explicit_cues_from_text(raw_text: str, intent: str, attr: str) -> list[dict]:
+    """Deterministically detect obvious identity, relationship, interest, and goal declarations."""
+    cues: list[dict] = []
+    txt = (raw_text or "").strip()
+    if not txt or has_sensitive_data(txt):
+        return cues
+
+    name_m = _NAME_CUE_RE.search(txt)
+    if name_m:
+        nm = (name_m.group(1) or name_m.group(2) or "").strip(" .,!?")
+        if nm and nm.lower() not in _GENERIC_NON_PERSON_NAMES and len(nm) >= 2:
+            cues.append({"dimension": "identity", "action": "update", "target": "name", "relation_type": "", "value": nm, "explicit": True})
+
+    loc_m = _LOCATION_CUE_RE.search(txt)
+    if loc_m:
+        loc = loc_m.group(1).strip(" .,!?")
+        if loc and len(loc) >= 2:
+            cues.append({"dimension": "identity", "action": "update", "target": "location", "relation_type": "", "value": loc, "explicit": True})
+
+    role_m = _ROLE_CUE_RE.search(txt)
+    if role_m:
+        rl = role_m.group(1).strip(" .,!?")
+        if rl and rl.lower() not in _ROLE_STOP_PHRASES and not _MOMENTARY_OR_TASK_RE.search(rl):
+            cues.append({"dimension": "identity", "action": "update", "target": "role", "relation_type": "", "value": rl, "explicit": True})
+
+    for m in _REL_IS_MY_RE.finditer(txt):
+        person, rel = m.group(1).strip(), m.group(2).strip().lower()
+        if person.lower() not in _GENERIC_NON_PERSON_NAMES:
+            cues.append({
+                "dimension": "relationship", "action": "add", "target": person,
+                "relation_type": rel, "value": f"{person} ({rel})", "explicit": True,
+            })
+
+    for m in _MY_REL_NAME_RE.finditer(txt):
+        rel, person = m.group(1).strip().lower(), m.group(2).strip()
+        if person.lower() not in _GENERIC_NON_PERSON_NAMES:
+            cues.append({
+                "dimension": "relationship", "action": "add", "target": person,
+                "relation_type": rel, "value": f"{person} ({rel})", "explicit": True,
+            })
+
+    int_m = _INTEREST_CUE_RE.search(txt)
+    if int_m:
+        topic_str = int_m.group(1).strip(" .,!?")
+        if topic_str and not _MOMENTARY_OR_TASK_RE.search(topic_str):
+            cues.append({"dimension": "interest", "action": "add", "target": topic_str, "relation_type": "", "value": topic_str, "explicit": True})
+
+    goal_m = _LONG_TERM_GOAL_RE.search(txt)
+    if goal_m:
+        g = goal_m.group(1).strip(" .,!?")
+        if g and not _MOMENTARY_OR_TASK_RE.search(g):
+            cues.append({"dimension": "goal", "action": "add", "target": "", "relation_type": "", "value": g, "explicit": True})
+
+    return cues
+
+
+# ── Core Dossier & Profile Summary Sync ──────────────────────────────────────
+
+def compile_core_dossier(profile: dict) -> str:
+    """Compile a compact ~150-token Tier-1 User Model block (Letta Human Block pattern)."""
+    um = normalize_user_model(profile.get("user_model"))
+    ident = um["identity"]
+    lines: list[str] = []
+
+    id_parts: list[str] = []
+    if ident.get("name"):
+        id_parts.append(f"Name: {ident['name']}")
+    if ident.get("role"):
+        id_parts.append(f"Role: {ident['role']}")
+    if ident.get("location"):
+        id_parts.append(f"Based in: {ident['location']}")
+    if id_parts:
+        lines.append("Identity: " + " | ".join(id_parts))
+
+    skills = [
+        f"{k} ({v.get('level', 'familiar')})" if isinstance(v, dict) else str(k)
+        for k, v in (ident.get("expertise_domains") or {}).items()
+    ][:4]
+    if skills:
+        lines.append("Strengths: " + ", ".join(skills))
+
+    goals = [g for g in um["long_term_goals"] if isinstance(g, dict) and g.get("status", "active") == "active"]
+    goals.sort(key=lambda g: (bool(g.get("pinned")), float(g.get("confidence") or 0.8)), reverse=True)
+    if goals:
+        lines.append("Long-Term Goals: " + "; ".join(str(g.get("text") or "").strip() for g in goals[:3] if g.get("text")))
+
+    interests = [i for i in um["interests"] if isinstance(i, dict) and i.get("status", "active") == "active"]
+    interests.sort(key=lambda i: (bool(i.get("pinned")), float(i.get("affinity") or 0.5)), reverse=True)
+    if interests:
+        lines.append("Interests: " + ", ".join(str(i.get("topic") or "").strip() for i in interests[:5] if i.get("topic")))
+
+    rules = [r for r in um["global_rules"] if isinstance(r, dict) and r.get("status", "active") == "active"]
+    rules.sort(key=lambda r: (bool(r.get("pinned")), float(r.get("confidence") or 0.8)), reverse=True)
+    if rules:
+        lines.append("Response & Tool Preferences: " + "; ".join(str(r.get("text") or "").strip() for r in rules[:4] if r.get("text")))
+
+    dossier = "\n".join(lines).strip()
+    if len(dossier) > 950:
+        dossier = dossier[:947].rstrip() + "..."
+    return dossier
+
+
+def _rebuild_summary_lists(profile: dict) -> None:
+    """Keep top-level user_profiles arrays + core_dossier_cache cleanly aligned with User Model."""
+    um = normalize_user_model(profile.get("user_model"))
+    profile["user_model"] = um
+
+    if um["identity"].get("name"):
+        profile["name"] = um["identity"]["name"]
+    elif profile.get("name"):
+        um["identity"]["name"] = str(profile["name"]).strip()
+
+    facts = [
+        f for f in (profile.get("facts") or [])
+        if isinstance(f, dict) and f.get("status", "active") == "active"
+    ]
+
+    prefs: list[str] = []
+    goals: list[str] = []
+    interests: list[str] = []
+    people: list[str] = []
+
+    def _add_unique(lst: list[str], val: str) -> None:
+        v = (val or "").strip()
+        if v and v not in lst:
+            lst.append(v)
+
+    for g in um["long_term_goals"]:
+        if isinstance(g, dict) and g.get("status", "active") == "active":
+            _add_unique(goals, str(g.get("text") or ""))
+    for intr in um["interests"]:
+        if isinstance(intr, dict) and intr.get("status", "active") == "active":
+            _add_unique(interests, str(intr.get("topic") or ""))
+    for rel in um["relationships"]:
+        if isinstance(rel, dict) and rel.get("status", "active") == "active":
+            _add_unique(people, str(rel.get("person") or ""))
+    for rule in um["global_rules"]:
+        if isinstance(rule, dict) and rule.get("status", "active") == "active":
+            _add_unique(prefs, str(rule.get("text") or ""))
+
+    for item in facts:
+        cat = item.get("category", "fact")
+        txt = str(item.get("text") or "")
+        if cat in {"preference", "decision"}:
+            _add_unique(prefs, txt)
+        elif cat == "goal":
+            _add_unique(goals, txt)
+        elif cat == "interest":
+            _add_unique(interests, txt)
+        elif cat == "person":
+            for ent in (item.get("entities") or []):
+                _add_unique(people, str(ent))
+
+    profile["preferences"] = prefs[:40]
+    profile["goals"] = goals[:40]
+    profile["interests"] = interests[:40]
+    profile["important_people"] = people[:40]
+    um["core_dossier_cache"] = compile_core_dossier(profile)
+
+
+def _retention_score(item: dict) -> float:
+    conf = float(item.get("confidence") or 0.7)
+    confs = max(1, int(item.get("confirmations") or 1))
+    accesses = max(0, int(item.get("access_count") or 0))
+    reinforcement = 1.0 + 0.35 * math.log1p(confs + accesses)
+    ts = str(item.get("last_accessed_at") or item.get("updated_at") or "")
+    recency = 1.0
+    if ts:
+        try:
+            from datetime import datetime
+            dt = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
+            age_days = max(0.0, (datetime.now() - dt).total_seconds() / 86400.0)
+            recency = 1.0 / (1.0 + (age_days / 90.0))
+        except ValueError:
+            pass
+    return conf * reinforcement * recency
+
+
+def _enforce_retention_caps(profile: dict, now: str) -> int:
+    facts = [f for f in (profile.get("facts") or []) if isinstance(f, dict)]
+    active = [f for f in facts if f.get("status", "active") == "active"]
+    history = [f for f in facts if f.get("status", "active") != "active"]
+    archived_count = 0
+
+    if len(active) > _MAX_ACTIVE_STABLE_ITEMS:
+        pinned = [f for f in active if f.get("pinned")]
+        unpinned = [f for f in active if not f.get("pinned")]
+        keep_budget = max(0, _MAX_ACTIVE_STABLE_ITEMS - len(pinned))
+        unpinned.sort(key=_retention_score, reverse=True)
+        kept = unpinned[:keep_budget]
+        for item in unpinned[keep_budget:]:
+            item["status"] = "archived"
+            item["invalid_at"] = now
+            item["updated_at"] = now
+            item["last_audn_action"] = "ARCHIVE"
+            item["last_audn_reason"] = f"Soft-archived under active cap ({_MAX_ACTIVE_STABLE_ITEMS})."
+            history.append(item)
+            archived_count += 1
+        active = pinned + kept
+
+    if len(history) > _MAX_HISTORY_STABLE_ITEMS:
+        history.sort(key=lambda x: str(x.get("invalid_at") or x.get("updated_at") or ""), reverse=True)
+        history = history[:_MAX_HISTORY_STABLE_ITEMS]
+
+    profile["facts"] = active + history
+    return archived_count
+
+
+# ── Structured User Model Updaters (In-Place + Bi-Temporal) ──────────────────
+
+def _upsert_fact_mirror(
+    profile: dict,
+    *,
+    category: str,
+    text: str,
+    attribute: str,
+    entities: list[str],
+    topics: list[str],
+    obs_id: str,
+    episode_id: str | None,
+    evidence_tier: str,
+    now: str,
+    pinned: bool = False,
+    confidence: float = 0.9,
+    action_label: str = "ADD",
+    reason_label: str = "",
+    relation_type: str = "",
+) -> dict:
+    """Keep profile['facts'] cleanly synchronized with User Model records for search & graph projection."""
+    facts = profile.setdefault("facts", [])
+    cand_id = (
+        _make_model_entry_id("ident", attribute)
+        if str(attribute or "").startswith("identity:")
+        else _make_item_id(category, attribute, entities, text)
+    )
+    norm_new = text.strip().lower()
+
+    existing = next(
+        (
+            f for f in facts
+            if isinstance(f, dict) and f.get("status", "active") == "active"
+            and (f.get("id") == cand_id or str(f.get("text") or "").strip().lower() == norm_new)
+        ),
+        None,
+    )
+    if existing is not None:
+        srcs = list(existing.get("source_obs_ids") or [])
+        if obs_id and obs_id not in srcs:
+            srcs.append(obs_id)
+        if text != str(existing.get("text") or "") and (
+            str(attribute or "").startswith("identity:")
+            or category == "person"
+            or len(text) >= len(str(existing.get("text") or ""))
+        ):
+            hist = list(existing.get("history") or [])
+            hist.append({"text": existing.get("text", ""), "replaced_at": now, "version": int(existing.get("version") or 1)})
+            existing["history"] = hist[-5:]
+            existing["text"] = text
+            existing["version"] = int(existing.get("version") or 1) + 1
+        existing["source_obs_ids"] = srcs
+        existing["entities"] = list(dict.fromkeys(list(existing.get("entities") or []) + entities))
+        existing["topics"] = list(dict.fromkeys(list(existing.get("topics") or []) + topics))
+        if episode_id:
+            existing["episode_id"] = episode_id
+        if relation_type:
+            existing["relation_type"] = relation_type
+        existing["confirmations"] = int(existing.get("confirmations") or 1) + 1
+        existing["confidence"] = round(max(float(existing.get("confidence") or 0.8), confidence), 3)
+        existing["pinned"] = bool(existing.get("pinned") or pinned)
+        existing["updated_at"] = now
+        existing["last_audn_action"] = "UPDATE"
+        existing["last_audn_reason"] = reason_label or f"Refined {category} in User Model."
+        return existing
+
+    final_id = cand_id if not any(isinstance(f, dict) and f.get("id") == cand_id for f in facts) else _make_versioned_id(cand_id, now, text)
+    item = {
+        "id": final_id,
+        "category": category,
+        "text": text,
+        "attribute": attribute,
+        "relation_type": relation_type,
+        "scope": "global",
+        "entities": entities,
+        "topics": topics,
+        "source_obs_ids": [obs_id] if obs_id else [],
+        "episode_id": episode_id,
+        "confirmations": 1,
+        "confidence": round(min(1.0, confidence), 3),
+        "evidence_tier": evidence_tier,
+        "status": "active",
+        "pinned": bool(pinned),
+        "valid_from": now,
+        "valid_until": None,
+        "invalid_at": None,
+        "superseded_by": None,
+        "supersedes": [],
+        "version": 1,
+        "history": [],
+        "created_at": now,
+        "updated_at": now,
+        "last_accessed_at": None,
+        "access_count": 0,
+        "last_audn_action": action_label,
+        "last_audn_reason": reason_label or f"Added {category} to User Model.",
+    }
+    facts.append(item)
+    return item
+
+
+def _apply_identity_signal(um: dict, profile: dict, target: str, value: str, now: str) -> bool:
+    val = (value or "").strip()
+    if not val or has_sensitive_data(val):
+        return False
+    ident = um.setdefault("identity", {"name": "", "role": "", "location": "", "expertise_domains": {}})
+    tgt = (target or "").strip().lower()
+    if tgt == "name" and val.lower() not in _GENERIC_NON_PERSON_NAMES:
+        ident["name"] = val
+        profile["name"] = val
+        return True
+    if tgt == "role":
+        ident["role"] = val
+        return True
+    if tgt == "location":
+        ident["location"] = val
+        return True
+    if tgt in {"skill", "expertise", "domain"}:
+        domains = ident.setdefault("expertise_domains", {})
+        key = val.lower()
+        cur = domains.get(key) if isinstance(domains.get(key), dict) else {}
+        domains[key] = {
+            "level": cur.get("level") or "hands_on",
+            "confidence": round(min(1.0, float(cur.get("confidence") or 0.75) + 0.1), 3),
+            "evidence_episodes": list(cur.get("evidence_episodes") or []),
+            "updated_at": now,
+        }
+        return True
+    return False
+
+
+def _apply_relationship_signal(
+    profile: dict,
+    *,
+    person: str,
+    relation_type: str = "collaborator",
+    notes: str = "",
+    episode_id: str | None = None,
+    obs_id: str = "",
+    now: str = "",
+    action: str = "add",
+    aliases: dict[str, str] | None = None,
+    explicit: bool = True,
+    pinned: bool = False,
+) -> dict | None:
+    raw_name = (person or "").strip(" .,!?")
+    if not raw_name or len(raw_name) < 2 or raw_name.lower() in _GENERIC_NON_PERSON_NAMES or has_sensitive_data(raw_name):
+        return None
+
+    alias_map = aliases if aliases is not None else get_active_aliases()
+    canon_lower = alias_map.get(raw_name.lower(), raw_name.lower()).strip()
+    display_name = raw_name if raw_name.lower() == canon_lower else canon_lower.title()
+
+    um = profile["user_model"]
+    rels = um.setdefault("relationships", [])
+    rel_clean = (relation_type or "collaborator").strip().lower()
+    if rel_clean not in _RELATION_RANK:
+        rel_clean = "collaborator"
+
+    existing = next(
+        (
+            r for r in rels
+            if isinstance(r, dict)
+            and (
+                str(r.get("person") or "").strip().lower() == canon_lower
+                or str(r.get("person") or "").strip().lower() == raw_name.lower()
+                or any(str(a).strip().lower() == raw_name.lower() for a in (r.get("aliases") or []))
+            )
+        ),
+        None,
+    )
+
+    if action == "delete":
+        if existing and existing.get("status", "active") == "active":
+            existing["status"] = "past"
+            existing["invalid_at"] = now
+            existing["updated_at"] = now
+            for f in (profile.get("facts") or []):
+                if isinstance(f, dict) and f.get("category") == "person" and canon_lower in {e.lower() for e in (f.get("entities") or [])}:
+                    f["status"] = "deleted"
+                    f["invalid_at"] = now
+                    f["updated_at"] = now
+            return existing
+        return None
+
+    if existing is None:
+        entry = {
+            "id": _make_model_entry_id("rel", canon_lower),
+            "person": display_name,
+            "aliases": [raw_name] if raw_name.lower() != display_name.lower() else [],
+            "relation_type": rel_clean,
+            "shared_episodes": [episode_id] if episode_id else [],
+            "source_obs_ids": [obs_id] if obs_id else [],
+            "notes": (notes or "").strip(),
+            "confidence": 0.92 if explicit else 0.78,
+            "status": "active",
+            "pinned": bool(pinned),
+            "valid_from": now,
+            "invalid_at": None,
+            "updated_at": now,
+        }
+        rels.append(entry)
+    else:
+        entry = existing
+        entry["status"] = "active"
+        entry["invalid_at"] = None
+        if raw_name.lower() != str(entry.get("person") or "").lower():
+            al_list = list(entry.get("aliases") or [])
+            if raw_name not in al_list:
+                al_list.append(raw_name)
+            entry["aliases"] = al_list
+        old_rank = _RELATION_RANK.get(str(entry.get("relation_type") or "collaborator"), 0)
+        new_rank = _RELATION_RANK.get(rel_clean, 0)
+        if explicit or new_rank > old_rank:
+            entry["relation_type"] = rel_clean if (new_rank >= old_rank or explicit) else entry.get("relation_type")
+        eps = list(entry.get("shared_episodes") or [])
+        if episode_id and episode_id not in eps:
+            eps.append(episode_id)
+        entry["shared_episodes"] = eps
+        srcs = list(entry.get("source_obs_ids") or [])
+        if obs_id and obs_id not in srcs:
+            srcs.append(obs_id)
+        entry["source_obs_ids"] = srcs
+        if notes and len(notes.strip()) > len(str(entry.get("notes") or "")):
+            entry["notes"] = notes.strip()
+        entry["confidence"] = round(min(1.0, float(entry.get("confidence") or 0.8) + (0.08 if explicit else 0.04)), 3)
+        entry["pinned"] = bool(entry.get("pinned") or pinned)
+        entry["updated_at"] = now
+
+    summary_text = f"{entry['person']} — {entry['relation_type']}"
+    if entry.get("notes") and entry["notes"].lower() not in summary_text.lower():
+        if len(entry["notes"]) <= 80:
+            summary_text = f"{entry['person']} ({entry['relation_type']}): {entry['notes']}"
+    return _upsert_fact_mirror(
+        profile,
+        category="person",
+        text=summary_text,
+        attribute="relationship",
+        entities=[entry["person"]],
+        topics=[entry["relation_type"]],
+        obs_id=obs_id,
+        episode_id=episode_id,
+        evidence_tier="explicit_stated" if explicit else "corroborated",
+        now=now,
+        pinned=pinned,
+        confidence=float(entry.get("confidence") or 0.85),
+        relation_type=entry["relation_type"],
+        action_label="ADD" if existing is None else "UPDATE",
+        reason_label="Structured relationship tracked in User Model.",
+    )
+
+
+def _apply_interest_signal(
+    profile: dict,
+    *,
+    topic: str,
+    episode_id: str | None = None,
+    obs_id: str = "",
+    now: str = "",
+    action: str = "add",
+    explicit: bool = True,
+    pinned: bool = False,
+) -> dict | None:
+    clean_topic = (topic or "").strip(" .,!?")
+    low = clean_topic.lower()
+    if not clean_topic or len(clean_topic) < 2 or low in _GENERIC_STOP_TOPICS or has_sensitive_data(clean_topic):
+        return None
+
+    um = profile["user_model"]
+    interests = um.setdefault("interests", [])
+    existing = next(
+        (i for i in interests if isinstance(i, dict) and str(i.get("topic") or "").strip().lower() == low),
+        None,
+    )
+    if action == "delete":
+        if existing and existing.get("status", "active") == "active":
+            existing["status"] = "deleted"
+            existing["invalid_at"] = now
+            existing["updated_at"] = now
+            for f in (profile.get("facts") or []):
+                if isinstance(f, dict) and f.get("category") == "interest" and low in str(f.get("text") or "").lower():
+                    f["status"] = "deleted"
+                    f["invalid_at"] = now
+            return existing
+        return None
+
+    if existing is None:
+        entry = {
+            "id": _make_model_entry_id("int", low),
+            "topic": clean_topic,
+            "affinity": 0.85 if explicit else 0.65,
+            "signal_count": 1 if explicit else 2,
+            "evidence_episodes": [episode_id] if episode_id else [],
+            "source_obs_ids": [obs_id] if obs_id else [],
+            "status": "active",
+            "pinned": bool(pinned),
+            "valid_from": now,
+            "invalid_at": None,
+            "last_seen_at": now,
+        }
+        interests.append(entry)
+    else:
+        entry = existing
+        entry["status"] = "active"
+        entry["invalid_at"] = None
+        entry["signal_count"] = int(entry.get("signal_count") or 1) + 1
+        entry["affinity"] = round(min(1.0, float(entry.get("affinity") or 0.6) + (0.15 if explicit else 0.08)), 3)
+        eps = list(entry.get("evidence_episodes") or [])
+        if episode_id and episode_id not in eps:
+            eps.append(episode_id)
+        entry["evidence_episodes"] = eps
+        srcs = list(entry.get("source_obs_ids") or [])
+        if obs_id and obs_id not in srcs:
+            srcs.append(obs_id)
+        entry["source_obs_ids"] = srcs
+        entry["pinned"] = bool(entry.get("pinned") or pinned)
+        entry["last_seen_at"] = now
+
+    return _upsert_fact_mirror(
+        profile,
+        category="interest",
+        text=f"User has ongoing interest in {entry['topic']}.",
+        attribute="interest",
+        entities=[entry["topic"]],
+        topics=[low],
+        obs_id=obs_id,
+        episode_id=episode_id,
+        evidence_tier="explicit_stated" if explicit else "corroborated",
+        now=now,
+        pinned=pinned,
+        confidence=float(entry["affinity"]),
+        action_label="ADD" if existing is None else "UPDATE",
+        reason_label="Interest tracked in User Model.",
+    )
+
+
+def _apply_goal_or_rule_signal(
+    profile: dict,
+    *,
+    dim: str,  # "goal" | "global_rule"
+    text: str,
+    episode_id: str | None = None,
+    obs_id: str = "",
+    now: str = "",
+    action: str = "add",
+    explicit: bool = True,
+    pinned: bool = False,
+    category_override: str = "",
+) -> dict | None:
+    clean = (text or "").strip()
+    if not clean or has_sensitive_data(clean):
+        return None
+    um = profile["user_model"]
+    slot_key = "long_term_goals" if dim == "goal" else "global_rules"
+    slot = um.setdefault(slot_key, [])
+    low = clean.lower()
+
+    if action == "delete":
+        for entry in slot:
+            if isinstance(entry, dict) and entry.get("status", "active") == "active":
+                if low in str(entry.get("text") or "").lower() or str(entry.get("text") or "").lower() in low:
+                    entry["status"] = "deleted"
+                    entry["invalid_at"] = now
+                    entry["updated_at"] = now
+                    return entry
+        return None
+
+    existing = next(
+        (e for e in slot if isinstance(e, dict) and e.get("status", "active") == "active" and str(e.get("text") or "").strip().lower() == low),
+        None,
+    )
+    if existing is None:
+        entry = {
+            "id": _make_model_entry_id("goal" if dim == "goal" else "rule", low),
+            "text": clean,
+            "horizon": "long_term" if dim == "goal" else "global",
+            "evidence_episodes": [episode_id] if episode_id else [],
+            "source_obs_ids": [obs_id] if obs_id else [],
+            "confidence": 0.92 if explicit else 0.8,
+            "status": "active",
+            "pinned": bool(pinned),
+            "valid_from": now,
+            "invalid_at": None,
+            "updated_at": now,
+        }
+        slot.append(entry)
+    else:
+        entry = existing
+        srcs = list(entry.get("source_obs_ids") or [])
+        if obs_id and obs_id not in srcs:
+            srcs.append(obs_id)
+        entry["source_obs_ids"] = srcs
+        eps = list(entry.get("evidence_episodes") or [])
+        if episode_id and episode_id not in eps:
+            eps.append(episode_id)
+        entry["evidence_episodes"] = eps
+        entry["pinned"] = bool(entry.get("pinned") or pinned)
+        entry["updated_at"] = now
+
+    cat = category_override or ("goal" if dim == "goal" else "preference")
+    return _upsert_fact_mirror(
+        profile,
+        category=cat,
+        text=clean,
+        attribute="goal" if dim == "goal" else "preference",
+        entities=[],
+        topics=[],
+        obs_id=obs_id,
+        episode_id=episode_id,
+        evidence_tier="explicit_stated" if explicit else "corroborated",
+        now=now,
+        pinned=pinned,
+        confidence=float(entry["confidence"]),
+        action_label="ADD" if existing is None else "UPDATE",
+        reason_label=f"Tracked in User Model ({slot_key}).",
+    )
+
+
+def _record_implicit_cues(
+    profile: dict,
+    obs: dict,
+    episode: dict | None,
+    now: str,
+    aliases: dict[str, str],
+) -> list[dict]:
+    """LoGo-inspired staging buffer: capture implicit cues quietly, promote only at >= 2 signals."""
+    um = profile["user_model"]
+    hyps = um.setdefault("implicit_hypotheses", [])
+    obs_id = str(obs.get("id") or "")
+    ep_id = (episode or {}).get("episode_id")
+    raw_text = str(obs.get("text") or "").strip()
+    intent = str(obs.get("intent") or "").strip().lower()
+    if not raw_text or has_sensitive_data(raw_text) or is_inquiry_intent(intent):
+        return []
+
+    cues: list[tuple[str, str, str, str]] = []  # (dimension, canon_key, display_val, relation_hint)
+
+    # 1. Collaborator cues ("me and Reihan", entity_types={"Reihan": "person"})
+    entity_types = (obs.get("metadata") or {}).get("entity_types") or {}
+    person_candidates: set[str] = set()
+    for m in _WITH_COLLAB_RE.finditer(raw_text):
+        person_candidates.add(m.group(1).strip(" .,!?"))
+    for ent in (obs.get("entities") or []):
+        clean_e = str(ent or "").strip()
+        if not clean_e:
+            continue
+        etype = str(entity_types.get(clean_e) or entity_types.get(clean_e.lower()) or "").strip().lower()
+        if etype == "person":
+            person_candidates.add(clean_e)
+
+    for p in person_candidates:
+        pl = p.lower()
+        if len(pl) < 2 or pl in _GENERIC_NON_PERSON_NAMES:
+            continue
+        canon = aliases.get(pl, pl).strip()
+        if canon in _GENERIC_NON_PERSON_NAMES:
+            continue
+        cues.append(("relationship", f"rel:{canon}", canon.title(), "collaborator"))
+
+    # 2. Meaningful domain interest cues from topics
+    for t in (obs.get("topics") or []):
+        tl = str(t or "").strip().lower()
+        if len(tl) < 3 or tl in _GENERIC_STOP_TOPICS:
+            continue
+        cues.append(("interest", f"int:{tl}", str(t).strip(), ""))
+
+    # 3. Skill domain cues when building/debugging/implementing
+    if intent in {"building", "debugging", "implementing"}:
+        for t in (obs.get("topics") or [])[:2]:
+            tl = str(t or "").strip().lower()
+            if len(tl) >= 3 and tl not in _GENERIC_STOP_TOPICS:
+                cues.append(("skill", f"skill:{tl}", tl, ""))
+
+    promoted: list[dict] = []
+    for dim, hkey, display_val, rel_hint in cues:
+        hyp = next((h for h in hyps if isinstance(h, dict) and h.get("key") == hkey), None)
+        if hyp is None:
+            hyp = {
+                "id": _make_model_entry_id("hyp", hkey),
+                "dimension": dim,
+                "key": hkey,
+                "value": display_val,
+                "relation_hint": rel_hint,
+                "signal_count": 1,
+                "source_obs_ids": [obs_id] if obs_id else [],
+                "source_episodes": [ep_id] if ep_id else [],
+                "status": "pending",
+                "first_seen_at": now,
+                "last_seen_at": now,
+            }
+            hyps.append(hyp)
+        else:
+            srcs = list(hyp.get("source_obs_ids") or [])
+            if obs_id and obs_id in srcs:
+                continue
+            if obs_id:
+                srcs.append(obs_id)
+            hyp["source_obs_ids"] = srcs[-20:]
+            eps = list(hyp.get("source_episodes") or [])
+            if ep_id and ep_id not in eps:
+                eps.append(ep_id)
+            hyp["source_episodes"] = eps[-20:]
+            hyp["signal_count"] = max(int(hyp.get("signal_count") or 1) + 1, len(hyp["source_obs_ids"]))
+            hyp["last_seen_at"] = now
+
+        if hyp.get("status") == "pending" and hyp["signal_count"] >= _IMPLICIT_PROMOTE_THRESHOLD:
+            if dim == "relationship":
+                item = _apply_relationship_signal(
+                    profile,
+                    person=hyp["value"],
+                    relation_type=hyp.get("relation_hint") or "collaborator",
+                    episode_id=ep_id,
+                    obs_id=obs_id,
+                    now=now,
+                    aliases=aliases,
+                    explicit=False,
+                )
+                if item:
+                    promoted.append(item)
+                    hyp["status"] = "promoted"
+            elif dim == "interest":
+                item = _apply_interest_signal(
+                    profile,
+                    topic=hyp["value"],
+                    episode_id=ep_id,
+                    obs_id=obs_id,
+                    now=now,
+                    explicit=False,
+                )
+                if item:
+                    promoted.append(item)
+                    hyp["status"] = "promoted"
+            elif dim == "skill":
+                _apply_identity_signal(um, profile, "skill", hyp["value"], now)
+                hyp["status"] = "promoted"
+
+    if len(hyps) > 150:
+        pending = [h for h in hyps if isinstance(h, dict) and h.get("status") == "pending"]
+        done_h = [h for h in hyps if isinstance(h, dict) and h.get("status") != "pending"]
+        pending.sort(key=lambda h: str(h.get("last_seen_at") or ""), reverse=True)
+        done_h.sort(key=lambda h: str(h.get("last_seen_at") or ""), reverse=True)
+        um["implicit_hypotheses"] = pending[:90] + done_h[:60]
+
+    return promoted
+
+
+# ── Primary Observation Entry Point (Mem0 AUDN + Bi-Temporal Scope Gate) ─────
+
 def derive_stable_memory_from_observation(
     obs: dict,
     routing_status: str,
     episode: dict | None = None,
 ) -> dict | None:
-    """Apply Mem0-style AUDN + Graphiti bi-temporal lifecycle to Stable User Memory.
+    """Update User Model strictly for cross-project user signals & stage implicit cues safely.
 
-    Returns the resulting active/updated/deleted/noop record (annotated with
-    `last_audn_action` and `last_audn_reason`), or None if evidence gates reject.
+    Project-bound deadlines, budgets, availability, tasks, and hardware specs stay inside
+    their Episode and are NEVER promoted blindly into Stable User Memory.
     """
-    evidence_tier = _compute_evidence_tier(obs, routing_status)
-    if evidence_tier is None:
+    if not isinstance(obs, dict):
+        return None
+    if not is_observation_eligible(obs) or is_observation_expired(obs):
+        return None
+    meta = obs.get("metadata") or {}
+    if meta.get("status") == "superseded" or meta.get("conversational_only"):
+        return None
+    raw_text = str(obs.get("text") or "").strip()
+    if not raw_text or has_sensitive_data(raw_text):
         return None
 
-    meta = obs.get("metadata") or {}
+    intent = str(obs.get("intent") or "").strip().lower()
+    if is_inquiry_intent(intent) and not meta.get("contains_new_fact"):
+        return None
+
+    # Even while episode routing is pending/ambiguous, capture implicit collaborator/topic cues
+    # so people mentioned ("me and Arun") register in Emerging Patterns right away.
+    if routing_status == "ambiguous":
+        now_amb = get_current_time()
+        with tenant_lock():
+            profile = load_user_profile()
+            aliases = get_active_aliases()
+            promoted_amb = _record_implicit_cues(profile, obs, None, now_amb, aliases)
+            _rebuild_summary_lists(profile)
+            save_user_profile(profile)
+            if promoted_amb:
+                _invalidate_stable_vector_cache()
+        return promoted_amb[0] if promoted_amb else None
+    if (
+        _CONVERSATIONAL_CLARIFICATION_RE.match(raw_text)
+        and len(raw_text.split()) <= 10
+        and not _SPEC_VALUE_TOKEN_RE.search(raw_text)
+        and not meta.get("user_signals")
+        and not (meta.get("stable_action") in {"add", "update", "delete"} and meta.get("stable_fact"))
+    ):
+        return None
+
     hint_action = str(meta.get("stable_action") or "").strip().lower()
-    if hint_action == "noop" or hint_action == "none":
+    if hint_action in {"noop", "none"}:
         hint_action = ""
     hint_fact = str(meta.get("stable_fact") or "").strip()
-
-    raw_text = str(obs.get("text") or "").strip()
     text = hint_fact if (hint_fact and not has_sensitive_data(hint_fact)) else raw_text
-    cat = _classify_category(obs)
+
     entities = [str(e).strip() for e in (obs.get("entities") or []) if str(e).strip()]
     topics = [str(t).strip() for t in (obs.get("topics") or []) if str(t).strip()]
     attr = infer_observation_attribute(
@@ -397,58 +1221,160 @@ def derive_stable_memory_from_observation(
         topics=topics,
         entities=entities,
         explicit_attribute=meta.get("attribute"),
-        intent=obs.get("intent"),
+        intent=intent,
         remove_entities=meta.get("remove_entities"),
     )
-    obs_id = str(obs.get("id") or "")
-    obs_intent = str(obs.get("intent") or "").strip().lower()
-    obs_conf = float(meta.get("confidence") or 0.9)
-    obs_confs = max(1, int(meta.get("confirmations") or 1))
-    valid_until = meta.get("valid_until") or None
+
+    user_signals = [s for s in (meta.get("user_signals") or []) if isinstance(s, dict)]
+    regex_cues = _extract_explicit_cues_from_text(raw_text, intent, attr)
+    all_structured_cues = user_signals or regex_cues
+
     now = get_current_time()
+    obs_id = str(obs.get("id") or "")
+    ep_id = (episode or {}).get("episode_id")
 
     with tenant_lock():
         profile = load_user_profile()
-        facts = profile.setdefault("facts", [])
-        if not isinstance(facts, list):
-            facts = []
-            profile["facts"] = facts
-
-        active_facts = [
-            f for f in facts
-            if isinstance(f, dict) and f.get("status", "active") == "active"
-        ]
+        um = profile["user_model"]
         aliases = get_active_aliases()
+
+        # Always stage implicit collaborator / domain clues cleanly in LoGo buffer (zero project bloat)
+        promoted_implicit = _record_implicit_cues(profile, obs, episode, now, aliases)
+
+        # Apply explicit structured User Model cues (identity, explicit relationships, long-term goals, interests)
+        structured_results: list[dict] = []
+        handled_global_rule_via_signals = False
+        for sig in all_structured_cues:
+            dim = str(sig.get("dimension") or "").strip().lower()
+            s_act = str(sig.get("action") or "add").strip().lower()
+            target = str(sig.get("target") or "").strip()
+            rel_t = str(sig.get("relation_type") or "").strip().lower()
+            val = str(sig.get("value") or target or "").strip()
+            if not val or has_sensitive_data(val):
+                continue
+
+            if dim == "identity":
+                if _apply_identity_signal(um, profile, target or "role", val, now):
+                    res_id = _upsert_fact_mirror(
+                        profile,
+                        category="fact",
+                        text=f"User {target or 'identity'}: {val}" if target else val,
+                        attribute=f"identity:{target or 'role'}",
+                        entities=[val] if target == "name" else [],
+                        topics=[],
+                        obs_id=obs_id,
+                        episode_id=None,
+                        evidence_tier="explicit_stated",
+                        now=now,
+                        pinned=(target == "name"),
+                        confidence=0.98,
+                    )
+                    structured_results.append(res_id)
+            elif dim == "relationship":
+                if _MOMENTARY_OR_TASK_RE.search(val) and not rel_t:
+                    continue
+                res_rel = _apply_relationship_signal(
+                    profile,
+                    person=target or val,
+                    relation_type=rel_t or "collaborator",
+                    notes=val if target and val.lower() != target.lower() else "",
+                    episode_id=ep_id,
+                    obs_id=obs_id,
+                    now=now,
+                    action=s_act,
+                    aliases=aliases,
+                    explicit=bool(sig.get("explicit", True)),
+                )
+                if res_rel:
+                    structured_results.append(res_rel)
+            elif dim == "interest":
+                if _MOMENTARY_OR_TASK_RE.search(val):
+                    continue
+                res_int = _apply_interest_signal(
+                    profile,
+                    topic=target or val,
+                    episode_id=ep_id,
+                    obs_id=obs_id,
+                    now=now,
+                    action=s_act,
+                    explicit=bool(sig.get("explicit", True)),
+                )
+                if res_int:
+                    structured_results.append(res_int)
+            elif dim == "goal":
+                if _is_project_scoped_statement(val, val, "", "goal", [sig]):
+                    continue
+                res_g = _apply_goal_or_rule_signal(
+                    profile, dim="goal", text=val, episode_id=ep_id, obs_id=obs_id, now=now,
+                    action=s_act, explicit=bool(sig.get("explicit", True)),
+                    pinned=bool(_EXPLICIT_REMEMBER_RE.search(raw_text)),
+                )
+                if res_g:
+                    structured_results.append(res_g)
+            elif dim == "global_rule":
+                if _is_project_scoped_statement(val, val, "", "preference", [sig]):
+                    continue
+                handled_global_rule_via_signals = True
+                res_r = _apply_goal_or_rule_signal(
+                    profile, dim="global_rule", text=val, episode_id=None, obs_id=obs_id, now=now,
+                    action=s_act, explicit=bool(sig.get("explicit", True)),
+                    pinned=bool(_EXPLICIT_REMEMBER_RE.search(raw_text)),
+                )
+                if res_r:
+                    structured_results.append(res_r)
+
+        # If structured user_signals already applied updates (identity/relationship/goal/interest/rule),
+        # do NOT duplicate the multi-clause sentence into global_rules unless it's a pure un-signaled rule/negation.
+        project_scoped = _is_project_scoped_statement(raw_text, text, attr, intent, user_signals=all_structured_cues)
+        if project_scoped or handled_global_rule_via_signals or (bool(structured_results) and not _is_negation_or_delete(raw_text, hint_action)):
+            um["dirty_turns"] = int(um.get("dirty_turns") or 0) + 1
+            _enforce_retention_caps(profile, now)
+            _rebuild_summary_lists(profile)
+            save_user_profile(profile)
+            if structured_results or promoted_implicit:
+                _invalidate_stable_vector_cache()
+            return (structured_results or promoted_implicit or [None])[0]
+
+        # Must pass cross-project explicit/corroborated durable gate
+        confirmations = int(meta.get("confirmations") or 1)
+        evidence_tier: str | None = None
+        if _EXPLICIT_REMEMBER_RE.search(raw_text):
+            evidence_tier = "explicit_stated"
+        elif intent in _DURABLE_GLOBAL_INTENTS:
+            evidence_tier = "durable_intent"
+        elif confirmations >= 2:
+            evidence_tier = "corroborated"
+        elif hint_action in {"add", "update", "delete"} and hint_fact:
+            evidence_tier = "explicit_stated"
+
+        if evidence_tier is None:
+            um["dirty_turns"] = int(um.get("dirty_turns") or 0) + 1
+            _rebuild_summary_lists(profile)
+            save_user_profile(profile)
+            return (structured_results or promoted_implicit or [None])[0]
+
+        cat = _classify_category(obs, user_signals=user_signals)
+        facts = profile.setdefault("facts", [])
+        active_facts = [f for f in facts if isinstance(f, dict) and f.get("status", "active") == "active"]
         obs_ent_canon = canonicalize_tokens(entities, aliases=aliases)
-        obs_tokens = tokenize(text, aliases=aliases)
         cand_id = _make_item_id(cat, attr, entities, text)
         cand_vec = embed_text(f"{text} {' '.join(entities)}".strip())
         sim_map = _score_neighbors(cand_vec, active_facts)
-
-        # Rank active semantic neighbors (top 5)
-        neighbors: list[tuple[float, dict]] = []
-        for item in active_facts:
-            sim = sim_map.get(str(item.get("id") or ""), 0.0)
-            neighbors.append((sim, item))
-        neighbors.sort(key=lambda pair: pair[0], reverse=True)
+        neighbors = sorted(((sim_map.get(str(it.get("id") or ""), 0.0), it) for it in active_facts), key=lambda p: p[0], reverse=True)
         top_neighbors = neighbors[:5]
 
-        # ── D: DELETE (explicit negation / reversal) ──────────────────────────
+        # ── D: DELETE ────────────────────────────────────────────────────────
         is_delete_stmt = _is_negation_or_delete(raw_text, explicit_action=hint_action)
         old_term = _extract_transition_old_term(raw_text)
-
         if is_delete_stmt and not old_term:
             deleted_any = []
             for sim, item in top_neighbors:
-                # Only protect manually pinned items (explicit_pin) unless caller explicitly asked stable_action='delete'
                 if item.get("evidence_tier") == "explicit_pin" and hint_action != "delete":
                     continue
                 item_ent_canon = canonicalize_tokens(item.get("entities"), aliases=aliases)
                 shared_ent = bool(obs_ent_canon and (obs_ent_canon & item_ent_canon))
-                # If negation names entities (e.g. "no longer use Docker"), require matching entity
-                # or very high semantic similarity (>= 0.72) so unrelated preferences (e.g. PostgreSQL) survive.
                 if obs_ent_canon:
-                    should_delete = shared_ent and (sim >= 0.25 or (attr and item.get("attribute") == attr)) or sim >= 0.72
+                    should_delete = shared_ent and (sim >= 0.25 or (attr and item.get("attribute") == attr)) or sim >= _UPDATE_SIM_THRESHOLD
                 else:
                     should_delete = sim >= _UPDATE_SIM_THRESHOLD
                 if should_delete:
@@ -457,158 +1383,77 @@ def derive_stable_memory_from_observation(
                     item["invalid_at"] = now
                     item["updated_at"] = now
                     item["last_audn_action"] = "DELETE"
-                    item["last_audn_reason"] = (
-                        f"Invalidated by negation/removal statement ({obs_id or 'obs'}, sim={sim:.2f})."
-                    )
+                    item["last_audn_reason"] = f"Invalidated by negation/removal ({obs_id or 'obs'}, sim={sim:.2f})."
                     deleted_any.append(item)
             if deleted_any:
+                for d_item in deleted_any:
+                    _deactivate_user_model_match(um, d_item.get("text", ""), now)
+                um["dirty_turns"] = int(um.get("dirty_turns") or 0) + 1
                 _rebuild_summary_lists(profile)
                 save_user_profile(profile)
                 _invalidate_stable_vector_cache()
                 return deleted_any[0]
 
-        # ── Check exact / semantic matches for NOOP, SUPERSEDE, UPDATE ────────
-        norm_new = text.strip().lower()
-        exact_match = next(
-            (item for item in active_facts if str(item.get("text") or "").strip().lower() == norm_new),
-            None,
-        )
-        if exact_match is not None:
-            src_ids = list(exact_match.get("source_obs_ids") or [])
-            if obs_id and obs_id not in src_ids:
-                src_ids.append(obs_id)
-            exact_match["source_obs_ids"] = src_ids
-            exact_match["confirmations"] = max(int(exact_match.get("confirmations") or 1) + 1, obs_confs)
-            exact_match["confidence"] = round(min(1.0, max(float(exact_match.get("confidence") or 0.8), obs_conf) + 0.02), 3)
-            exact_match["updated_at"] = now
-            exact_match["last_audn_action"] = "NOOP"
-            exact_match["last_audn_reason"] = f"Exact duplicate reinforced (confirmations={exact_match['confirmations']})."
-            _rebuild_summary_lists(profile)
-            save_user_profile(profile)
-            return exact_match
+        # ── NOOP (exact / semantically identical) ────────────────────────────
+        obs_conf = float(meta.get("confidence") or 0.9)
+        obs_confs = max(1, confirmations)
+        valid_until = meta.get("valid_until") or None
 
         best_sim, best_item = top_neighbors[0] if top_neighbors else (0.0, None)
         best_has_conflict = (
             _has_value_or_state_contradiction(
-                new_text=text,
-                raw_text=raw_text,
-                old_text=str(best_item.get("text") or ""),
-                obs_intent=obs_intent,
-                hint_action=hint_action,
-                old_term=old_term,
+                new_text=text, raw_text=raw_text, old_text=str(best_item.get("text") or ""),
+                obs_intent=intent, hint_action=hint_action, old_term=old_term,
             )
-            if best_item is not None
-            else False
+            if best_item is not None else False
         )
 
-        # NOOP: semantically identical (>= 0.88) ONLY when values/specs and state match (no update/spec change)
         if best_item is not None and best_sim >= _NOOP_SIM_THRESHOLD and not best_has_conflict:
-            src_ids = list(best_item.get("source_obs_ids") or [])
-            if obs_id and obs_id not in src_ids:
-                src_ids.append(obs_id)
-            best_item["source_obs_ids"] = src_ids
+            srcs = list(best_item.get("source_obs_ids") or [])
+            if obs_id and obs_id not in srcs:
+                srcs.append(obs_id)
+            best_item["source_obs_ids"] = srcs
             best_item["confirmations"] = max(int(best_item.get("confirmations") or 1) + 1, obs_confs)
             best_item["confidence"] = round(min(1.0, max(float(best_item.get("confidence") or 0.8), obs_conf) + 0.02), 3)
             best_item["updated_at"] = now
             best_item["last_audn_action"] = "NOOP"
-            best_item["last_audn_reason"] = (
-                f"Semantically identical to {best_item['id']} (sim={best_sim:.2f}); reinforced confirmations={best_item['confirmations']}."
-            )
+            best_item["last_audn_reason"] = f"Semantically identical to {best_item['id']} (sim={best_sim:.2f})."
             _rebuild_summary_lists(profile)
             save_user_profile(profile)
             return best_item
 
-        # SUPERSEDE (bi-temporal conflict resolution):
-        # 1. Explicit "switched/migrated from X to Y" matching neighbor mentioning X
-        # 2. High-similarity spec/value conflict (e.g. 4k -> 1080p at sim=0.95)
-        # 3. Same non-empty attribute + overlapping canonical entity (or same base id)
+        # ── SUPERSEDE / UPDATE ───────────────────────────────────────────────
         conflict_targets: list[tuple[dict, str]] = []
         if old_term:
             old_tokens = tokenize(old_term, aliases=aliases)
-            for sim, item in top_neighbors:
-                item_tokens = tokenize(str(item.get("text") or ""), aliases=aliases) | canonicalize_tokens(
-                    item.get("entities"), aliases=aliases
-                )
-                if (old_tokens and (old_tokens & item_tokens)) or old_term in str(item.get("text") or "").lower():
+            for _, item in top_neighbors:
+                itok = tokenize(str(item.get("text") or ""), aliases=aliases) | canonicalize_tokens(item.get("entities"), aliases=aliases)
+                if (old_tokens and (old_tokens & itok)) or old_term in str(item.get("text") or "").lower():
                     conflict_targets.append((item, f"transition_from='{old_term}'"))
 
         if not conflict_targets:
             for sim, item in top_neighbors:
-                item_id = str(item.get("id") or "")
+                same_id = str(item.get("id") or "") == cand_id
                 item_attr = str(item.get("attribute") or "")
-                item_ent_canon = canonicalize_tokens(item.get("entities"), aliases=aliases)
-                same_id = item_id == cand_id
+                item_ent = canonicalize_tokens(item.get("entities"), aliases=aliases)
                 same_attr_ent = bool(
                     attr and item_attr == attr
-                    and (
-                        (obs_ent_canon and (obs_ent_canon & item_ent_canon))
-                        or (not obs_ent_canon and not item_ent_canon and item.get("category") == cat)
-                    )
+                    and ((obs_ent_canon and (obs_ent_canon & item_ent)) or (not obs_ent_canon and not item_ent and item.get("category") == cat))
                 )
-                val_conflict = (
-                    sim >= _UPDATE_SIM_THRESHOLD
-                    and _has_value_or_state_contradiction(
-                        new_text=text,
-                        raw_text=raw_text,
-                        old_text=str(item.get("text") or ""),
-                        obs_intent=obs_intent,
-                        hint_action=hint_action,
-                        old_term=old_term,
-                    )
+                val_conflict = sim >= _UPDATE_SIM_THRESHOLD and _has_value_or_state_contradiction(
+                    new_text=text, raw_text=raw_text, old_text=str(item.get("text") or ""),
+                    obs_intent=intent, hint_action=hint_action, old_term=old_term,
                 )
-                if same_id or val_conflict or (same_attr_ent and (obs_intent == "update" or hint_action == "update" or sim < _UPDATE_SIM_THRESHOLD)):
-                    # Never silently supersede a pinned preference via casual inferred remark
-                    if item.get("pinned") and evidence_tier not in {"explicit_stated"} and obs_intent != "update":
+                if same_id or val_conflict or (same_attr_ent and (intent == "update" or hint_action == "update" or sim < _UPDATE_SIM_THRESHOLD)):
+                    if item.get("pinned") and evidence_tier != "explicit_stated" and intent != "update":
                         continue
-                    reason_tag = (
-                        "same_id_conflict"
-                        if same_id
-                        else ("value_spec_update" if val_conflict else f"attribute_conflict({attr})")
-                    )
-                    conflict_targets.append((item, reason_tag))
+                    tag = "same_id_conflict" if same_id else ("value_spec_update" if val_conflict else f"attribute_conflict({attr})")
+                    conflict_targets.append((item, tag))
 
         if conflict_targets:
             primary_old, conflict_tag = conflict_targets[0]
-            # Check if this is actually an enrichment/UPDATE rather than a contradiction
-            if (
-                not old_term
-                and not is_delete_stmt
-                and not best_has_conflict
-                and obs_intent != "update"
-                and hint_action != "update"
-                and best_item is primary_old
-                and best_sim >= _UPDATE_SIM_THRESHOLD
-                and primary_old.get("category") == cat
-            ):
-                src_ids = list(primary_old.get("source_obs_ids") or [])
-                if obs_id and obs_id not in src_ids:
-                    src_ids.append(obs_id)
-                prev_text = str(primary_old.get("text") or "")
-                hist = list(primary_old.get("history") or [])
-                if len(text) >= len(prev_text) and text != prev_text:
-                    hist.append({"text": prev_text, "replaced_at": now, "version": int(primary_old.get("version") or 1)})
-                    primary_old["history"] = hist[-5:]
-                    primary_old["text"] = text
-                    primary_old["version"] = int(primary_old.get("version") or 1) + 1
-                primary_old["entities"] = entities or primary_old.get("entities", [])
-                primary_old["topics"] = topics or primary_old.get("topics", [])
-                primary_old["source_obs_ids"] = src_ids
-                primary_old["episode_id"] = (episode or {}).get("episode_id") or primary_old.get("episode_id")
-                primary_old["confirmations"] = max(int(primary_old.get("confirmations") or 1) + 1, obs_confs)
-                primary_old["confidence"] = round(min(1.0, max(float(primary_old.get("confidence") or 0.8), obs_conf)), 3)
-                if valid_until:
-                    primary_old["valid_until"] = valid_until
-                primary_old["updated_at"] = now
-                primary_old["last_audn_action"] = "UPDATE"
-                primary_old["last_audn_reason"] = f"Refined {primary_old['id']} (sim={best_sim:.2f}, {conflict_tag})."
-                _rebuild_summary_lists(profile)
-                save_user_profile(profile)
-                _invalidate_stable_vector_cache()
-                return primary_old
-
-            # True bi-temporal SUPERSEDE: preserve old version non-destructively
             new_id = _make_versioned_id(cand_id, now, text)
-            if any(f.get("id") == new_id for f in facts):
+            if any(isinstance(f, dict) and f.get("id") == new_id for f in facts):
                 new_id = f"{new_id}_{len(facts)}"
             old_version = max(int(o.get("version") or 1) for o, _ in conflict_targets)
             sup_ids = []
@@ -619,111 +1464,47 @@ def derive_stable_memory_from_observation(
                 old_item["updated_at"] = now
                 old_item["last_audn_action"] = "SUPERSEDE"
                 old_item["last_audn_reason"] = f"Superseded by {new_id} ({tag})."
+                _deactivate_user_model_match(um, old_item.get("text", ""), now)
                 sup_ids.append(old_item["id"])
 
             new_item = {
-                "id": new_id,
-                "category": cat,
-                "text": text,
-                "attribute": attr,
-                "entities": entities,
-                "topics": topics,
-                "source_obs_ids": [obs_id] if obs_id else [],
-                "episode_id": (episode or {}).get("episode_id"),
-                "confirmations": obs_confs,
-                "confidence": round(min(1.0, obs_conf), 3),
-                "evidence_tier": evidence_tier,
-                "status": "active",
+                "id": new_id, "category": cat, "text": text, "attribute": attr, "scope": "global",
+                "entities": entities, "topics": topics, "source_obs_ids": [obs_id] if obs_id else [],
+                "episode_id": ep_id, "confirmations": obs_confs, "confidence": round(min(1.0, obs_conf), 3),
+                "evidence_tier": evidence_tier, "status": "active",
                 "pinned": bool(evidence_tier == "explicit_stated" and _EXPLICIT_REMEMBER_RE.search(raw_text)),
-                "valid_from": now,
-                "valid_until": valid_until,
-                "invalid_at": None,
-                "superseded_by": None,
-                "supersedes": sup_ids,
-                "version": old_version + 1,
-                "history": [],
-                "created_at": now,
-                "updated_at": now,
-                "last_accessed_at": None,
-                "access_count": 0,
-                "last_audn_action": "SUPERSEDE",
-                "last_audn_reason": f"Created v{old_version + 1} superseding {', '.join(sup_ids)} ({conflict_tag}).",
+                "valid_from": now, "valid_until": valid_until, "invalid_at": None, "superseded_by": None,
+                "supersedes": sup_ids, "version": old_version + 1, "history": [],
+                "created_at": now, "updated_at": now, "last_accessed_at": None, "access_count": 0,
+                "last_audn_action": "SUPERSEDE", "last_audn_reason": f"Created v{old_version + 1} ({conflict_tag}).",
             }
             facts.append(new_item)
-            _enforce_retention_caps(profile, now)
-            _rebuild_summary_lists(profile)
-            save_user_profile(profile)
-            _invalidate_stable_vector_cache()
-            return new_item
+        else:
+            # Map durable preference/goal/decision straight into User Model slot too
+            dim = "goal" if cat == "goal" else "global_rule"
+            new_item = _apply_goal_or_rule_signal(
+                profile,
+                dim=dim,
+                text=text,
+                episode_id=ep_id,
+                obs_id=obs_id,
+                now=now,
+                explicit=(evidence_tier in {"explicit_stated", "durable_intent"}),
+                pinned=bool(evidence_tier == "explicit_stated" and _EXPLICIT_REMEMBER_RE.search(raw_text)),
+                category_override=cat,
+            )
 
-        # ── U: UPDATE (high semantic similarity refinement in same category) ──
-        if (
-            best_item is not None
-            and best_sim >= _UPDATE_SIM_THRESHOLD
-            and best_item.get("category") == cat
-            and (not attr or not best_item.get("attribute") or best_item.get("attribute") == attr)
-        ):
-            if not (best_item.get("pinned") and evidence_tier not in {"explicit_stated"}):
-                src_ids = list(best_item.get("source_obs_ids") or [])
-                if obs_id and obs_id not in src_ids:
-                    src_ids.append(obs_id)
-                prev_text = str(best_item.get("text") or "")
-                hist = list(best_item.get("history") or [])
-                if len(text) > len(prev_text):
-                    hist.append({"text": prev_text, "replaced_at": now, "version": int(best_item.get("version") or 1)})
-                    best_item["history"] = hist[-5:]
-                    best_item["text"] = text
-                    best_item["version"] = int(best_item.get("version") or 1) + 1
-                best_item["source_obs_ids"] = src_ids
-                best_item["entities"] = list(dict.fromkeys(list(best_item.get("entities") or []) + entities))
-                best_item["topics"] = list(dict.fromkeys(list(best_item.get("topics") or []) + topics))
-                best_item["episode_id"] = (episode or {}).get("episode_id") or best_item.get("episode_id")
-                best_item["confirmations"] = max(int(best_item.get("confirmations") or 1) + 1, obs_confs)
-                best_item["confidence"] = round(min(1.0, max(float(best_item.get("confidence") or 0.8), obs_conf)), 3)
-                if valid_until:
-                    best_item["valid_until"] = valid_until
-                best_item["updated_at"] = now
-                best_item["last_audn_action"] = "UPDATE"
-                best_item["last_audn_reason"] = f"Enriched {best_item['id']} with related detail (sim={best_sim:.2f})."
-                _rebuild_summary_lists(profile)
-                save_user_profile(profile)
-                _invalidate_stable_vector_cache()
-                return best_item
+        if cat in {"goal", "preference", "decision"} and conflict_targets:
+            dim = "goal" if cat == "goal" else "global_rule"
+            slot = um.setdefault("long_term_goals" if dim == "goal" else "global_rules", [])
+            slot.append({
+                "id": new_item["id"], "text": text, "horizon": "long_term" if dim == "goal" else "global",
+                "evidence_episodes": [ep_id] if ep_id else [], "source_obs_ids": [obs_id] if obs_id else [],
+                "confidence": new_item["confidence"], "status": "active", "pinned": new_item["pinned"],
+                "valid_from": now, "invalid_at": None, "updated_at": now,
+            })
 
-        # ── A: ADD (novel evidence-gated durable fact) ────────────────────────
-        final_id = cand_id
-        if any(f.get("id") == final_id for f in facts):
-            final_id = _make_versioned_id(cand_id, now, text)
-
-        new_item = {
-            "id": final_id,
-            "category": cat,
-            "text": text,
-            "attribute": attr,
-            "entities": entities,
-            "topics": topics,
-            "source_obs_ids": [obs_id] if obs_id else [],
-            "episode_id": (episode or {}).get("episode_id"),
-            "confirmations": obs_confs,
-            "confidence": round(min(1.0, obs_conf), 3),
-            "evidence_tier": evidence_tier,
-            "status": "active",
-            "pinned": bool(evidence_tier == "explicit_stated" and _EXPLICIT_REMEMBER_RE.search(raw_text)),
-            "valid_from": now,
-            "valid_until": valid_until,
-            "invalid_at": None,
-            "superseded_by": None,
-            "supersedes": [],
-            "version": 1,
-            "history": [],
-            "created_at": now,
-            "updated_at": now,
-            "last_accessed_at": None,
-            "access_count": 0,
-            "last_audn_action": "ADD",
-            "last_audn_reason": f"Added via {evidence_tier} (nearest_sim={best_sim:.2f}).",
-        }
-        facts.append(new_item)
+        um["dirty_turns"] = int(um.get("dirty_turns") or 0) + 1
         _enforce_retention_caps(profile, now)
         _rebuild_summary_lists(profile)
         save_user_profile(profile)
@@ -731,8 +1512,20 @@ def derive_stable_memory_from_observation(
         return new_item
 
 
+def _deactivate_user_model_match(um: dict, text: str, now: str) -> None:
+    low = (text or "").strip().lower()
+    if not low:
+        return
+    for key in ("long_term_goals", "global_rules"):
+        for entry in (um.get(key) or []):
+            if isinstance(entry, dict) and entry.get("status", "active") == "active":
+                if str(entry.get("text") or "").strip().lower() == low:
+                    entry["status"] = "superseded"
+                    entry["invalid_at"] = now
+                    entry["updated_at"] = now
+
+
 def sync_stable_memory_on_supersede(superseded_obs_ids: list[str] | None) -> int:
-    """Deactivate derived Stable Memory items whose supporting observations were all superseded."""
     if not superseded_obs_ids:
         return 0
     sup_set = {str(o).strip() for o in superseded_obs_ids if str(o).strip()}
@@ -741,21 +1534,22 @@ def sync_stable_memory_on_supersede(superseded_obs_ids: list[str] | None) -> int
     now = get_current_time()
     with tenant_lock():
         profile = load_user_profile()
-        facts = profile.get("facts") or []
+        um = profile["user_model"]
         changed = 0
-        for item in facts:
+        for item in (profile.get("facts") or []):
             if not isinstance(item, dict) or item.get("status", "active") != "active":
                 continue
-            src_ids = list(item.get("source_obs_ids") or [])
-            remaining = [oid for oid in src_ids if oid not in sup_set]
-            if len(remaining) != len(src_ids):
-                item["source_obs_ids"] = remaining
-                if not remaining and not item.get("pinned"):
+            srcs = list(item.get("source_obs_ids") or [])
+            rem = [oid for oid in srcs if oid not in sup_set]
+            if len(rem) != len(srcs):
+                item["source_obs_ids"] = rem
+                if not rem and not item.get("pinned"):
                     item["status"] = "superseded"
                     item["invalid_at"] = now
                     item["updated_at"] = now
                     item["last_audn_action"] = "SUPERSEDE"
-                    item["last_audn_reason"] = "All supporting observations were superseded."
+                    item["last_audn_reason"] = "Supporting observations were superseded."
+                    _deactivate_user_model_match(um, item.get("text", ""), now)
                 changed += 1
         if changed:
             _rebuild_summary_lists(profile)
@@ -765,36 +1559,73 @@ def sync_stable_memory_on_supersede(superseded_obs_ids: list[str] | None) -> int
 
 
 def remove_stable_memory_for_obs(obs_id: str) -> int:
-    """Clean up derived Stable Memory references when an observation is forgotten."""
+    """Clean up derived User Model & Stable Memory references when an observation is forgotten."""
     if not obs_id:
         return 0
     now = get_current_time()
     with tenant_lock():
         profile = load_user_profile()
-        facts = profile.get("facts") or []
-        new_facts = []
+        um = profile["user_model"]
         changed = 0
-        for item in facts:
+
+        new_facts = []
+        for item in (profile.get("facts") or []):
             if not isinstance(item, dict):
                 continue
-            src_ids = list(item.get("source_obs_ids") or [])
-            if obs_id in src_ids:
+            srcs = list(item.get("source_obs_ids") or [])
+            if obs_id in srcs:
                 changed += 1
-                remaining = [oid for oid in src_ids if oid != obs_id]
-                if remaining or item.get("evidence_tier") == "explicit_pin":
-                    item["source_obs_ids"] = remaining
+                rem = [oid for oid in srcs if oid != obs_id]
+                if rem or item.get("evidence_tier") == "explicit_pin":
+                    item["source_obs_ids"] = rem
                     item["updated_at"] = now
                     new_facts.append(item)
-                # else: drop derived entry cleanly because all backing evidence was forgotten
             else:
                 new_facts.append(item)
         if changed:
             profile["facts"] = new_facts
+
+        for key in ("long_term_goals", "interests", "relationships", "global_rules"):
+            kept = []
+            for entry in (um.get(key) or []):
+                if not isinstance(entry, dict):
+                    continue
+                srcs = list(entry.get("source_obs_ids") or [])
+                if obs_id in srcs:
+                    changed += 1
+                    rem = [oid for oid in srcs if oid != obs_id]
+                    if rem or entry.get("pinned"):
+                        entry["source_obs_ids"] = rem
+                        entry["updated_at"] = now
+                        kept.append(entry)
+                else:
+                    kept.append(entry)
+            um[key] = kept
+
+        new_hyps = []
+        for h in (um.get("implicit_hypotheses") or []):
+            if not isinstance(h, dict):
+                continue
+            srcs = list(h.get("source_obs_ids") or [])
+            if obs_id in srcs:
+                changed += 1
+                rem = [oid for oid in srcs if oid != obs_id]
+                if rem:
+                    h["source_obs_ids"] = rem
+                    h["signal_count"] = len(rem)
+                    new_hyps.append(h)
+            else:
+                new_hyps.append(h)
+        um["implicit_hypotheses"] = new_hyps
+
+        if changed:
             _rebuild_summary_lists(profile)
             save_user_profile(profile)
             _invalidate_stable_vector_cache()
         return changed
 
+
+# ── Public Query, Pin, Edit & Retrieval APIs ─────────────────────────────────
 
 def list_stable_memory(include_inactive: bool = False) -> list[dict[str, Any]]:
     profile = load_user_profile() or {}
@@ -823,11 +1654,137 @@ def get_stable_memory_stats() -> dict[str, Any]:
     return {**counts, "total_records": len(all_facts), "by_category": by_category}
 
 
+def get_user_model() -> dict[str, Any]:
+    """Return full structured User Model snapshot + stats for UI / REST APIs."""
+    profile = load_user_profile() or {}
+    um = normalize_user_model(profile.get("user_model"))
+    if not um.get("core_dossier_cache"):
+        um["core_dossier_cache"] = compile_core_dossier(profile)
+    return {
+        "identity": um["identity"],
+        "long_term_goals": um["long_term_goals"],
+        "interests": um["interests"],
+        "relationships": um["relationships"],
+        "global_rules": um["global_rules"],
+        "implicit_hypotheses": [h for h in um["implicit_hypotheses"] if isinstance(h, dict) and h.get("status") == "pending"],
+        "core_dossier": um["core_dossier_cache"],
+        "last_consolidated_at": um["last_consolidated_at"],
+        "dirty_turns": um["dirty_turns"],
+        "stats": {
+            "goals": sum(1 for g in um["long_term_goals"] if isinstance(g, dict) and g.get("status", "active") == "active"),
+            "interests": sum(1 for i in um["interests"] if isinstance(i, dict) and i.get("status", "active") == "active"),
+            "relationships": sum(1 for r in um["relationships"] if isinstance(r, dict) and r.get("status", "active") == "active"),
+            "global_rules": sum(1 for r in um["global_rules"] if isinstance(r, dict) and r.get("status", "active") == "active"),
+            "pending_hypotheses": sum(1 for h in um["implicit_hypotheses"] if isinstance(h, dict) and h.get("status") == "pending"),
+        },
+    }
+
+
+def get_core_dossier_text() -> str:
+    profile = load_user_profile() or {}
+    um = normalize_user_model(profile.get("user_model"))
+    return str(um.get("core_dossier_cache") or compile_core_dossier(profile) or "").strip()
+
+
+def patch_user_model(updates: dict) -> dict[str, Any]:
+    """Direct UI/API editing for identity, goals, interests, relationships, global rules, and hypotheses."""
+    if not isinstance(updates, dict):
+        raise ValueError("updates payload must be an object.")
+    now = get_current_time()
+    with tenant_lock():
+        profile = load_user_profile()
+        um = profile["user_model"]
+        aliases = get_active_aliases()
+
+        ident_patch = updates.get("identity")
+        if isinstance(ident_patch, dict):
+            for field in ("name", "role", "location"):
+                if field in ident_patch:
+                    val = str(ident_patch.get(field) or "").strip()
+                    if val and has_sensitive_data(val):
+                        raise ValueError(f"Sensitive content cannot be stored in identity.{field}.")
+                    um["identity"][field] = val
+                    if field == "name":
+                        profile["name"] = val
+
+        for goal_in in (updates.get("upsert_goals") or []):
+            if isinstance(goal_in, dict) and goal_in.get("text"):
+                _apply_goal_or_rule_signal(
+                    profile, dim="goal", text=str(goal_in["text"]),
+                    now=now, explicit=True, pinned=bool(goal_in.get("pinned", True)),
+                )
+
+        for rule_in in (updates.get("upsert_rules") or []):
+            if isinstance(rule_in, dict) and rule_in.get("text"):
+                _apply_goal_or_rule_signal(
+                    profile, dim="global_rule", text=str(rule_in["text"]),
+                    now=now, explicit=True, pinned=bool(rule_in.get("pinned", True)),
+                )
+
+        for int_in in (updates.get("upsert_interests") or []):
+            if isinstance(int_in, dict) and int_in.get("topic"):
+                _apply_interest_signal(
+                    profile, topic=str(int_in["topic"]),
+                    now=now, explicit=True, pinned=bool(int_in.get("pinned", True)),
+                )
+
+        for rel_in in (updates.get("upsert_relationships") or []):
+            if isinstance(rel_in, dict) and rel_in.get("person"):
+                _apply_relationship_signal(
+                    profile,
+                    person=str(rel_in["person"]),
+                    relation_type=str(rel_in.get("relation_type") or "friend"),
+                    notes=str(rel_in.get("notes") or ""),
+                    now=now,
+                    aliases=aliases,
+                    explicit=True,
+                    pinned=bool(rel_in.get("pinned", True)),
+                )
+
+        for del_id in (updates.get("delete_ids") or []):
+            clean_del = str(del_id or "").strip()
+            if not clean_del:
+                continue
+            for slot_key in ("long_term_goals", "interests", "relationships", "global_rules"):
+                for entry in um.get(slot_key) or []:
+                    if isinstance(entry, dict) and entry.get("id") == clean_del:
+                        entry["status"] = "deleted"
+                        entry["pinned"] = False
+                        entry["invalid_at"] = now
+            for f in profile.get("facts") or []:
+                if isinstance(f, dict) and f.get("id") == clean_del:
+                    f["status"] = "deleted"
+                    f["pinned"] = False
+                    f["invalid_at"] = now
+
+        for hyp_id in (updates.get("dismiss_hypothesis_ids") or []):
+            for h in um.get("implicit_hypotheses") or []:
+                if isinstance(h, dict) and h.get("id") == hyp_id:
+                    h["status"] = "dismissed"
+
+        for hyp_id in (updates.get("approve_hypothesis_ids") or []):
+            for h in um.get("implicit_hypotheses") or []:
+                if isinstance(h, dict) and h.get("id") == hyp_id:
+                    if h.get("dimension") == "relationship":
+                        _apply_relationship_signal(profile, person=h["value"], relation_type=h.get("relation_hint") or "friend", now=now, aliases=aliases, explicit=True, pinned=True)
+                    elif h.get("dimension") == "interest":
+                        _apply_interest_signal(profile, topic=h["value"], now=now, explicit=True, pinned=True)
+                    elif h.get("dimension") == "skill":
+                        _apply_identity_signal(um, profile, "skill", h["value"], now)
+                    h["status"] = "promoted"
+
+        _rebuild_summary_lists(profile)
+        save_user_profile(profile)
+        _invalidate_stable_vector_cache()
+    return get_user_model()
+
+
 def pin_stable_memory(
     text: str,
     category: str = "fact",
     entities: list[str] | None = None,
     attribute: str = "",
+    relation_type: str = "",
 ) -> dict:
     clean = (text or "").strip()
     if not clean:
@@ -837,64 +1794,52 @@ def pin_stable_memory(
     cat = category if category in _VALID_CATEGORIES else "fact"
     ents = [str(e).strip() for e in (entities or []) if str(e).strip()]
     eff_attr = infer_observation_attribute(text=clean, entities=ents, explicit_attribute=attribute, intent=cat)
-    item_id = _make_item_id(cat, eff_attr, ents, clean)
     now = get_current_time()
 
     with tenant_lock():
         profile = load_user_profile()
-        facts = profile.setdefault("facts", [])
-        existing = next((f for f in facts if isinstance(f, dict) and f.get("id") == item_id), None)
-        if existing:
-            prev_text = str(existing.get("text") or "")
-            if prev_text and prev_text != clean:
-                hist = list(existing.get("history") or [])
-                hist.append({"text": prev_text, "replaced_at": now, "version": int(existing.get("version") or 1)})
-                existing["history"] = hist[-5:]
-                existing["version"] = int(existing.get("version") or 1) + 1
-            existing["text"] = clean
-            existing["category"] = cat
-            existing["entities"] = ents or existing.get("entities", [])
-            existing["attribute"] = eff_attr
-            existing["status"] = "active"
-            existing["pinned"] = True
-            existing["evidence_tier"] = "explicit_pin"
-            existing["invalid_at"] = None
-            existing["confirmations"] = int(existing.get("confirmations") or 1) + 1
-            existing["confidence"] = 1.0
-            existing["updated_at"] = now
-            existing["last_audn_action"] = "PIN"
-            existing["last_audn_reason"] = "Explicitly pinned by user."
-            out = existing
+        aliases = get_active_aliases()
+        if cat == "person":
+            person_name = ents[0] if ents else clean.split()[0]
+            out = _apply_relationship_signal(
+                profile,
+                person=person_name,
+                relation_type=relation_type or "friend",
+                notes=clean if clean.lower() != person_name.lower() else "",
+                now=now,
+                aliases=aliases,
+                explicit=True,
+                pinned=True,
+            ) or _upsert_fact_mirror(
+                profile, category="person", text=clean, attribute="relationship",
+                entities=ents, topics=[], obs_id="", episode_id=None,
+                evidence_tier="explicit_pin", now=now, pinned=True, confidence=1.0, action_label="PIN",
+            )
+        elif cat == "interest":
+            out = _apply_interest_signal(
+                profile, topic=ents[0] if ents else clean, now=now, explicit=True, pinned=True,
+            ) or _upsert_fact_mirror(
+                profile, category="interest", text=clean, attribute="interest",
+                entities=ents, topics=[], obs_id="", episode_id=None,
+                evidence_tier="explicit_pin", now=now, pinned=True, confidence=1.0, action_label="PIN",
+            )
+        elif cat in {"goal", "preference", "decision"}:
+            dim = "goal" if cat == "goal" else "global_rule"
+            out = _apply_goal_or_rule_signal(
+                profile, dim=dim, text=clean, now=now, explicit=True, pinned=True, category_override=cat,
+            )
         else:
-            out = {
-                "id": item_id,
-                "category": cat,
-                "text": clean,
-                "attribute": eff_attr,
-                "entities": ents,
-                "topics": [],
-                "source_obs_ids": [],
-                "episode_id": None,
-                "confirmations": 1,
-                "confidence": 1.0,
-                "evidence_tier": "explicit_pin",
-                "status": "active",
-                "pinned": True,
-                "valid_from": now,
-                "valid_until": None,
-                "invalid_at": None,
-                "superseded_by": None,
-                "supersedes": [],
-                "version": 1,
-                "history": [],
-                "created_at": now,
-                "updated_at": now,
-                "last_accessed_at": None,
-                "access_count": 0,
-                "last_audn_action": "PIN",
-                "last_audn_reason": "Explicitly pinned by user.",
-            }
-            facts.append(out)
+            out = _upsert_fact_mirror(
+                profile, category=cat, text=clean, attribute=eff_attr,
+                entities=ents, topics=[], obs_id="", episode_id=None,
+                evidence_tier="explicit_pin", now=now, pinned=True, confidence=1.0, action_label="PIN",
+                reason_label="Explicitly pinned by user.",
+            )
+
+        out["pinned"] = True
+        out["evidence_tier"] = "explicit_pin"
+        out["confidence"] = 1.0
+        out["last_audn_action"] = "PIN"
         _enforce_retention_caps(profile, now)
         _rebuild_summary_lists(profile)
         save_user_profile(profile)
@@ -909,22 +1854,51 @@ def forget_stable_memory(item_id: str, hard_delete: bool = False) -> bool:
     now = get_current_time()
     with tenant_lock():
         profile = load_user_profile()
+        um = profile["user_model"]
         facts = profile.get("facts") or []
+        removed_text = ""
+
         if hard_delete:
-            new_facts = [f for f in facts if not (isinstance(f, dict) and f.get("id") == clean_id)]
-            if len(new_facts) == len(facts):
-                return False
+            new_facts = []
+            for f in facts:
+                if isinstance(f, dict) and f.get("id") == clean_id:
+                    removed_text = str(f.get("text") or "")
+                else:
+                    new_facts.append(f)
+            found = len(new_facts) != len(facts)
             profile["facts"] = new_facts
         else:
             target = next((f for f in facts if isinstance(f, dict) and f.get("id") == clean_id), None)
-            if target is None or target.get("status") == "deleted":
-                return False
-            target["status"] = "deleted"
-            target["pinned"] = False
-            target["invalid_at"] = now
-            target["updated_at"] = now
-            target["last_audn_action"] = "DELETE"
-            target["last_audn_reason"] = "Explicitly deleted by user."
+            if target is not None and target.get("status") != "deleted":
+                removed_text = str(target.get("text") or "")
+                target["status"] = "deleted"
+                target["pinned"] = False
+                target["invalid_at"] = now
+                target["updated_at"] = now
+                target["last_audn_action"] = "DELETE"
+                target["last_audn_reason"] = "Explicitly deleted by user."
+                found = True
+            else:
+                found = False
+
+        # Also deactivate any structured slot entry matching id or text
+        for slot_key in ("long_term_goals", "interests", "relationships", "global_rules"):
+            for entry in um.get(slot_key) or []:
+                if not isinstance(entry, dict):
+                    continue
+                e_id = str(entry.get("id") or "")
+                e_txt = str(entry.get("text") or entry.get("topic") or entry.get("person") or "").strip().lower()
+                if e_id == clean_id or (removed_text and e_txt and e_txt in removed_text.lower()):
+                    if entry.get("status", "active") != "deleted":
+                        entry["status"] = "deleted"
+                        entry["pinned"] = False
+                        entry["invalid_at"] = now
+                        entry["updated_at"] = now
+                        found = True
+
+        if not found:
+            return False
+
         _rebuild_summary_lists(profile)
         save_user_profile(profile)
         _invalidate_stable_vector_cache()
@@ -940,22 +1914,25 @@ def retrieve_stable_memory(
     boost_episode_ids: set[str] | None = None,
     boost_obs_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank Stable User Memory items via cached (N, D) matrix matmul + canonical lexical/rare overlap + episode affinity."""
+    """Tier-2 RUMS-inspired selective retrieval over cross-project User Model items."""
+    aliases = get_active_aliases()
+    canon_query = canonicalize_tokens(query_tokens, aliases=aliases)
+    rel_query_cue = bool(
+        canon_query
+        & {"friend", "friends", "teammate", "teammates", "teamates", "mentor", "colleague", "partner", "team", "who"}
+    )
+
+    profile = load_user_profile() or {}
     raw_items = list_stable_memory(include_inactive=include_history)
-    if not raw_items:
-        return []
     items = [
         it for it in raw_items
         if include_history or (it.get("status", "active") == "active" and not _is_expired_item(it))
     ]
-    if not items:
+    if not items and not rel_query_cue:
         return []
 
-    aliases = get_active_aliases()
-    canon_query = canonicalize_tokens(query_tokens, aliases=aliases)
-    dense_map = _score_neighbors(query_vec, items)
+    dense_map = _score_neighbors(query_vec, items) if items else {}
 
-    # Precompute canonical token doc-freq across active/visible stable items
     token_df: dict[str, int] = {}
     parsed_items: list[tuple[dict[str, Any], set[str]]] = []
     for item in items:
@@ -987,16 +1964,33 @@ def retrieve_stable_memory(
         item_ep = str(item.get("episode_id") or "")
         item_srcs = {str(o) for o in (item.get("source_obs_ids") or []) if o}
         if (item_ep and item_ep in ep_boost_set) or bool(item_srcs & obs_boost_set):
-            ep_affinity = 0.22
+            ep_affinity = 0.20
 
+        rel_bonus = 0.22 if (rel_query_cue and item.get("category") == "person") else 0.0
         conf = float(item.get("confidence") or 0.8)
-        score = (0.68 * dense_sim) + (0.24 * lex_sim) + (0.08 * conf) + rare_bonus + ep_affinity
+        score = (0.65 * dense_sim) + (0.24 * lex_sim) + (0.08 * conf) + rare_bonus + ep_affinity + rel_bonus
         if item.get("pinned"):
             score += 0.05
         if item.get("status", "active") != "active":
             score *= 0.85 if include_history else 0.50
         if score >= threshold:
             scored.append({**item, "_relevance_score": round(score, 4)})
+
+    if rel_query_cue:
+        um = normalize_user_model(profile.get("user_model"))
+        for hyp in (um.get("implicit_hypotheses") or []):
+            if isinstance(hyp, dict) and hyp.get("status") == "pending" and hyp.get("dimension") == "relationship":
+                pname = str(hyp.get("value") or "").strip()
+                if pname:
+                    scored.append({
+                        "id": hyp.get("id", ""),
+                        "category": "tentative_person",
+                        "text": f"{pname} — mentioned recently as possible collaborator ({hyp.get('signal_count', 1)}/2 signals, not yet confirmed)",
+                        "entities": [pname],
+                        "status": "active",
+                        "pinned": False,
+                        "_relevance_score": 0.34,
+                    })
 
     scored.sort(key=lambda x: x["_relevance_score"], reverse=True)
     return scored[:top_k]

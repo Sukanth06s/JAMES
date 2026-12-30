@@ -105,11 +105,18 @@ def _run_local_vnext_tests():
     assert dl1_obs["id"] in r_dl2["supersedes"]
     assert budget_obs["id"] not in r_dl2["supersedes"]
 
-    # Stable Memory derived & queryable via REST
+    # Episode deadline resolves accurately in Episode retrieval (NOT polluted into User Model)
     pq = prepare_query("What is the Orion deadline?")
-    sm_hits = retrieve_stable_memory(pq["tokens"], pq["vector"])
-    assert any("Feb 20" in h["text"] for h in sm_hits), sm_hits
+    ret_orion = format_retrieved_context_for_prompt(retrieve_context("What is the Orion deadline?", prepared_query=pq))
+    assert "Feb 20" in ret_orion, ret_orion
+    assert not any("Feb 20" in i["text"] for i in list_stable_memory())
+
+    # Cross-project User Model preference ("Prefer uv for Python builds.") IS queryable via REST & Stable Memory
+    pq_uv = prepare_query("Which tool should I use for Python builds?")
+    sm_hits = retrieve_stable_memory(pq_uv["tokens"], pq_uv["vector"])
+    assert any("uv" in h["text"].lower() for h in sm_hits), sm_hits
     assert api.get_stable_memory_endpoint()["count"] >= 1
+    assert api.get_user_model_endpoint()["stats"]["global_rules"] >= 1
 
     # Split + Move endpoints
     split_out = api.split_episode_endpoint(

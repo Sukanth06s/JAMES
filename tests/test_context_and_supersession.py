@@ -81,14 +81,34 @@ def _test_supersession_and_stable_audn(obs_4k: dict, obs_1080p: dict, ep: dict) 
     assert obs_by_id[obs_4k["id"]]["metadata"]["superseded_by"] == obs_1080p["id"]
     assert obs_by_id[obs_1080p["id"]]["metadata"]["status"] == "active"
 
-    # Stable memory must NOT treat 4k -> 1080p as NOOP even at 0.95 cosine similarity
+    # Project camera specs must live strictly inside Episode memory — NEVER pollute global User Model!
     active_sm = list_stable_memory(include_inactive=False)
     all_sm = list_stable_memory(include_inactive=True)
-    cam_active = [s for s in active_sm if "resolution" in s["text"].lower()]
-    cam_super = [s for s in all_sm if s.get("status") == "superseded" and "4k" in s["text"].lower()]
-    assert len(cam_active) == 1 and "1080p" in cam_active[0]["text"].lower(), cam_active
-    assert "4k" not in cam_active[0]["text"].lower(), cam_active
-    assert len(cam_super) >= 1, f"Expected historical 4k record in superseded stable history: {all_sm}"
+    assert not any("1080p" in (s.get("text") or "").lower() or "4k" in (s.get("text") or "").lower() for s in all_sm), (
+        f"Project camera specs leaked into global User Model: {all_sm}"
+    )
+
+    # Verify Stable Memory AUDN still cleanly supersedes cross-project global rules despite high cosine similarity
+    ingest_observation(
+        text="Always use 4 spaces indentation across all my Python projects.",
+        topics=["python", "style"],
+        entities=["Python"],
+        intent="preference",
+        attribute="preference",
+    )
+    ingest_observation(
+        text="Changed global preference: always use 2 spaces indentation across all my Python projects.",
+        topics=["python", "style"],
+        entities=["Python"],
+        intent="update",
+        attribute="preference",
+    )
+    all_global = list_stable_memory(include_inactive=True)
+    active_global = list_stable_memory(include_inactive=False)
+    indent_active = [s for s in active_global if "indentation" in s["text"].lower()]
+    indent_super = [s for s in all_global if s.get("status") == "superseded" and "4 spaces" in s["text"].lower()]
+    assert len(indent_active) == 1 and "2 spaces" in indent_active[0]["text"].lower(), indent_active
+    assert len(indent_super) >= 1, f"Expected historical 4-spaces rule in superseded User Model history: {all_global}"
 
     # Verify unrelated budget vs deadline distinction remains strict (no over-supersession)
     ingest_observation(
@@ -198,8 +218,11 @@ def _test_multiturn_retrieval_and_history_mode(obs_4k: dict, obs_1080p: dict, ep
     pq_eth = prepare_query(q_eth, conversation=req_conv)
     ret_eth = retrieve_context(q_eth, conversation=req_conv, prepared_query=pq_eth)
     assert any(e["episode_id"] == ep["episode_id"] for e in ret_eth), f"Missed ep on ethernet query: {ret_eth}"
-    sm_eth = retrieve_stable_memory(pq_eth["tokens"], pq_eth["vector"], top_k=6)
-    assert any("ethernet" in s["text"].lower() for s in sm_eth), f"Missed ethernet stable fact: {sm_eth}"
+    fmt_eth = format_retrieved_context_for_prompt(ret_eth)
+    assert "ethernet" in fmt_eth.lower(), f"Missed ethernet in episode retrieval: {fmt_eth}"
+    assert not any("1080p" in (s.get("text") or "").lower() or "ethernet" in (s.get("text") or "").lower() for s in list_stable_memory(include_inactive=True)), (
+        "Project hardware specs (1080p/ethernet) should live inside Episode memory, not leak into global User Model"
+    )
 
     req_conv += [{"role": "user", "content": q_eth}, {"role": "assistant", "content": "Yes, Ethernet."}]
     q_why = "then why didnt u tell that"

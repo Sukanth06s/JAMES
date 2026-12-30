@@ -8,6 +8,9 @@ import {
     getStableMemory,
     pinStableMemory,
     deleteStableMemory,
+    getUserModel,
+    patchUserModel,
+    consolidateUserModel,
 } from "../services/api";
 
 function formatDayHeading(obs, fallbackDate) {
@@ -31,6 +34,10 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
     const [candidates, setCandidates] = useState([]);
     const [stableItems, setStableItems] = useState([]);
     const [stableStats, setStableStats] = useState(null);
+    const [userModel, setUserModel] = useState(null);
+    const [identityDraft, setIdentityDraft] = useState({ name: "", role: "", location: "" });
+    const [savingIdentity, setSavingIdentity] = useState(false);
+    const [consolidating, setConsolidating] = useState(false);
     const [showStableHistory, setShowStableHistory] = useState(false);
     const [pinText, setPinText] = useState("");
     const [pinCategory, setPinCategory] = useState("preference");
@@ -65,11 +72,25 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [showStableHistory]);
 
+    function syncIdentityDraft(umData) {
+        const id = umData?.identity || {};
+        setIdentityDraft({
+            name: id.name || "",
+            role: id.role || "",
+            location: id.location || "",
+        });
+    }
+
     async function loadStable(includeHistory = showStableHistory) {
         try {
-            const data = await getStableMemory(includeHistory);
+            const [data, umData] = await Promise.all([
+                getStableMemory(includeHistory),
+                getUserModel(),
+            ]);
             setStableItems(Array.isArray(data?.items) ? data.items : []);
             setStableStats(data?.stats || null);
+            setUserModel(umData || null);
+            syncIdentityDraft(umData);
         } catch (err) {
             console.error(err);
             setError(err.message);
@@ -90,6 +111,7 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
                 text: pinText.trim(),
                 category: pinCategory,
                 entities,
+                relation_type: pinCategory === "person" ? "friend" : "",
             });
             setPinText("");
             setPinEntities("");
@@ -111,21 +133,64 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
         }
     }
 
+    async function handleSaveIdentity(e) {
+        e.preventDefault();
+        if (savingIdentity) return;
+        setSavingIdentity(true);
+        setError("");
+        try {
+            const updated = await patchUserModel({ identity: identityDraft });
+            setUserModel(updated);
+            syncIdentityDraft(updated);
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setSavingIdentity(false);
+        }
+    }
+
+    async function handleUserModelAction(updates) {
+        try {
+            setError("");
+            await patchUserModel(updates);
+            await loadStable(showStableHistory);
+        } catch (err) {
+            setError(err.message);
+        }
+    }
+
+    async function handleConsolidateNow() {
+        if (consolidating) return;
+        setConsolidating(true);
+        setError("");
+        try {
+            await consolidateUserModel({ useLlm: true, purgeLegacyProjectChatter: true });
+            await loadStable(showStableHistory);
+        } catch (err) {
+            setError(err.message);
+        } finally {
+            setConsolidating(false);
+        }
+    }
+
     async function loadAll(initial = false) {
         try {
             if (initial) setLoading(true);
             else setRefreshing(true);
             setError("");
-            const [epData, candData, stableData] = await Promise.all([
+            const [epData, candData, stableData, umData] = await Promise.all([
                 getEpisode(),
                 getCandidates(),
                 getStableMemory(showStableHistory),
+                getUserModel(),
             ]);
             const epList = Array.isArray(epData) ? epData : [];
             setEpisodes(epList);
             setCandidates(Array.isArray(candData) ? candData : []);
             setStableItems(Array.isArray(stableData?.items) ? stableData.items : []);
             setStableStats(stableData?.stats || null);
+            setUserModel(umData || null);
+            syncIdentityDraft(umData);
             if (epList.length > 0) {
                 const targetId =
                     initialEpisodeId && epList.some((ep) => ep.episode_id === initialEpisodeId)
@@ -287,7 +352,7 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
                     className={`mem-subtab ${activeTab === "stable" ? "active" : ""}`}
                     onClick={() => setActiveTab("stable")}
                 >
-                    <span>Core Facts</span>
+                    <span>User Model</span>
                     <span className="mem-tab-count">{activeStableCount}</span>
                 </button>
             </div>
@@ -454,17 +519,26 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
                 )
             )}
 
-            {/* TAB 3: CORE FACTS / STABLE USER MEMORY */}
+            {/* TAB 3: USER MODEL DOSSIER & DURABLE PROFILE */}
             {activeTab === "stable" && (
                 <div className="stable-memory-panel mem-stable-full">
                     <div className="stable-memory-header">
                         <div>
-                            <h3>Durable Preferences, Goals &amp; Facts</h3>
+                            <h3>User Model &amp; Durable Profile</h3>
                             <p className="stable-subtitle">
-                                Saved facts with conflict resolution and non-destructive history.
+                                Your cross-project identity, long-term goals, interests, relationships, and global rules.
                             </p>
                         </div>
                         <div className="stable-header-actions">
+                            <button
+                                type="button"
+                                className="um-consolidate-btn"
+                                onClick={handleConsolidateNow}
+                                disabled={consolidating}
+                                title="Run Sleep-Time Consolidation across episodes and implicit cues"
+                            >
+                                {consolidating ? "Consolidating…" : "Consolidate Now"}
+                            </button>
                             <label className="stable-history-toggle">
                                 <input
                                     type="checkbox"
@@ -476,39 +550,212 @@ function MemoryBrowser({ initialEpisodeId = null, onClearTargetEpisode }) {
                         </div>
                     </div>
 
+                    {/* Editable Identity Card */}
+                    <form className="um-identity-bar" onSubmit={handleSaveIdentity}>
+                        <input
+                            type="text"
+                            placeholder="Your name (e.g., Sukanth)"
+                            value={identityDraft.name}
+                            onChange={(e) => setIdentityDraft((d) => ({ ...d, name: e.target.value }))}
+                        />
+                        <input
+                            type="text"
+                            placeholder="Role / Focus (e.g., Robotics & AI Builder)"
+                            value={identityDraft.role}
+                            onChange={(e) => setIdentityDraft((d) => ({ ...d, role: e.target.value }))}
+                        />
+                        <input
+                            type="text"
+                            placeholder="Location (optional)"
+                            value={identityDraft.location}
+                            onChange={(e) => setIdentityDraft((d) => ({ ...d, location: e.target.value }))}
+                        />
+                        <button type="submit" className="stable-pin-btn" disabled={savingIdentity}>
+                            {savingIdentity ? "Saving…" : "Save Identity"}
+                        </button>
+                    </form>
+
+                    {Object.keys(userModel?.identity?.expertise_domains || {}).length > 0 && (
+                        <div className="um-skills-strip">
+                            <span className="um-strip-label">Strengths:</span>
+                            {Object.entries(userModel.identity.expertise_domains).map(([dom, meta]) => (
+                                <span key={dom} className="stable-badge category">
+                                    {dom} · {meta?.level || "familiar"}
+                                </span>
+                            ))}
+                        </div>
+                    )}
+
+                    {/* 4-Quadrant Structured User Model */}
+                    {(() => {
+                        const goals = (userModel?.long_term_goals || []).filter((x) => (x.status || "active") === "active");
+                        const interests = (userModel?.interests || []).filter((x) => (x.status || "active") === "active");
+                        const rels = (userModel?.relationships || []).filter((x) => (x.status || "active") === "active");
+                        const rules = (userModel?.global_rules || []).filter((x) => (x.status || "active") === "active");
+                        const pendingHyps = userModel?.implicit_hypotheses || [];
+                        return (
+                            <>
+                                <div className="um-quad-grid">
+                                    <div className="um-quad-card">
+                                        <h4>Long-Term Goals ({goals.length})</h4>
+                                        {goals.length === 0 ? (
+                                            <p className="um-empty-hint">No long-term goals yet.</p>
+                                        ) : (
+                                            <ul className="um-item-list">
+                                                {goals.map((g) => (
+                                                    <li key={g.id}>
+                                                        <span>{g.text}</span>
+                                                        <button
+                                                            type="button"
+                                                            className="stable-forget-btn"
+                                                            onClick={() => handleUserModelAction({ delete_ids: [g.id] })}
+                                                        >
+                                                            Remove
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+
+                                    <div className="um-quad-card">
+                                        <h4>People &amp; Relationships ({rels.length})</h4>
+                                        {rels.length === 0 ? (
+                                            <p className="um-empty-hint">Teammates and personal friends appear here.</p>
+                                        ) : (
+                                            <ul className="um-item-list">
+                                                {rels.map((r) => (
+                                                    <li key={r.id}>
+                                                        <div>
+                                                            <strong>{r.person}</strong>{" "}
+                                                            <span className="stable-badge category">{r.relation_type}</span>
+                                                            {r.shared_episodes?.length > 0 && (
+                                                                <span className="mem-id-muted"> · {r.shared_episodes.join(", ")}</span>
+                                                            )}
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            className="stable-forget-btn"
+                                                            onClick={() => handleUserModelAction({ delete_ids: [r.id] })}
+                                                        >
+                                                            Remove
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+
+                                    <div className="um-quad-card">
+                                        <h4>Interests &amp; Domains ({interests.length})</h4>
+                                        {interests.length === 0 ? (
+                                            <p className="um-empty-hint">Topics you repeatedly explore crystallize here.</p>
+                                        ) : (
+                                            <ul className="um-item-list">
+                                                {interests.map((it) => (
+                                                    <li key={it.id}>
+                                                        <div>
+                                                            <span>{it.topic}</span>{" "}
+                                                            <span className="stable-badge">
+                                                                {Math.round((it.affinity || 0.6) * 100)}%
+                                                            </span>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            className="stable-forget-btn"
+                                                            onClick={() => handleUserModelAction({ delete_ids: [it.id] })}
+                                                        >
+                                                            Remove
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+
+                                    <div className="um-quad-card">
+                                        <h4>Global Rules &amp; Preferences ({rules.length})</h4>
+                                        {rules.length === 0 ? (
+                                            <p className="um-empty-hint">Standing coding &amp; response rules live here.</p>
+                                        ) : (
+                                            <ul className="um-item-list">
+                                                {rules.map((rl) => (
+                                                    <li key={rl.id}>
+                                                        <span>{rl.text}</span>
+                                                        <button
+                                                            type="button"
+                                                            className="stable-forget-btn"
+                                                            onClick={() => handleUserModelAction({ delete_ids: [rl.id] })}
+                                                        >
+                                                            Remove
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {pendingHyps.length > 0 && (
+                                    <div className="um-hypotheses-bar">
+                                        <span className="um-strip-label">Emerging Patterns (confirm to promote early):</span>
+                                        <div className="um-hyp-chips">
+                                            {pendingHyps.map((h) => (
+                                                <div className="um-hyp-chip" key={h.id}>
+                                                    <span>
+                                                        {h.dimension}: <strong>{h.value}</strong> ({h.signal_count}/2 signals)
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        className="um-hyp-btn accept"
+                                                        onClick={() => handleUserModelAction({ approve_hypothesis_ids: [h.id] })}
+                                                    >
+                                                        Confirm
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        className="um-hyp-btn"
+                                                        onClick={() => handleUserModelAction({ dismiss_hypothesis_ids: [h.id] })}
+                                                    >
+                                                        Dismiss
+                                                    </button>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+                            </>
+                        );
+                    })()}
+
                     <form className="stable-pin-form" onSubmit={handlePinStable}>
                         <input
                             type="text"
-                            placeholder="Pin a durable fact or preference (e.g., Always use PostgreSQL over MySQL)"
+                            placeholder="Pin a global rule, long-term goal, interest, or person (e.g., Always use PostgreSQL over MySQL)"
                             value={pinText}
                             onChange={(e) => setPinText(e.target.value)}
                         />
                         <select value={pinCategory} onChange={(e) => setPinCategory(e.target.value)}>
-                            <option value="preference">Preference</option>
-                            <option value="goal">Goal</option>
-                            <option value="decision">Decision</option>
-                            <option value="fact">Fact</option>
-                            <option value="person">Person</option>
+                            <option value="preference">Global Rule / Pref</option>
+                            <option value="goal">Long-Term Goal</option>
+                            <option value="person">Person / Friend</option>
                             <option value="interest">Interest</option>
+                            <option value="decision">Decision</option>
+                            <option value="fact">Identity Fact</option>
                         </select>
                         <input
                             type="text"
                             className="stable-entities-input"
-                            placeholder="Entities (comma-sep)"
+                            placeholder="Names / topics (comma-sep)"
                             value={pinEntities}
                             onChange={(e) => setPinEntities(e.target.value)}
                         />
                         <button type="submit" className="stable-pin-btn" disabled={pinning || !pinText.trim()}>
-                            {pinning ? "Pinning..." : "Pin Memory"}
+                            {pinning ? "Pinning..." : "Pin to Profile"}
                         </button>
                     </form>
 
-                    {stableItems.length === 0 ? (
-                        <div className="memory-empty mem-compact-empty">
-                            <strong>No stable user memories yet</strong>
-                            <p>Durable preferences, goals, decisions, and facts from promoted episodes will appear here automatically.</p>
-                        </div>
-                    ) : (
+                    {stableItems.length > 0 && (showStableHistory || stableItems.some((s) => (s.status || "active") !== "active")) && (
                         <div className="stable-memory-grid">
                             {stableItems.map((item) => {
                                 const isActive = (item.status || "active") === "active";

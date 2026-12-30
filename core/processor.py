@@ -42,9 +42,12 @@ from core.attributes import (
 from core.security import has_sensitive_data, redact_sensitive_text
 from core.stable_memory import (
     derive_stable_memory_from_observation,
+    get_core_dossier_text,
+    is_pure_user_model_statement,
     retrieve_stable_memory,
     sync_stable_memory_on_supersede,
 )
+from core.user_consolidator import schedule_user_model_consolidation
 from core.episode import evaluate_episode_match, update_episode_with_observation
 from core.retrieval import (
     format_retrieved_context_for_prompt,
@@ -152,7 +155,10 @@ _SPEC_DIFF_RE = re.compile(
     re.IGNORECASE,
 )
 _PURE_WH_QUESTION_RE = re.compile(
-    r"^\s*(?:(?:hey|so|also|btw|quick\s+question),?\s+)?(?:what|which|who|when|where|why|how)(?:'s|'re|\s+(?:is|are|was|were|did|does|do|has|have|had|can|could|should|would|will))\b",
+    r"^\s*(?:(?:hey|so|also|btw|quick\s+question),?\s+)?(?:"
+    r"(?:what|which|who|whom|whose|when|where|why|how)(?:'s|'re|\s+(?:is|are|was|were|did|does|do|has|have|had|can|could|should|would|will|r)\b)"
+    r"|(?:whoa\s+re|whata\s+re|whos|wat\s+is|wht\s+is|tell\s+me\s+(?:who|what|which|when|where|why|how)|list\s+(?:my|our|all))\b"
+    r")",
     re.IGNORECASE,
 )
 _STATE_CHANGE_CUE_IN_TEXT_RE = re.compile(
@@ -505,10 +511,12 @@ def process_input(
         boost_episode_ids=boost_eps,
         boost_obs_ids=boost_obs,
     )
+    core_dossier = get_core_dossier_text()
     formatted_retrieval = format_retrieved_context_for_prompt(
         retrieved_context,
         include_history=history_mode,
         stable_items=retrieved_stable,
+        core_dossier=core_dossier,
     )
     retrieval_ms = 0.0 if pre_retrieved is not None else (time.perf_counter() - t0) * 1000.0
 
@@ -530,6 +538,7 @@ def process_input(
             "contains_new_fact": bool(pre_extracted.get("contains_new_fact", False)),
             "stable_fact": str(pre_extracted.get("stable_fact") or ""),
             "stable_action": str(pre_extracted.get("stable_action") or "none"),
+            "user_signals": list(pre_extracted.get("user_signals") or []),
             "extraction_failed": bool(pre_extracted.get("extraction_failed", False)),
             "client": str(pre_extracted.get("client") or pre_extracted.get("source_model") or ""),
             "surface": str(pre_extracted.get("surface") or ""),
@@ -764,6 +773,8 @@ def process_input(
             observation["metadata"]["stable_fact"] = extracted["stable_fact"]
         if extracted.get("stable_action") and extracted.get("stable_action") != "none":
             observation["metadata"]["stable_action"] = extracted["stable_action"]
+        if extracted.get("user_signals"):
+            observation["metadata"]["user_signals"] = extracted["user_signals"]
         if (
             not (extracted.get("stable_fact") and extracted.get("stable_action") in {"add", "update", "delete"})
             and _is_conversational_clarification(user_message, extracted)
@@ -819,6 +830,46 @@ def process_input(
         )
         observation_storage_ms = (time.perf_counter() - t2) * 1000.0
         print(f"[processor] Saved dense vector for {observation['id']} to vectors.npz")
+
+        # Pure User-Model identity statements update user_profile directly without creating a stray Waiting Group
+        if is_pure_user_model_statement(user_message, extracted.get("user_signals")):
+            observation["metadata"]["user_model_only"] = True
+            update_observation(observation)
+            stable_item = derive_stable_memory_from_observation(
+                observation,
+                routing_status="user_model",
+                episode=None,
+            )
+            total_ms = (time.perf_counter() - t_total_start) * 1000.0
+            timing_entry = _build_timing_entry(
+                user_message=user_message,
+                obs_id=observation["id"],
+                status="user_model_updated",
+                model_info=model_info,
+                total_ms=total_ms,
+                retrieval_ms=retrieval_ms,
+                llm_extraction_ms=llm_extraction_ms,
+                observation_storage_ms=observation_storage_ms,
+            )
+            append_query_timing(timing_entry)
+            return {
+                "observation": observation,
+                "episode": None,
+                "candidate": None,
+                "pending_episode": None,
+                "pending_candidate": None,
+                "match_score": 0.0,
+                "decision_log": None,
+                "stable_memory": stable_item,
+                "timings": timing_entry,
+                "model_info": model_info,
+                "extracted": extracted,
+                "status": "user_model_updated",
+                "supersedes": [],
+                "match_reasons": {},
+                "retrieved": retrieved_context,
+                "retrieved_stable_memory": retrieved_stable,
+            }
 
         all_obs_with_new = list(existing_observations) + [observation]
 
@@ -974,6 +1025,8 @@ def process_input(
                 routing_status=status,
                 episode=matched_or_new_episode,
             )
+            if pre_extracted is None:
+                schedule_user_model_consolidation(dirty_threshold=4, use_llm=False)
             target_obj = matched_or_new_episode or pending_episode or pending_candidate or candidate_obj
             decision_log = {
                 "log_id": generate_id("log"),
@@ -1142,6 +1195,7 @@ def confirm_ambiguous_match(
                 promoted_ep = None
                 res_status = "candidate"
                 final_cand = updated_cand
+            derive_stable_memory_from_observation(obs, routing_status=res_status, episode=promoted_ep)
             target_obj = promoted_ep or final_cand
             log_entry = {
                 "log_id": generate_id("log"),
@@ -1163,6 +1217,7 @@ def confirm_ambiguous_match(
             return {"status": res_status, "episode": promoted_ep, "candidate": final_cand, "decision_log": log_entry}
 
         cand_result = process_observation(obs, force_new=True)
+        derive_stable_memory_from_observation(obs, routing_status=cand_result["status"], episode=cand_result.get("episode"))
         target_obj = cand_result.get("episode") or cand_result.get("candidate")
         log_entry = {
             "log_id": generate_id("log"),

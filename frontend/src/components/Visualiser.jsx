@@ -2730,7 +2730,8 @@ function Visualiser({ theme = "light", marvelMode = false, onOpenGuide }) {
                                     <p className="vis-quote">"{selectedNode.text}"</p>
                                     <div className="vis-tag-row">
                                         <span className="vis-tag">{selectedNode.category}</span>
-                                        <span className="vis-tag">{selectedNode.pinned ? "Pinned by you" : "Auto-saved"}</span>
+                                        {selectedNode.relation_type && <span className="vis-tag">{selectedNode.relation_type}</span>}
+                                        <span className="vis-tag">{selectedNode.pinned ? "Pinned by you" : "Auto-learned"}</span>
                                         <span className="vis-tag">Seen {selectedNode.confirmations}x</span>
                                     </div>
                                     <div className="vis-action-block">

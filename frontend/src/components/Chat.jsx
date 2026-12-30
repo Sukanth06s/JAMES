@@ -23,8 +23,10 @@ const STARTER_PROMPTS = [
 ];
 
 function extractMemoryChips(result = {}) {
-    const episode = result.episode || result.pending_episode || null;
-    const candidate = result.candidate || result.pending_candidate || null;
+    const isPending = result.status === "ambiguous";
+    const episode = isPending ? null : (result.episode || null);
+    const candidate = isPending ? null : (result.candidate || null);
+    const savedUserModel = !isPending && !episode && !candidate && result.status === "user_model_updated";
     const retrieved = Array.isArray(result.retrieved) ? result.retrieved : [];
     const retrievedNotes = [];
     for (const entry of retrieved) {
@@ -42,6 +44,7 @@ function extractMemoryChips(result = {}) {
         savedEpisodeId: episode?.episode_id || null,
         savedEpisodeTitle: episode?.title || null,
         savedCandidateTitle: !episode && candidate?.title ? candidate.title : null,
+        savedUserModel,
         retrievedNotes,
     };
 }
@@ -310,7 +313,7 @@ function Chat({
                 episodeId,
                 candidateId
             );
-            onProcessed({
+            const mergedResult = {
                 ...pendingAmbiguity.baseResult,
                 status: resolved.status,
                 episode: resolved.episode || null,
@@ -318,7 +321,19 @@ function Chat({
                 pending_episode: null,
                 pending_candidate: null,
                 decision_log: resolved.decision_log || pendingAmbiguity.baseResult.decision_log,
+            };
+            const resolvedChips = extractMemoryChips(mergedResult);
+            setConversation((prev) => {
+                const updated = [...prev];
+                for (let i = updated.length - 1; i >= 0; i -= 1) {
+                    if (updated[i]?.role === "assistant") {
+                        updated[i] = { ...updated[i], memoryMeta: resolvedChips };
+                        break;
+                    }
+                }
+                return updated;
             });
+            onProcessed(mergedResult);
             setPendingAmbiguity(null);
         } catch (err) {
             console.error(err);
@@ -568,7 +583,7 @@ function Chat({
 
                 {conversation.map((msg, index) => {
                     const meta = msg.memoryMeta;
-                    const hasSaved = meta && (meta.savedEpisodeTitle || meta.savedCandidateTitle);
+                    const hasSaved = meta && (meta.savedEpisodeTitle || meta.savedCandidateTitle || meta.savedUserModel);
                     const hasRetrieved = meta && meta.retrievedNotes && meta.retrievedNotes.length > 0;
                     const isSourcesOpen = expandedSourcesIdx === index;
 
@@ -599,10 +614,12 @@ function Chat({
                                         <button
                                             type="button"
                                             className="reply-chip saved"
-                                            onClick={() => onOpenEpisode?.(meta.savedEpisodeId)}
-                                            title="Open this memory in Memory & History"
+                                            onClick={() => meta.savedEpisodeId ? onOpenEpisode?.(meta.savedEpisodeId) : null}
+                                            title={meta.savedUserModel ? "Saved to User Model" : "Open this memory in Memory & History"}
                                         >
-                                            <span>Saved to {meta.savedEpisodeTitle || meta.savedCandidateTitle}</span>
+                                            <span>
+                                                Saved to {meta.savedEpisodeTitle || meta.savedCandidateTitle || "User Model"}
+                                            </span>
                                             <span aria-hidden="true">&rarr;</span>
                                         </button>
                                     )}

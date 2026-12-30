@@ -296,6 +296,37 @@ def _parse_json_object(raw_content: str) -> dict:
     raise json.JSONDecodeError("Could not parse a valid JSON object from LLM output", text, 0)
 
 
+_VALID_SIGNAL_DIMENSIONS = {"identity", "goal", "interest", "relationship", "global_rule"}
+
+
+def _clean_user_signals(raw_signals) -> list[dict]:
+    if not isinstance(raw_signals, list):
+        return []
+    out: list[dict] = []
+    for item in raw_signals[:4]:
+        if not isinstance(item, dict):
+            continue
+        dim = str(item.get("dimension") or "").strip().lower()
+        if dim not in _VALID_SIGNAL_DIMENSIONS:
+            continue
+        act = str(item.get("action") or "add").strip().lower()
+        if act not in {"add", "update", "delete"}:
+            act = "add"
+        val = str(item.get("value") or "").strip()
+        target = str(item.get("target") or "").strip()
+        if not val and not target:
+            continue
+        out.append({
+            "dimension": dim,
+            "action": act,
+            "target": target,
+            "relation_type": str(item.get("relation_type") or "").strip().lower(),
+            "value": val or target,
+            "explicit": bool(item.get("explicit", True)),
+        })
+    return out
+
+
 def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
     """Normalize LLM extraction fields to match core/processor.py contracts."""
     def _clean_list(val, lowercase: bool = False, limit: int | None = None) -> list[str]:
@@ -340,6 +371,7 @@ def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
         "contains_new_fact": bool(parsed.get("contains_new_fact", False)),
         "stable_fact": str(parsed.get("stable_fact") or "").strip(),
         "stable_action": "none" if stable_action_raw == "noop" else stable_action_raw,
+        "user_signals": _clean_user_signals(parsed.get("user_signals")),
         "summary": str(parsed.get("summary") or "").strip(),
         "takeaway": str(parsed.get("takeaway") or "").strip(),
         "response": str(parsed.get("response") or "").strip() if include_response else "",
@@ -607,6 +639,9 @@ class Extractor:
                 "valid_until": None,
                 "eligible": None,
                 "contains_new_fact": False,
+                "stable_fact": "",
+                "stable_action": "none",
+                "user_signals": [],
                 "summary": "",
                 "takeaway": "",
                 "response": (

@@ -325,3 +325,60 @@ python -m tests.tune_and_report
 #### F. Engineering Architecture Report & Test Suites (`tests/` & `JAMES_Architecture_and_Optimization_Report.pdf`)
 - Added [JAMES_Architecture_and_Optimization_Report.pdf](JAMES_Architecture_and_Optimization_Report.pdf) (17-page visual low-level guide covering data flow, retrieval math, memory evolution, constant tuning charts, 3-generation history, and 9 major bug breakdowns).
 - Added [tests/test_adversarial_edge_cases.py](tests/test_adversarial_edge_cases.py), [tests/test_blackbox_whitebox.py](tests/test_blackbox_whitebox.py), [tests/test_100_obs_suite.py](tests/test_100_obs_suite.py), [tests/benchmark_retrieval.py](tests/benchmark_retrieval.py), [tests/benchmark_candidate_sweep.py](tests/benchmark_candidate_sweep.py), and [tests/tune_and_report.py](tests/tune_and_report.py).
+
+
+---
+
+## 31-12-2026: Dual-Horizon User Model, Sleep-Time Consolidation, Interactive Visualiser & Multi-Turn Context Fixes
+
+This milestone completes the **local branch Visualiser + Dark/Emerald UI**, fixes **multi-turn anaphora & partial spec supersession**, and replaces leaky project-fact promotion with a proper **Dual-Horizon User Model** inspired by Letta (Sleep-Time Compute + Core Block), LangMem (in-place structured profile), Mem0 / Mem0ᵍ (AUDN + person relationships), Zep/Graphiti (bi-temporal validity), PersonaMem-v2, RUMS, and LoGo.
+
+---
+
+### 1. What Was Implemented
+
+#### A. Dual-Horizon User Model & Strict Project Isolation (`storage/schema.py`, `storage/db.py`, `core/stable_memory.py`)
+- **Ended the Project-Spec Leak:** Removed `_EPISODE_BACKED_INTENTS` blind promotion (`"soldering right now"`, project deadlines, `1080p`, `30fps`, `Ethernet`, temporary unavailability) from Stable User Memory. Episodes (`ep_*`) exclusively own project specs, deadlines, budgets, tasks, and temporary availability.
+- **Structured `user_model` Schema:** Added `empty_user_model()` / `normalize_user_model()` with backward-compatible `user_profiles.user_model` JSONB storage in SQL + JSON:
+  1. **`identity`:** Editable `name`, `role`, `location`, `expertise_domains` (`My name is Sukanth` updates User Profile cleanly via `status="user_model_updated"` without spawning stray 1/3 Waiting Groups).
+  2. **`long_term_goals[]`:** Durable multi-week/month goals with bi-temporal `valid_from` / `invalid_at`.
+  3. **`interests[]`:** Evidence-weighted domains across sessions (`Robotics & Embedded Systems`, `Computer Vision & OpenCV`).
+  4. **`relationships[]`:** Typed human edges (`friend`, `teammate`, `mentor`, `colleague`, `family`, `collaborator`) linked to `shared_episodes` without conflating temporary project unavailability.
+  5. **`global_rules[]`:** Cross-project coding, tool, and communication style rules.
+  6. **`implicit_hypotheses[]` (LoGo buffer):** Implicit collaborator & topic cues (`"me and Arun..."`) stage silently at `1/2 signals` (including during `ambiguous` matches or `"No, Keep Separate"` candidate splits) and promote automatically on `>= 2` independent observations or manual user confirmation.
+  7. **`core_dossier_cache`:** Compact ~150-token Tier-1 User Dossier compiled automatically.
+
+#### B. Asynchronous Sleep-Time Consolidator (`core/user_consolidator.py`)
+- Added deterministic + optional LLM background consolidation (`consolidate_user_model`, `schedule_user_model_consolidation`):
+  - Merges alias duplicates in `relationships[]` (e.g., `Sid` ↔ `Sidhdharth`), promotes corroborated `implicit_hypotheses[]`, decays unpinned interests idle `> 60` days, purges legacy project chatter, and runs non-blocking async synthesis after every 4 dirty `/chat` turns using `contextvars.copy_context()` for zero added chat latency.
+- Added REST endpoints: `GET /user-model`, `PATCH /user-model`, and `POST /user-model/consolidate`.
+
+#### C. Multi-Turn Context, Partial Spec Supersession & Question Guards (`core/retrieval.py`, `core/processor.py`, `llm/prompts.py`, `llm/extractor.py`)
+- **Two-Tier Retrieval Injection:** Passes `core_dossier=get_core_dossier_text()` into `format_retrieved_context_for_prompt()` in both `/chat` and `/ws/voice`, alongside Tier-2 query-relevant User Model traits (`retrieve_stable_memory`, including tentative `1/2` collaborator hints on teammate queries) and isolated Episode context.
+- **Anti-Hallucination Truth Hierarchy:** Excludes prior Assistant turns from retrieval query expansion while inheriting User-turn anchors across meta-retries (`"check the memory again"`), and suppresses Assistant claims conflicting with `<retrieved_memory>`.
+- **Clause-Level Partial Supersession (`_compute_unreplaced_clauses`):** Updating `4k -> 1080p` supersedes only the replaced resolution clause while preserving `Ethernet` streaming and `IR sensors` as active searchable specs.
+- **Typo WH-Question Guard & Identity Graph Hygiene:** Expanded `_PURE_WH_QUESTION_RE` (`whoa re`, `whos`, `wat is`, `tell me who/what`) so read-only questions never turn into `UNLINKED NOTES`, and omitted pure `user_model_only` observations from Visualiser `UNLINKED NOTES` clutter.
+
+#### D. Interactive Visualiser, User Model Dossier & UI Fixes (`core/graph.py`, `frontend/`)
+- **Live Memory Visualiser (`core/graph.py`, `Visualiser.jsx`, `Tutorial.jsx`):** Built constellation layout (`Episode`, `Waiting`, `User Model / Core Fact`, `Note`), cluster drag-select & move, group merge, candidate promote, ripple-impact modal, and interactive tutorial walkthrough.
+- **User Model Dossier UI (`MemoryBrowser.jsx`, `services/api.js`, `App.css`):** Upgraded Tab 3 (`User Model`) with editable `Identity` bar, 4-quadrant structured view (`Goals`, `Relationships`, `Interests`, `Global Rules`), `Emerging Patterns` confirm/dismiss chips, and `Consolidate Now`.
+- **Chat Ambiguity Chip Fix (`Chat.jsx`):** Stopped showing `"Saved to <pending_episode>"` during `ambiguous` confirmation turns; chips update cleanly after `Yes, Link` / `No, Keep Separate` or show `"Saved to User Model"` for direct identity updates.
+- **Multi-Provider Support:** Added **Gemini Flash** provider discovery & selection alongside **Groq** (`Fast` / `Qwen 27B` / `Deep`) and **Ollama** GPU models.
+
+---
+
+### 2. Verification Suites (All Passing)
+
+```powershell
+python -m tests.test_user_model
+python -m tests.test_local_vnext
+python -m tests.test_context_and_supersession
+python -m tests.test_retrieval
+python -m tests.test_llm_and_linking_fixes
+python -m tests.test_100_obs_suite
+
+# Frontend build + lint
+npm --prefix frontend run build
+npx --prefix frontend oxlint frontend/src/components/Chat.jsx frontend/src/components/MemoryBrowser.jsx frontend/src/components/Visualiser.jsx frontend/src/services/api.js
+```
+

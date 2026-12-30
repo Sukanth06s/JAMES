@@ -231,17 +231,65 @@ export async function getStableMemory(includeHistory = false) {
     return response.json();
 }
 
-export async function pinStableMemory({ text, category = "fact", entities = [], attribute = "" }) {
+export async function pinStableMemory({ text, category = "fact", entities = [], attribute = "", relation_type = "" }) {
     const response = await fetch(`${API_BASE_URL}/stable-memory/pin`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
         },
-        body: JSON.stringify({ text, category, entities, attribute }),
+        body: JSON.stringify({ text, category, entities, attribute, relation_type }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
         throw new Error(data.detail || `Failed to pin stable memory: ${response.status}`);
+    }
+    return data;
+}
+
+export async function getUserModel() {
+    const response = await fetch(`${API_BASE_URL}/user-model`);
+    if (!response.ok) {
+        throw new Error(`Failed to load user model: ${response.status}`);
+    }
+    return response.json();
+}
+
+export async function patchUserModel(updates) {
+    const response = await fetch(`${API_BASE_URL}/user-model`, {
+        method: "PATCH",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify(updates || {}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to update user model: ${response.status}`);
+    }
+    return data;
+}
+
+export async function consolidateUserModel({
+    useLlm = true,
+    modelTier = "fast",
+    llmProvider = "groq",
+    purgeLegacyProjectChatter = true,
+} = {}) {
+    const response = await fetch(`${API_BASE_URL}/user-model/consolidate`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+            use_llm: useLlm,
+            model_tier: modelTier,
+            llm_provider: llmProvider,
+            purge_legacy_project_chatter: purgeLegacyProjectChatter,
+        }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(data.detail || `Failed to consolidate user model: ${response.status}`);
     }
     return data;
 }

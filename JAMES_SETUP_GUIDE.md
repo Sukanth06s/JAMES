@@ -22,7 +22,8 @@ Welcome! **JAMES** can be run locally as a full-stack web + voice assistant or c
 ### Prerequisites
 - Python 3.10+, Node.js 18+
 - API keys in `.env` at the repo root:
-  - `GROQ_API_KEY` (LLM extraction/response)
+  - `GROQ_API_KEY` (Groq Fast / Qwen / Deep inference)
+  - `GEMINI_API_KEY` (optional, for Gemini Flash provider)
   - `DEEPGRAM_API_KEY` (required only for real-time `/ws/voice` STT & TTS)
 
 ### Run Locally
@@ -147,10 +148,12 @@ create table if not exists user_profiles (
     preferences jsonb not null default '[]'::jsonb,
     important_people jsonb not null default '[]'::jsonb,
     facts jsonb not null default '[]'::jsonb,
-    aliases jsonb not null default '{}'::jsonb
+    aliases jsonb not null default '{}'::jsonb,
+    user_model jsonb not null default '{}'::jsonb
 );
 alter table user_profiles add column if not exists facts jsonb not null default '[]'::jsonb;
 alter table user_profiles add column if not exists aliases jsonb not null default '{}'::jsonb;
+alter table user_profiles add column if not exists user_model jsonb not null default '{}'::jsonb;
 ```
 
 3. Click **Connect → Connection String → URI**, switch **Method** from `Direct connection` to **`Transaction pooler` (port `6543`)**, replace `[YOUR-PASSWORD]` (removing brackets), and append `?sslmode=require`.

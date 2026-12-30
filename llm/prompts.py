@@ -10,7 +10,7 @@ Handles:
 """
 
 
-def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 2000) -> str:
+def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 1700) -> str:
     if not conversation:
         return "(none)"
     if isinstance(conversation, str):
@@ -39,7 +39,7 @@ def _format_conversation(conversation, max_turns: int = 8, max_chars: int = 2000
     return joined or "(none)"
 
 
-def _format_retrieved(retrieved_info, max_chars: int = 2700) -> str:
+def _format_retrieved(retrieved_info, max_chars: int = 2400) -> str:
     if not retrieved_info:
         return "(none)"
     text = str(retrieved_info).strip() if not isinstance(retrieved_info, list) else "\n".join(str(x) for x in retrieved_info).strip()
@@ -66,9 +66,9 @@ def build_prompt(
 Response:
 - Truth Hierarchy: Use ONLY <retrieved_memory> and prior User lines in <conversation> as factual evidence for specs, numbers, dates, names, and reasons.
 - NEVER treat prior Assistant replies in <conversation> as verified memory; if they conflict with <retrieved_memory> or cite unverified details, trust <retrieved_memory> and ignore/correct them.
-- Read Current Observations / Stable User Memory for active facts; use Superseded History ONLY for earlier/replaced values.
+- Read User Profile & Current Observations for active identity, goals, relationships, rules, and project specs; use Superseded History ONLY for earlier/replaced values.
 - If memory lacks a requested fact or reason (e.g. why something changed), state explicitly that memory does not record it — NEVER invent values or reasons.
-- Resolve role references ("my teammate") via memory; omit internal retrieval details.
+- Resolve role references ("my teammate", "my friend") via memory; omit internal retrieval details.
 """
         if include_response
         else "\nExtraction-Only Mode:\n- Do NOT include a \"response\" field. Output only the structured extraction fields above.\n"
@@ -98,21 +98,25 @@ Output a single valid JSON object ONLY (no markdown fences, no commentary outsid
     "contains_new_fact": false,
     "stable_fact": "",
     "stable_action": "none",
+    "user_signals": [],
     "summary": "",
     "takeaway": ""{"," if include_response else ""}
 {response_field}}}
 
 Field Rules:
-- topics: 1 to 5 concise lowercase reusable domain/project tags explicitly supported by the message (e.g. ["robotics", "motor control"]).
-- entities: Explicitly named people, projects, organizations, tools, technologies, or places. Do NOT extract generic roles ("friend", "teammate", "user").
-- remove_entities: Entities explicitly and PERMANENTLY removed, departing, or replaced from a project/team (e.g. "Suraj left the team and Vijay joined" -> ["Suraj"]). Do NOT put someone in remove_entities for temporary unavailability ("out of station", "on leave", "busy this week", "for a while", "as of now"). Otherwise [].
-- intent: Single lowercase word: "statement", "fact", "preference", "goal", "decision", "update", "learning", "building", "debugging", "planning", "researching", "testing", "inquiring", or "" if filler/greeting.
-- attribute: Short lowercase key if this states/updates a specific replaceable attribute ("deadline", "budget", "team", "availability", "stack", "role", "location", "status", "schedule", "preference", "goal", "decision"); otherwise "". Use "availability" (never "team") when someone is temporarily away or back again.
-- valid_until: ISO date "YYYY-MM-DD" ONLY if the user specifies an expiration/temporary window; otherwise null.
-- eligible: Set false ONLY for hedged/uncertain speculation ("maybe", "not sure", "might"); otherwise true.
-- contains_new_fact: Set true if a question/request ALSO reveals a new fact, state change, return/absence, project, teammate, tool, deadline, or preference that should be saved (e.g. "Can you help me debug my SkyBridge drone with Maya?" -> intent="inquiring", contains_new_fact=true; "Sid is back in town, can you help assign him tasks?" -> contains_new_fact=true).
-- stable_fact: Optional concise atomic third-person/user fact ONLY when this states, updates, or reverses a durable preference, goal, decision, role, location, or standing constraint (e.g. "User prefers PostgreSQL over MySQL for backend services."); otherwise "". Avoid saving short temporary unavailability as a permanent fact.
-- stable_action: One of "add", "update", "delete", or "none" describing how stable_fact applies to durable user memory ("update" whenever specs/metrics/preferences change, e.g. 4k -> 1080p; "delete" when reversed or teammate returns; "none" for queries, chitchat, or clarifying remarks like "I meant for X").
+- topics: 1-5 concise lowercase reusable tags (e.g. ["robotics", "motor control"]).
+- entities: Named people, projects, orgs, tools, or places. Skip generic roles ("friend", "teammate").
+- remove_entities: Permanently removed/departed entities ("Suraj left and Vijay joined" -> ["Suraj"]). Never remove temporary absence ("out of station", "on leave", "for a while").
+- intent: One lowercase word: "statement", "fact", "preference", "goal", "decision", "update", "learning", "building", "debugging", "planning", "researching", "testing", "inquiring", or "".
+- attribute: Short key if replaceable ("deadline", "budget", "team", "availability", "stack", "role", "location", "status", "schedule", "preference", "goal", "decision"), else "". Use "availability" for away/back.
+- valid_until: "YYYY-MM-DD" ONLY if temporary/expiring window is stated; else null.
+- eligible: false ONLY for hedged guesses ("maybe", "not sure", "might"); else true.
+- contains_new_fact: true if a question ALSO reveals a new fact, absence/return, project, teammate, tool, deadline, or pref (e.g. "Sid is back, assign him tasks?" -> true).
+- user_signals: List (max 4) of durable CROSS-PROJECT User Model updates ONLY when explicitly revealing/changing lasting traits about the USER:
+  {{"dimension": "identity|goal|interest|relationship|global_rule", "action": "add|update|delete", "target": "", "relation_type": "", "value": "", "explicit": true}}
+  (identity=name/role/location; goal=multi-week life/career goal, NOT daily tasks; interest=passion/hobby; relationship=friend/teammate/mentor/family, NOT temp absence; global_rule=standing rule e.g. "Always use PostgreSQL"). Leave [] for project deadlines, budgets, tasks, or specs (1080p, 30fps, Ethernet, soldering now) — Episodes own those!
+- stable_fact: Atomic summary mirroring main user_signals item if any, else "".
+- stable_action: "add", "update", "delete", or "none" ("none" for queries, filler, clarifications like "I meant X", or project-only facts/specs).
 - summary: Concise one-sentence factual summary grounded strictly in the current chat.
 - takeaway: Actionable conclusion, decision, or recommendation worth recalling later ("" if none).
 {response_rules}

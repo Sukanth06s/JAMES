@@ -1003,21 +1003,30 @@ def retrieve_context(
     return results[: max(1, top_k_episodes + 1)]
 
 
-# Formats retrieved stable memory, episodes, and observations into a readable text block.
+# Formats core user dossier, retrieved stable memory, episodes, and observations into a readable text block.
 def format_retrieved_context_for_prompt(
     retrieved_context: List[Dict[str, Any]],
     include_history: bool = False,
     stable_items: Optional[List[Dict[str, Any]]] = None,
+    core_dossier: str = "",
 ) -> str:
-    if not retrieved_context and not stable_items:
+    dossier_clean = (core_dossier or "").strip()
+    if not retrieved_context and not stable_items and not dossier_clean:
         return "None"
 
     lines = []
+    if dossier_clean:
+        lines.append("Core User Profile (Always-On Dossier):")
+        for dl in dossier_clean.splitlines():
+            if dl.strip():
+                lines.append(f"  {dl.strip()}")
+        lines.append("")
+
     if stable_items:
         active_stable = [it for it in stable_items if it.get("status", "active") == "active"]
         hist_stable = [it for it in stable_items if it.get("status", "active") != "active"]
         if active_stable:
-            lines.append("Stable User Memory (active durable facts & preferences):")
+            lines.append("Relevant User Model Traits, Relationships & Global Preferences:")
             for item in active_stable:
                 cat = item.get("category", "fact")
                 txt = str(item.get("text") or "").strip()
@@ -1026,7 +1035,7 @@ def format_retrieved_context_for_prompt(
                 lines.append(f"  - [{sid} | {cat}{pin_tag}] \"{txt}\"")
             lines.append("")
         if include_history and hist_stable:
-            lines.append("Superseded / Historical Stable Memory (no longer current):")
+            lines.append("Historical User Model (superseded / no longer current):")
             for item in hist_stable:
                 cat = item.get("category", "fact")
                 txt = str(item.get("text") or "").strip()

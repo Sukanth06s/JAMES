@@ -1,6 +1,6 @@
 # JAMES Original — Local Web App & Real-Time Voice (`main` branch)
 
-> **Branch Role:** `main` is the standalone local JAMES implementation combining the Wave 1–3 memory engine, a FastAPI REST server, a React web UI, and a full-duplex real-time streaming voice pipeline. Unlike `gemini-and-gpt` and `claude`, `main` does **not** expose an MCP server or Supabase multi-tenant auth.
+> **Branch Role:** `main` is the standalone local JAMES implementation combining the Wave 1–3 memory engine + Dual-Horizon User Model, a FastAPI REST server, a React web UI (including interactive **Visualiser**, **User Model Dossier**, **Tutorial**, & **Command Palette**), multi-provider LLM switching (`Groq`, `Gemini Flash`, `Ollama`), and a full-duplex real-time streaming voice pipeline. Unlike `gemini-and-gpt` and `claude`, `main` does **not** expose an MCP server or Supabase multi-tenant auth.
 
 ---
 
@@ -16,12 +16,16 @@
 ### 2.1 FastAPI Server ([api.py](api.py))
 | Endpoint | Purpose |
 | :--- | :--- |
-| `POST /chat` | Guards input with `has_sensitive_data()`, runs `process_input()`, and returns memory + LLM response |
+| `GET /models`, `GET /ollama/models`, `POST /ollama/load`, `GET /gemini/models` | Lists available Groq presets, discovers/loads GPU Ollama models, and discovers Gemini Flash models |
+| `POST /chat` | Guards input with `has_sensitive_data()`, runs `process_input()`, and schedules async User Model Sleep-Time consolidation |
 | `GET` / `POST /retrieve` | Queries `retrieve_context()` directly for inspection/debugging |
 | `GET /episodes`, `GET /episodes/{id}`, `GET /episodes/{id}/observations` | Inspects episodes and linked observations |
 | `POST /episodes/confirm`, `POST /episodes/merge`, `POST /episodes/split`, `POST /episodes/move` | Full interactive episode curation |
-| `DELETE /observations/{obs_id}` | Deletes an observation, its stable memory links, and its vector entry |
-| `GET /stable-memory`, `POST /stable-memory/pin`, `DELETE /stable-memory/{id}` | Lists, pins, and forgets Stable User Memory items |
+| `DELETE /observations/{obs_id}` | Deletes an observation, its User Model/stable links, and its vector entry |
+| `GET /graph`, `GET /observations/{obs_id}/impact`, `POST /observations/{obs_id}/detach` | Live Visualiser graph projection, ripple-impact preview, and note detaching |
+| `POST /graph/move-observation`, `POST /graph/merge-groups`, `POST /candidates/{id}/promote`, `DELETE /candidates/{id}`, `DELETE /episodes/{id}` | Interactive Visualiser group move/merge, manual candidate promotion, and flush actions |
+| `GET /user-model`, `PATCH /user-model`, `POST /user-model/consolidate` | Reads/edits structured User Model (Identity, Goals, Interests, Relationships, Rules, Hypotheses) and triggers Sleep-Time consolidation |
+| `GET /stable-memory`, `POST /stable-memory/pin`, `DELETE /stable-memory/{id}` | Lists, pins, and forgets Stable User Memory / User Model items |
 | `POST /aliases` | Registers canonical entity aliases via `register_alias()` |
 | `GET /candidates`, `POST /candidates/prune` | Inspects and prunes stale candidates |
 | `GET /logbook`, `GET /timings`, `POST /timings/clear`, `POST /memory/clear` | Audit logbook, latency breakdowns, and local memory reset |
@@ -37,7 +41,9 @@
 ### 2.3 React Frontend (`frontend/`)
 - **[frontend/public/pcm-processor.js](frontend/public/pcm-processor.js):** `AudioWorklet` capturing raw 16-bit PCM mic frames.
 - **[frontend/src/hooks/useVoiceChat.js](frontend/src/hooks/useVoiceChat.js):** WebSocket client hook managing mic streaming, TTS audio queue, and barge-in interruption.
-- **[frontend/src/components/Chat.jsx](frontend/src/components/Chat.jsx) & [frontend/src/App.css](frontend/src/App.css):** Voice toggle/status controls integrated into the chat UI.
+- **[frontend/src/components/Chat.jsx](frontend/src/components/Chat.jsx) & [frontend/src/App.css](frontend/src/App.css):** Voice toggle/status controls, multi-provider switcher (`Groq` / `Gemini` / `Ollama`), reply memory attribution chips, and light/dark + optional Marvel aesthetic theming (`PixelTrees.jsx`, `PixelSpidey.jsx`, `CommandPalette.jsx`).
+- **[frontend/src/components/Visualiser.jsx](frontend/src/components/Visualiser.jsx) & [frontend/src/components/Tutorial.jsx](frontend/src/components/Tutorial.jsx):** Interactive memory constellation map (`Episode`, `Waiting`, `User Model / Core Fact`, `Note`), cluster drag-select & move, group merge, flush/impact modals, and step-by-step interactive guide.
+- **[frontend/src/components/MemoryBrowser.jsx](frontend/src/components/MemoryBrowser.jsx):** Day-grouped Episode timeline, Undo-buffered delete, Waiting Group inspection, and structured **User Model** dossier tab (Identity, Goals, Interests, Relationships, Global Rules, Emerging Patterns, Sleep-Time Consolidate button).
 
 ---
 
@@ -53,3 +59,8 @@
 5. **Deepgram Endpointing & Turn-Commit Tuning (`2063bf0`):** Increased `dg_endpointing_ms` (`800ms`), `dg_utterance_end_ms` (`1800ms`), `commit_hold_ms` (`900ms`), and `commit_hold_extend_ms` (`1800ms`) in `voice/config.py`, enabled `punctuate=true` in `voice/stt.py`, cancelled pending commit-hold timers on `dg_interim` speech, added `1800ms` fallback hold on non-`speech_final` finals, and added overlap-safe transcript merging (`_append_merged_transcript`) in `api.py`.
 6. **Online (Groq) / Offline (Ollama GPU) Switcher (`c8211cf`):** Added `GET /ollama/models` and `POST /ollama/load` in `api.py` + `llm/extractor.py` to query installed local Ollama models (`/api/tags`), verify GPU VRAM residency (`/api/ps` `size_vram > 0`), and gate prompting in `Chat.jsx`, `POST /chat`, and `/ws/voice` until a valid local model is loaded into GPU.
 7. **LLM-Phase Hardening & Voice Extraction-Only Mode:** Updated `llm/prompts.py`, `llm/extractor.py`, and `core/processor.py` with bounded XML-delimited prompts, full Wave 1–3 schema, JSON repair + single retry, explicit `status="error"` on LLM failure, hybrid inquiry preservation (`contains_new_fact`), and `include_response=False` in `/ws/voice` background ingestion.
+8. **Gemini Flash Provider, Visualiser Tab & Dark/Marvel UI Overhaul (`29fff56` – `972d28f`):**
+   - Added Gemini Flash API provider + live model selector alongside Groq (`Fast 20B` / `Qwen 27B` / `Deep`) and local Ollama GPU models.
+   - Built interactive Visualiser constellation tab (`core/graph.py` + `Visualiser.jsx` + `Tutorial.jsx`), unified single-header dark/cream themes, `Ctrl+K` command palette, cluster select-and-move, partial spec supersession, and clean multi-turn anaphora isolation.
+9. **Dual-Horizon User Model & Sleep-Time Consolidation:**
+   - Replaced leaky episode-backed `facts[]` promotion with strict project-vs-user isolation (`core/stable_memory.py`), structured `user_model` storage (`identity`, `long_term_goals`, `interests`, `relationships`, `global_rules`, `implicit_hypotheses`, `core_dossier_cache`), and non-blocking async Sleep-Time Consolidation (`core/user_consolidator.py` + `/user-model/*` endpoints + `MemoryBrowser.jsx` User Model dossier + `Chat.jsx` / `Visualiser.jsx` fixes).

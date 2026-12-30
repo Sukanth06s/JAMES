@@ -12,21 +12,23 @@
 User Input / Tool Call
         │
         ▼
-[1. Security & Extraction]  ──▶ Rejects secrets; extracts topics, entities, intent, attribute
+[1. Security & Extraction]  ──▶ Rejects secrets; extracts topics, entities, intent, attribute, user_signals
         │
+        ├── Pure User Identity? ──▶ Updates User Model directly without spawning stray Waiting Groups
         ▼
 [2. Observation Layer]      ──▶ Atomic timestamped record + 384-D FastEmbed vector (vectors.npz / pgvector)
         │
-        ├── Matches existing Episode? ──▶ Link to Episode + supersede conflicting attributes/entities
-        ├── Ambiguous match?          ──▶ Hold for confirmation (confirm_ambiguous_match)
+        ├── Matches existing Episode? ──▶ Link to Episode + partial spec/attribute/entity supersession
+        ├── Ambiguous match?          ──▶ Hold for confirmation (confirm_ambiguous_match); stage implicit cues
         ├── Matches Candidates?       ──▶ Check coherence; promote to Episode once threshold met
-        └── Otherwise                 ──▶ Create/update Candidate; auto-promote if fast-promotion eligible
+        └── Otherwise                 ──▶ Create/update Candidate; auto-promote if anchor/fast-promotion eligible
         │
         ▼
-[3. Stable User Memory]     ──▶ Durable preferences, goals, facts, important people (explicit or recurring)
-        │
+[3. Dual-Horizon User Model]──▶ Fast Explicit Gate + LoGo Implicit Buffer (>= 2 signals)
+        │                       + Async Sleep-Time Consolidator (user_consolidator.py)
         ▼
-[4. Context Reconstruction] ──▶ Hybrid retrieval (dense vector + lexical + entity + recency) → LLM Working Context
+[4. Two-Tier Retrieval]     ──▶ Always-On Core User Dossier (~150 tokens) + Query-Relevant Facets
+                                + Hybrid Episode/Observation Context + Visual Graph Projection (graph.py)
 ```
 
 ---
@@ -35,12 +37,13 @@ User Input / Tool Call
 
 | Layer | Purpose | Storage | Lifecycle |
 | :--- | :--- | :--- | :--- |
-| **1. Observations** | Raw, timestamped atomic facts/events extracted from prompts | `observations.json` + `vectors.npz` (or `observations` table + `vector(384)`) | Supersede on attribute/entity updates; expire via `valid_until`; standalone observations can decay if unlinked |
-| **2. Episodes** | Coherent ongoing situations (projects, debugging threads, plans) | `episodes.json` (or `episodes` table) | Created from coherent candidates; updated as new observations link; supports merge, split, and observation move |
-| **3. Stable User Memory (SUM)** | Long-term, high-confidence user facts, preferences, goals, and key people | `user_profile.json` (or `user_profiles` table) | Pinned explicitly or promoted from recurring evidence; changes only on strong contradiction or explicit forget |
+| **1. Observations** | Raw, timestamped atomic facts/events extracted from prompts | `observations.json` + `vectors.npz` (or `observations` table + `vector(384)`) | Partial spec/attribute/entity supersession; expires via `valid_until`; read-only inquiries skipped |
+| **2. Episodes** | Coherent ongoing situations (projects, debugging threads, plans, specs) | `episodes.json` (or `episodes` table) | Created from coherent candidates or anchor auto-promotion; updated as new observations link; supports merge, split, and move |
+| **3. Dual-Horizon User Model (SUM)** | Cross-project identity, long-term goals, weighted interests, typed people relationships, and global rules | `user_profile.json` / `user_profiles` (`user_model` JSONB + `facts[]` sync) | Project tasks/specs strictly excluded; explicit traits update immediately; implicit cues stage in `implicit_hypotheses` (`>= 2` signals) and refine via async Sleep-Time Consolidation |
 
-### Core Design Principle
-Episodes represent **coherent contexts of activity** (e.g., *"Robotic Arm Development"*), **not** generalized personality traits (e.g., *"user is mechanically driven"*). Long-term abstractions emerge from recurring lived context rather than premature psychological inference.
+### Core Design Principle (Project vs. Person Separation)
+- **Episodes (`ep_*`)** own **project state, tasks, deadlines, budgets, temporary unavailability, and project-scoped specs** (e.g., `1080p`, `30fps`, `Ethernet` inside a camera build).
+- **User Model (`user_model`)** owns **who the user is across projects**: `identity` (`name`, `role`, `location`, `expertise_domains`), `long_term_goals[]`, evidence-weighted `interests[]`, typed `relationships[]` (`friend`, `teammate`, `mentor`, `collaborator`), `global_rules[]`, and an `implicit_hypotheses[]` corroboration buffer — compiled into a compact `core_dossier_cache`.
 
 ---
 
@@ -66,8 +69,9 @@ Every stored observation tracks `id`, `text`, `timestamp`, `topics`, `entities`,
 
 ## 4. Retrieval, Supersession & Caching
 
-- **Hybrid Retrieval (`core/retrieval.py`):** Combines `fastembed` (`BAAI/bge-small-en-v1.5`) cosine similarity with token Jaccard, entity/topic overlap, and recency weighting, then formats a concise working-context block (`format_retrieved_context_for_prompt`) alongside relevant Stable User Memory (`core/stable_memory.py`) and alias normalization (`core/registry.py`).
-- **Attribute & Entity Supersession (`core/attributes.py`, `core/processor.py`):** Updates carrying an `attribute` (e.g., `deadline`, `budget`, `stack`, `status`) or `remove_entities` mark older conflicting observations as `superseded` and update episode metadata (`past_participants`, `evolution`) so current recall stays accurate while `include_history=True` preserves full history.
+- **Two-Tier Retrieval & Working Context (`core/retrieval.py`):** Always injects a compact **Core User Profile Dossier** (`get_core_dossier_text()`), selectively pulls query-relevant User Model facets (`relationships`, `interests`, `global_rules`) alongside hybrid `fastembed` (`BAAI/bge-small-en-v1.5`) Episodic + Observation search, and strips prior Assistant replies from query expansion so Assistant hallucinations cannot poison retrieval.
+- **Partial Spec / Attribute / Entity Supersession (`core/attributes.py`, `core/processor.py`):** Updates carrying an explicit or value-diffed attribute (e.g., `4k -> 1080p` via `_compute_unreplaced_clauses`) or `remove_entities` supersede only superseded clauses while retaining unreplaced siblings (e.g., `Ethernet`, `IR sensors`), and track `past_participants` + `evolution` non-destructively while `include_history=True` preserves full history.
+- **Sleep-Time Consolidation & Live Graph Projection (`core/user_consolidator.py`, `core/graph.py`):** Asynchronous background passes merge canonical aliases across `relationships[]`, promote `>= 2`-signal `implicit_hypotheses[]`, decay 60-day idle unpinned interests, and recompile `core_dossier_cache` with zero live `/chat` latency; `build_memory_graph()` computes live nodes, edges, conflict/weak/orphan diagnostics, and ripple-impact previews directly over existing tables/JSON stores.
 - **Persistent Offline Embedding Cache (`core/embeddings.py`):**
   - `_get_embed_cache_dir()` stores ONNX weights in `<repo_root>/.cache/fastembed` (or `FASTEMBED_CACHE_PATH` / `JAMES_EMBED_CACHE_DIR`).
   - `get_embedding_model()` attempts `local_files_only=True` first so server restarts load straight from disk with zero Hugging Face Hub network checks, falling back to download only on first-run cache miss and guarding against repeated retry loops via `_EMBED_INIT_FAILED`.
@@ -80,7 +84,7 @@ Every stored observation tracks `id`, `text`, `timestamp`, `topics`, `entities`,
 | Challenge | Original Problem | Current Implementation Status |
 | :--- | :--- | :--- |
 | **Observation Linking** | Needed embeddings, semantic similarity, and clustering beyond keyword overlap | **Solved:** `fastembed` 384-D dense vectors + hybrid lexical/entity/topic scoring + `vectors.npz` / `pgvector` |
-| **Retrieval & Working Context** | Missing context reconstruction pipeline for active queries | **Solved:** `retrieve_context()` + `format_retrieved_context_for_prompt()` + decision logbook & timings |
-| **Stable User Memory Structure** | Needed structured categories instead of unstructured text | **Solved:** Categorized `user_profiles` (`interests`, `goals`, `preferences`, `important_people`, `facts`, `aliases`) |
-| **Episode Boundary Segmentation** | Multi-topic projects evolving into sub-projects | **Partially Solved:** Candidate coherence checks + manual `split_episode`, `merge_episodes`, `move_observation_to_episode` |
-| **Episode & SUM Decay / TTL** | Automated archival/decay of months-old episodes and stale SUM entries | **Open / Planned:** Currently relies on `valid_until` expiry, recency weighting, and explicit forget/prune (`prune_stale_candidates`) |
+| **Retrieval & Working Context** | Missing context reconstruction pipeline for active queries | **Solved:** Two-tier User Dossier + hybrid `retrieve_context()` + Truth Hierarchy + decision logbook & timings |
+| **Dual-Horizon User Model** | Project chatter/specs leaked into `facts[]` while `name`/`interests`/`goals`/`people` stayed empty | **Solved:** Strict project-vs-user gate, typed `user_model` slots, LoGo `implicit_hypotheses` buffer, & async `user_consolidator` |
+| **Visual Curation & Diagnostics** | Needed non-nerdy inspection & flushing of corrupted/conflicting/outdated memory | **Solved:** `core/graph.py` + interactive `Visualiser` (`Cluster` drag-select, move, merge, flush, impact preview) |
+| **Episode & SUM Decay / TTL** | Automated archival/decay of months-old episodes and stale entries | **Partially Solved:** 60-day interest decay + `valid_until` expiry + retention soft-archival (`120` active / `200` history) + `prune_stale_candidates` |
