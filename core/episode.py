@@ -542,6 +542,8 @@ def merge_episodes(target_episode_id: str, source_episode_id: str) -> dict | Non
         target["last_updated"] = get_current_time()
         update_episode(target)
         delete_episode(source_episode_id)
+        from core.stable_memory import cleanup_episode_references
+        cleanup_episode_references(source_episode_id)
         return target
 
 
@@ -636,7 +638,11 @@ def move_observation_to_episode(obs_id: str, target_episode_id: str) -> dict:
                     update_episode(ep)
                 else:
                     # Remove empty zombie episode when its sole observation moves out
-                    delete_episode(ep.get("episode_id"))
+                    ep_id = ep.get("episode_id")
+                    delete_episode(ep_id)
+                    if ep_id:
+                        from core.stable_memory import cleanup_episode_references
+                        cleanup_episode_references(ep_id)
                 removed_from.append(ep.get("episode_id"))
 
         for cand in load_all_candidates():

@@ -219,7 +219,8 @@ def run_edge_case_audit():
                     choices=[SimpleNamespace(message=SimpleNamespace(content=payload_json))],
                 )
 
-            with patch("llm.extractor.groq_client.chat.completions.create") as mock_groq:
+            with patch("llm.extractor.get_groq_client") as mock_get_client:
+                mock_groq = mock_get_client.return_value.chat.completions.create
                 # Seed an active drone episode with Reihan and Vijay
                 ep_seed = create_episode({
                     "id": "obj_seed",

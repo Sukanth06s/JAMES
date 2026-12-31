@@ -961,24 +961,36 @@ def delete_observation(obs_id: str) -> bool:
                 save_json(OBSERVATIONS_FILE, new_obs)
 
             episodes = load_all_episodes()
+            new_episodes = []
             ep_changed = False
             for ep in episodes:
                 rel = ep.get("related_observations") or []
                 if obs_id in rel:
-                    ep["related_observations"] = [oid for oid in rel if oid != obs_id]
+                    rem = [oid for oid in rel if oid != obs_id]
                     ep_changed = True
+                    if rem:
+                        ep["related_observations"] = rem
+                        new_episodes.append(ep)
+                else:
+                    new_episodes.append(ep)
             if ep_changed:
-                save_json(EPISODES_FILE, episodes)
+                save_json(EPISODES_FILE, new_episodes)
 
             candidates = load_all_candidates()
+            new_candidates = []
             cand_changed = False
             for c in candidates:
                 rel = c.get("related_observations") or []
                 if obs_id in rel:
-                    c["related_observations"] = [oid for oid in rel if oid != obs_id]
+                    rem = [oid for oid in rel if oid != obs_id]
                     cand_changed = True
+                    if rem:
+                        c["related_observations"] = rem
+                        new_candidates.append(c)
+                else:
+                    new_candidates.append(c)
             if cand_changed:
-                save_json(CANDIDATES_FILE, candidates)
+                save_json(CANDIDATES_FILE, new_candidates)
 
             vectors = load_all_vectors()
             if obs_id in vectors:
@@ -1008,11 +1020,17 @@ def delete_observation(obs_id: str) -> bool:
                         rel_list = rel or []
                         if obs_id in rel_list:
                             new_rel = [oid for oid in rel_list if oid != obs_id]
-                            conn.execute(
-                                "UPDATE episodes SET related_observations = %s::jsonb "
-                                "WHERE user_id = %s AND episode_id = %s",
-                                (_json_param(new_rel), uid, ep_id),
-                            )
+                            if new_rel:
+                                conn.execute(
+                                    "UPDATE episodes SET related_observations = %s::jsonb "
+                                    "WHERE user_id = %s AND episode_id = %s",
+                                    (_json_param(new_rel), uid, ep_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "DELETE FROM episodes WHERE user_id = %s AND episode_id = %s",
+                                    (uid, ep_id),
+                                )
                     cand_rows = conn.execute(
                         "SELECT candidate_id, related_observations FROM candidates WHERE user_id = %s",
                         (uid,),
@@ -1021,11 +1039,17 @@ def delete_observation(obs_id: str) -> bool:
                         rel_list = rel or []
                         if obs_id in rel_list:
                             new_rel = [oid for oid in rel_list if oid != obs_id]
-                            conn.execute(
-                                "UPDATE candidates SET related_observations = %s::jsonb "
-                                "WHERE user_id = %s AND candidate_id = %s",
-                                (_json_param(new_rel), uid, cand_id),
-                            )
+                            if new_rel:
+                                conn.execute(
+                                    "UPDATE candidates SET related_observations = %s::jsonb "
+                                    "WHERE user_id = %s AND candidate_id = %s",
+                                    (_json_param(new_rel), uid, cand_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "DELETE FROM candidates WHERE user_id = %s AND candidate_id = %s",
+                                    (uid, cand_id),
+                                )
         if existed:
             bump_tenant_revision()
         return existed

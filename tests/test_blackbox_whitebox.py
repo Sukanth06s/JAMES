@@ -135,13 +135,24 @@ def run_whitebox_tests():
     wb5_ok = ev_tie["decision"] == "ambiguous" and ev_tie["ambiguous_reason"] == "close_competition"
     results.append(("WB-5 Close-Competition Margin Guard (< 0.08)", wb5_ok, f"decision={ev_tie['decision']} ({ev_tie['ambiguous_reason']})"))
 
-    # WB-6: Weight Re-Normalization When obs_entities is Empty (0.70 / 0.10 -> 0.875*D + 0.125*T)
+    # WB-6: Weight Re-Normalization When obs_entities is Empty (drops w_entity and re-normalizes w_dense/w_topic)
+    import inspect
+    ep_params = inspect.signature(evaluate_episode_match).parameters
+    wd_def, wt_def = ep_params["w_dense"].default, ep_params["w_topic"].default
+    exp_wt = wt_def / (wd_def + wt_def)
+    exp_wd = 1.0 - exp_wt
     obs_no_ent = {"id": "obs_ne", "text": "Testing MG995 servo torque", "topics": ["servo motors"], "entities": []}
     ev_ne = evaluate_episode_match(obs_no_ent, [ep_multi])
     m_ne = ev_ne["evaluations"][0]["metrics"]
-    expected_base = round((0.875 * m_ne["dense_sim"]) + (0.125 * m_ne["topic_jaccard"]), 4)
-    wb6_ok = abs(m_ne["base_score"] - expected_base) < 1e-3
-    results.append(("WB-6 Weight Re-Normalization (obs_entities=[])", wb6_ok, f"base={m_ne['base_score']} == 0.875*D+0.125*T"))
+    expected_base = round((exp_wd * m_ne["dense_sim"]) + (exp_wt * m_ne["topic_jaccard"]) + m_ne["cross_anchor_boost"], 4)
+    ev_ne_custom = evaluate_episode_match(obs_no_ent, [ep_multi], w_dense=0.70, w_entity=0.20, w_topic=0.10)
+    m_ne_custom = ev_ne_custom["evaluations"][0]["metrics"]
+    expected_custom = round((0.875 * m_ne_custom["dense_sim"]) + (0.125 * m_ne_custom["topic_jaccard"]) + m_ne_custom["cross_anchor_boost"], 4)
+    wb6_ok = (
+        abs(m_ne["base_score"] - expected_base) < 1e-3
+        and abs(m_ne_custom["base_score"] - expected_custom) < 1e-3
+    )
+    results.append(("WB-6 Weight Re-Normalization (obs_entities=[])", wb6_ok, f"base={m_ne['base_score']} (def), {m_ne_custom['base_score']} (0.875*D+0.125*T)"))
 
     # WB-7: Superseded & Short-Question Penalty Invariants
     pq = prepare_query("What servo motor am I using?")

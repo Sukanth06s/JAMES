@@ -68,12 +68,22 @@ _NAME_CUE_RE = re.compile(
 )
 
 _LOCATION_CUE_RE = re.compile(
-    r"\b(?:i live in|i am based in|i'm based in)\s+([A-Za-z0-9 ,'-]{2,45}?)(?=[.,;!?\n]|$)",
+    r"\b(?:i live in|i am based in|i'm based in)\s+([A-Za-z0-9 ,'-]{2,45}?)(?=[.,;!?\n]|$|\s+(?:and|but|so|because|while|with|where)\b)",
     re.IGNORECASE,
 )
 
 _ROLE_CUE_RE = re.compile(
-    r"\b(?:i work as|i am an?|i'm an?)\s+([A-Za-z0-9 ,/'&-]{3,55}?)(?=[.,;!?\n]|$)",
+    r"\b(?:i work as|i am an?|i'm an?)\s+([A-Za-z0-9 ,/'&-]{3,55}?)(?=[.,;!?\n]|$|\s+(?:and|but|so|because|while|who|that)\b)",
+    re.IGNORECASE,
+)
+
+_NON_ROLE_PREFIX_RE = re.compile(
+    r"^(?:little|bit|very|so|really|trying|going|fan|kind|sort|lot|confused|tired|busy|stuck|lost|sure|unsure|worried|happy|glad|sorry|big|huge)\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_INTEREST_START_RE = re.compile(
+    r"^(?:how|that|what|when|where|why|this|those|these|it|you|getting|having|being)\b",
     re.IGNORECASE,
 )
 
@@ -445,7 +455,12 @@ def _extract_explicit_cues_from_text(raw_text: str, intent: str, attr: str) -> l
     role_m = _ROLE_CUE_RE.search(txt)
     if role_m:
         rl = role_m.group(1).strip(" .,!?")
-        if rl and rl.lower() not in _ROLE_STOP_PHRASES and not _MOMENTARY_OR_TASK_RE.search(rl):
+        if (
+            rl
+            and rl.lower() not in _ROLE_STOP_PHRASES
+            and not _NON_ROLE_PREFIX_RE.search(rl)
+            and not _MOMENTARY_OR_TASK_RE.search(rl)
+        ):
             cues.append({"dimension": "identity", "action": "update", "target": "role", "relation_type": "", "value": rl, "explicit": True})
 
     for m in _REL_IS_MY_RE.finditer(txt):
@@ -467,7 +482,11 @@ def _extract_explicit_cues_from_text(raw_text: str, intent: str, attr: str) -> l
     int_m = _INTEREST_CUE_RE.search(txt)
     if int_m:
         topic_str = int_m.group(1).strip(" .,!?")
-        if topic_str and not _MOMENTARY_OR_TASK_RE.search(topic_str):
+        is_love_clause = (
+            int_m.group(0).lower().startswith(("i love", "i really enjoy"))
+            and (_CLAUSE_INTEREST_START_RE.search(topic_str) or len(topic_str.split()) > 5)
+        )
+        if topic_str and not is_love_clause and not _MOMENTARY_OR_TASK_RE.search(topic_str):
             cues.append({"dimension": "interest", "action": "add", "target": topic_str, "relation_type": "", "value": topic_str, "explicit": True})
 
     goal_m = _LONG_TERM_GOAL_RE.search(txt)
@@ -805,14 +824,8 @@ def _apply_relationship_signal(
 
     if action == "delete":
         if existing and existing.get("status", "active") == "active":
+            _soft_delete_entry_everywhere(profile, existing["id"], now)
             existing["status"] = "past"
-            existing["invalid_at"] = now
-            existing["updated_at"] = now
-            for f in (profile.get("facts") or []):
-                if isinstance(f, dict) and f.get("category") == "person" and canon_lower in {e.lower() for e in (f.get("entities") or [])}:
-                    f["status"] = "deleted"
-                    f["invalid_at"] = now
-                    f["updated_at"] = now
             return existing
         return None
 
@@ -907,13 +920,7 @@ def _apply_interest_signal(
     )
     if action == "delete":
         if existing and existing.get("status", "active") == "active":
-            existing["status"] = "deleted"
-            existing["invalid_at"] = now
-            existing["updated_at"] = now
-            for f in (profile.get("facts") or []):
-                if isinstance(f, dict) and f.get("category") == "interest" and low in str(f.get("text") or "").lower():
-                    f["status"] = "deleted"
-                    f["invalid_at"] = now
+            _soft_delete_entry_everywhere(profile, existing["id"], now)
             return existing
         return None
 
@@ -989,13 +996,20 @@ def _apply_goal_or_rule_signal(
     low = clean.lower()
 
     if action == "delete":
-        for entry in slot:
-            if isinstance(entry, dict) and entry.get("status", "active") == "active":
-                if low in str(entry.get("text") or "").lower() or str(entry.get("text") or "").lower() in low:
-                    entry["status"] = "deleted"
-                    entry["invalid_at"] = now
-                    entry["updated_at"] = now
-                    return entry
+        active_slots = [e for e in slot if isinstance(e, dict) and e.get("status", "active") == "active"]
+        if not active_slots:
+            return None
+        cand_vec = embed_text(clean)
+        sim_map = _score_neighbors(cand_vec, active_slots)
+        for entry in active_slots:
+            etxt = str(entry.get("text") or "").lower()
+            if (
+                low in etxt
+                or etxt in low
+                or sim_map.get(str(entry.get("id") or ""), 0.0) >= 0.55
+            ):
+                _soft_delete_entry_everywhere(profile, entry["id"], now)
+                return entry
         return None
 
     existing = next(
@@ -1202,7 +1216,9 @@ def _record_implicit_cues(
             hyp["signal_count"] = max(int(hyp.get("signal_count") or 1) + 1, len(hyp["source_obs_ids"]))
             hyp["last_seen_at"] = now
 
-        if hyp.get("status") == "pending" and hyp["signal_count"] >= _IMPLICIT_PROMOTE_THRESHOLD:
+        # Keep already-promoted interests/relationships live (refresh last_seen_at & episode links!)
+        if hyp["signal_count"] >= _IMPLICIT_PROMOTE_THRESHOLD and hyp.get("status") in {"pending", "promoted"}:
+            was_pending = hyp.get("status") == "pending"
             if dim == "relationship":
                 item = _apply_relationship_signal(
                     profile,
@@ -1215,7 +1231,8 @@ def _record_implicit_cues(
                     explicit=False,
                 )
                 if item:
-                    promoted.append(item)
+                    if was_pending:
+                        promoted.append(item)
                     hyp["status"] = "promoted"
             elif dim == "interest":
                 item = _apply_interest_signal(
@@ -1227,7 +1244,8 @@ def _record_implicit_cues(
                     explicit=False,
                 )
                 if item:
-                    promoted.append(item)
+                    if was_pending:
+                        promoted.append(item)
                     hyp["status"] = "promoted"
             elif dim == "skill":
                 _apply_identity_signal(um, profile, "skill", hyp["value"], now)
@@ -1697,6 +1715,40 @@ def remove_stable_memory_for_obs(obs_id: str) -> int:
 
 
 # ── Public Query, Pin, Edit & Retrieval APIs ─────────────────────────────────
+
+def cleanup_episode_references(episode_id: str) -> int:
+    """Scrub a deleted episode_id from User Model episode links & facts[] without deleting user traits."""
+    ep_clean = (episode_id or "").strip()
+    if not ep_clean:
+        return 0
+    changed = 0
+    with tenant_lock():
+        profile = load_user_profile()
+        um = profile["user_model"]
+        for f in (profile.get("facts") or []):
+            if isinstance(f, dict) and f.get("episode_id") == ep_clean:
+                f["episode_id"] = None
+                changed += 1
+        for slot_key, ep_field in (
+            ("long_term_goals", "evidence_episodes"),
+            ("interests", "evidence_episodes"),
+            ("relationships", "shared_episodes"),
+            ("global_rules", "evidence_episodes"),
+            ("implicit_hypotheses", "source_episodes"),
+        ):
+            for entry in (um.get(slot_key) or []):
+                if not isinstance(entry, dict):
+                    continue
+                eps = list(entry.get(ep_field) or [])
+                if ep_clean in eps:
+                    entry[ep_field] = [e for e in eps if e != ep_clean]
+                    changed += 1
+        if changed:
+            _rebuild_summary_lists(profile)
+            save_user_profile(profile)
+            _invalidate_stable_vector_cache()
+    return changed
+
 
 def list_stable_memory(include_inactive: bool = False) -> list[dict[str, Any]]:
     profile = load_user_profile() or {}

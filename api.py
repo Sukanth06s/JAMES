@@ -32,6 +32,7 @@ from core.graph import (
     detach_observation,
     flush_candidate,
     flush_episode,
+    flush_observation,
     merge_groups,
     move_observation_to_group,
     promote_candidate_by_id,
@@ -368,12 +369,10 @@ def move_observation_endpoint(request: MoveObservationRequest):
 
 @app.delete("/observations/{obs_id}")
 def delete_observation_endpoint(obs_id: str):
-    deleted = delete_observation(obs_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"Observation '{obs_id}' not found")
-    remove_stable_memory_for_obs(obs_id)
-    remove_observation_vector(obs_id)
-    return {"status": "deleted", "obs_id": obs_id}
+    try:
+        return flush_observation(obs_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
 
 
 @app.get("/graph")

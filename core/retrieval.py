@@ -47,7 +47,9 @@ _META_RECALL_RE = re.compile(
 
 _FOLLOWUP_CUE_RE = re.compile(
     r"\b("
-    r"it|its|they|them|their|theirs|this|that|these|those|"
+    r"it|its|they|them|their|theirs|"
+    r"(?:this|that|these|those)\s+(?:one|ones|guy|guys|person|people|system|systems|project|projects|setup|setups|episode|episodes|issue|issues|task|tasks|bug|bugs|feature|features|camera|cameras|option|options|value|values|spec|specs|setting|settings|part|parts|thing|things|stuff|detail|details|change|changes|update|updates|method|methods|approach|problem|error|way|two|three|both)|"
+    r"(?:this|that|these|those)(?=\s*(?:[?!.,;:]|$|(?:is|was|were|are|be|been|being|has|had|have|can|could|will|would|should|might|may|do|did|does|works|helps|affects|means|runs|fails|needs|uses|makes|seems|looks|into|onto|over|under|to|for|with|from|on|in|at|of|by|or|and|then|before|after|during|when|while|if|so|but|because|now|too|instead|please|again)\b))|"
     r"he|him|his|she|her|hers|such|same|both|"
     r"we|our|us|ours|did\s+i|didn'?t\s+(?:i|u|you|we)|"
     r"earlier|previous|previously|former|original|originally|before|"
@@ -108,6 +110,8 @@ def _needs_thread_context(query: str) -> bool:
         return False
     raw_words = re.findall(r"[a-zA-Z0-9]+", clean.lower())
     if len(raw_words) <= 5:
+        return True
+    if len(raw_words) <= 7 and (set(raw_words) & {"this", "that", "these", "those"}):
         return True
     if _META_RECALL_RE.search(clean):
         return True

@@ -90,6 +90,7 @@ def create_observation(t, d):
         intent=intent,
         remove_entities=d.get("remove_entities"),
     )
+    rem_ents = [str(r).strip() for r in (d.get("remove_entities") or []) if str(r).strip()]
     meta = {
         "eligible": bool(d.get("eligible", True)),
         "last_confirmed_at": d.get("last_confirmed_at") or now_str,
@@ -103,6 +104,8 @@ def create_observation(t, d):
         "source": str(d.get("source") or "user_stated").strip(),
         "status": str(d.get("status") or "active").strip(),
     }
+    if rem_ents and str(intent or "").strip().lower() not in {"question", "inquiring", "inquiry", "ask", "asking"}:
+        meta["remove_entities"] = rem_ents
     o = {
         "id": generate_id("obj"),
         "text": t,

@@ -369,6 +369,120 @@ def run_user_model_tests() -> None:
         # (f) Alias merge in consolidator also supersedes old alias mirror card in facts[]
         assert not any(f.get("entities") == ["Sid"] and f.get("status") == "active" for f in list_stable_memory(include_inactive=False))
 
+        # (g) Casual feeling/clause text ("I am a little confused", "I love how fast...") must NOT corrupt role/interest
+        casual_obs = create_observation(
+            "I am a little confused about this wiring, though I love how fast JAMES responds",
+            {"topics": ["wiring"], "entities": [], "intent": "statement"},
+        )
+        derive_stable_memory_from_observation(casual_obs, routing_status="candidate")
+        assert get_user_model()["identity"]["role"] == "Robotics & AI Engineer", get_user_model()["identity"]
+        assert not any("how fast" in i["topic"].lower() for i in get_user_model()["interests"])
+
+        # (h) Already-promoted interests keep reinforcing affinity & evidence_episodes on new mentions
+        ep_new = create_episode(
+            create_observation("Autonomous rover control", {"topics": ["rover"], "entities": ["Rover"], "intent": "building"})
+        )
+        append_episode(ep_new)
+        rob1 = create_observation("Designing kinematics for rover", {"topics": ["robotics"], "entities": [], "intent": "building"})
+        rob2 = create_observation("Testing PID loops on rover", {"topics": ["robotics"], "entities": [], "intent": "building"})
+        rob3 = create_observation("Validating IMU fusion on rover", {"topics": ["robotics"], "entities": [], "intent": "building"})
+        derive_stable_memory_from_observation(rob1, routing_status="candidate")
+        derive_stable_memory_from_observation(rob2, routing_status="candidate")
+        aff_before = next(i["affinity"] for i in get_user_model()["interests"] if i["topic"].lower() == "robotics")
+        derive_stable_memory_from_observation(rob3, routing_status="matched", episode=ep_new)
+        rob_entry = next(i for i in get_user_model()["interests"] if i["topic"].lower() == "robotics")
+        assert rob_entry["affinity"] > aff_before and ep_new["episode_id"] in rob_entry["evidence_episodes"], rob_entry
+
+        # (i) Semantic delete signal ("Stop giving detailed deep explanations") deletes BOTH user_model and facts[]
+        process_input(
+            "Stop using detailed deep explanations",
+            pre_extracted={
+                "topics": ["communication"],
+                "entities": [],
+                "intent": "update",
+                "user_signals": [
+                    {
+                        "dimension": "global_rule",
+                        "action": "delete",
+                        "target": "",
+                        "value": "Stop using detailed deep explanations",
+                        "explicit": True,
+                    }
+                ],
+                "summary": "Removed detailed deep explanations rule.",
+                "response": "Got it.",
+            },
+        )
+        assert not any("detailed deep explanations" in r["text"].lower() and r.get("status", "active") == "active" for r in get_user_model()["global_rules"])
+        assert not any("detailed deep explanations" in f["text"].lower() for f in list_stable_memory(include_inactive=False))
+
+        # (j) Deleting an episode scrubs dangling episode_id references without wiping user traits
+        from core.graph import flush_episode, flush_observation
+        from core.episode import merge_episodes, update_episode_with_observation
+        from storage.db import (
+            append_observation,
+            delete_observation,
+            load_all_episodes,
+            load_all_observations,
+            update_episode,
+            update_observation,
+        )
+        flush_episode(ep_new["episode_id"], delete_observations=False)
+        rob_after_flush = next(i for i in get_user_model()["interests"] if i["topic"].lower() == "robotics")
+        assert ep_new["episode_id"] not in rob_after_flush["evidence_episodes"]
+
+        # (k) flush_observation restores wrongly superseded note + reclaims participant + drops 1-note zombie episode
+        obs_orig = create_observation(
+            "Rover team includes Vikram and Neha",
+            {"topics": ["rover"], "entities": ["Vikram", "Neha"], "intent": "building"},
+        )
+        obs_bad = create_observation(
+            "Remove Vikram from rover team",
+            {"topics": ["rover"], "entities": ["Neha"], "remove_entities": ["Vikram"], "intent": "updating"},
+        )
+        append_observation(obs_orig)
+        append_observation(obs_bad)
+        ep_rov = create_episode(obs_orig)
+        ep_rov = update_episode_with_observation(ep_rov, obs_bad, extracted={"remove_entities": ["Vikram"]})
+        append_episode(ep_rov)
+        obs_orig["metadata"]["status"] = "superseded"
+        obs_orig["metadata"]["superseded_by"] = obs_bad["id"]
+        update_observation(obs_orig)
+
+        flush_res = flush_observation(obs_bad["id"])
+        assert obs_orig["id"] in flush_res["restored_observations"], flush_res
+        obs_orig_after = next(o for o in load_all_observations() if o["id"] == obs_orig["id"])
+        assert obs_orig_after["metadata"].get("status") == "active" and "superseded_by" not in obs_orig_after["metadata"]
+        ep_rov_after = next(e for e in load_all_episodes() if e["episode_id"] == ep_rov["episode_id"])
+        assert "Vikram" in ep_rov_after["participants"] and "Vikram" not in (ep_rov_after.get("metadata", {}).get("past_participants") or [])
+
+        # Direct delete_observation on a sole-note episode must not leave an empty zombie episode
+        assert delete_observation(obs_orig["id"]) is True
+        assert all(e["episode_id"] != ep_rov["episode_id"] for e in load_all_episodes())
+
+        # (l) merge_episodes cleans dangling source_episode_id references from user_model
+        o_m1 = create_observation("Arm kinematics V1", {"topics": ["arm"], "entities": ["Karan"], "intent": "building"})
+        o_m2 = create_observation("Arm kinematics V2", {"topics": ["arm"], "entities": ["Karan"], "intent": "building"})
+        append_observation(o_m1)
+        append_observation(o_m2)
+        ep_t = create_episode(o_m1)
+        ep_s = create_episode(o_m2)
+        append_episode(ep_t)
+        append_episode(ep_s)
+        prof_m = load_user_profile()
+        prof_m["user_model"]["relationships"].append({
+            "id": "rel_test_merge",
+            "person": "Karan",
+            "relation_type": "collaborator",
+            "status": "active",
+            "shared_episodes": [ep_s["episode_id"]],
+            "pinned": False,
+        })
+        save_user_profile(prof_m)
+        merge_episodes(ep_t["episode_id"], ep_s["episode_id"])
+        karan_rel = next(r for r in get_user_model()["relationships"] if r["person"] == "Karan")
+        assert ep_s["episode_id"] not in karan_rel["shared_episodes"], karan_rel
+
         print("ALL_USER_MODEL_TESTS_PASSED")
     finally:
         shutil.rmtree(TMP_MEM, ignore_errors=True)

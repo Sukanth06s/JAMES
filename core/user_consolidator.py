@@ -38,7 +38,7 @@ from core.stable_memory import (
     invalidate_stable_vector_cache,
 )
 from core.utils import get_current_time
-from llm.extractor import Extractor, _parse_json_object
+from llm.extractor import Extractor, _parse_json_object, get_gemini_api_key
 from storage.db import (
     get_vector_cache_key,
     load_all_episodes,
@@ -248,11 +248,20 @@ def _run_llm_reflection(
 ) -> dict:
     try:
         prov = (llm_provider or "groq").strip().lower()
-        if prov == "groq" and not (os.getenv("GROQ_API_KEY") or "").strip():
-            return {}
+        groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+        gem_key = get_gemini_api_key()
+        if prov == "groq" and not groq_key:
+            if gem_key:
+                prov = "gemini"
+            else:
+                return {}
+        if prov == "gemini" and not gem_key:
+            if groq_key:
+                prov = "groq"
+            else:
+                return {}
         ext = Extractor()
         prompt = _build_consolidation_prompt(um_snapshot, episodes)
-        prov = (llm_provider or "groq").strip().lower()
         if prov == "gemini":
             raw, _ = ext._call_gemini(prompt, ext.gemini_model, max_tokens=512)
         elif prov == "ollama":

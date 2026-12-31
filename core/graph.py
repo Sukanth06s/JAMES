@@ -20,7 +20,7 @@ from core.episode import _rebuild_episode_from_remaining
 from core.observation import is_observation_eligible
 from core.registry import canonicalize_tokens, get_active_aliases
 from core.retrieval import clean_str_list, is_inquiry_intent, token_jaccard_similarity, tokenize
-from core.stable_memory import get_user_model, list_stable_memory, remove_stable_memory_for_obs
+from core.stable_memory import cleanup_episode_references, get_user_model, list_stable_memory, remove_stable_memory_for_obs
 from core.utils import get_current_time
 from storage.db import (
     delete_candidate,
@@ -1014,6 +1014,7 @@ def move_observation_to_group(obs_id: str, target_id: str) -> dict[str, Any]:
                     update_episode(ep)
                 else:
                     delete_episode(ep_id)
+                    cleanup_episode_references(ep_id)
                 removed_from.append(ep_id)
 
         for cand in candidates:
@@ -1056,6 +1057,107 @@ def move_observation_to_group(obs_id: str, target_id: str) -> dict[str, Any]:
             "target": updated_cand,
             "removed_from": removed_from,
             "promoted": False,
+        }
+
+
+def flush_observation(obs_id: str) -> dict[str, Any]:
+    """Delete an observation cleanly: restore wrongly superseded notes, rebuild or delete host groups, and scrub User Model."""
+    from core.embeddings import remove_observation_vector
+    from storage.db import update_observation
+
+    clean_id = (obs_id or "").strip()
+    if not clean_id:
+        raise ValueError("Observation ID is required.")
+
+    with tenant_lock():
+        all_obs_list = load_all_observations()
+        all_obs = {o["id"]: o for o in all_obs_list if o.get("id")}
+        obs = all_obs.get(clean_id)
+        if obs is None:
+            raise ValueError(f"Observation '{clean_id}' not found.")
+
+        restored_ids: list[str] = []
+        for other in all_obs_list:
+            oid = other.get("id")
+            if not oid or oid == clean_id:
+                continue
+            meta = other.get("metadata")
+            if isinstance(meta, dict) and meta.get("superseded_by") == clean_id:
+                meta.pop("superseded_by", None)
+                meta.pop("superseded_at", None)
+                if meta.get("status") == "superseded":
+                    meta["status"] = "active"
+                update_observation(other)
+                restored_ids.append(oid)
+
+        removed_entities = {
+            str(e).strip().lower()
+            for e in ((obs.get("metadata") or {}).get("remove_entities") or [])
+            if str(e).strip()
+        }
+        remaining_obs_map = {oid: o for oid, o in all_obs.items() if oid != clean_id}
+        cleaned_episodes: list[str] = []
+        deleted_episodes: list[str] = []
+        for ep in load_all_episodes():
+            rel = ep.get("related_observations") or []
+            if clean_id not in rel:
+                continue
+            ep_id = ep.get("episode_id")
+            rem = [oid for oid in rel if oid != clean_id]
+            if rem:
+                ep["related_observations"] = rem
+                if removed_entities:
+                    past = (ep.get("metadata") or {}).get("past_participants") or []
+                    still_removed = {
+                        str(e).strip().lower()
+                        for oid in rem
+                        if oid in remaining_obs_map
+                        for e in ((remaining_obs_map[oid].get("metadata") or {}).get("remove_entities") or [])
+                    }
+                    reclaim = removed_entities - still_removed
+                    if past and reclaim:
+                        ep["metadata"]["past_participants"] = [
+                            p for p in past if str(p).strip().lower() not in reclaim
+                        ]
+                _rebuild_episode_from_remaining(ep, remaining_obs_map)
+                ep["last_updated"] = get_current_time()
+                update_episode(ep)
+                cleaned_episodes.append(ep_id)
+            else:
+                delete_episode(ep_id)
+                cleanup_episode_references(ep_id)
+                deleted_episodes.append(ep_id)
+
+        cleaned_candidates: list[str] = []
+        deleted_candidates: list[str] = []
+        for cand in load_all_candidates():
+            rel = cand.get("related_observations") or []
+            if clean_id not in rel:
+                continue
+            cid = cand.get("candidate_id")
+            rem = [oid for oid in rel if oid != clean_id]
+            if rem:
+                cand["related_observations"] = rem
+                _rebuild_candidate_metadata(cand, remaining_obs_map)
+                cand["last_updated"] = get_current_time()
+                update_candidate(cand)
+                cleaned_candidates.append(cid)
+            else:
+                delete_candidate(cid)
+                deleted_candidates.append(cid)
+
+        delete_observation(clean_id)
+        remove_stable_memory_for_obs(clean_id)
+        remove_observation_vector(clean_id)
+
+        return {
+            "status": "deleted",
+            "obs_id": clean_id,
+            "restored_observations": restored_ids,
+            "updated_episodes": cleaned_episodes,
+            "deleted_episodes": deleted_episodes,
+            "updated_candidates": cleaned_candidates,
+            "deleted_candidates": deleted_candidates,
         }
 
 
@@ -1227,6 +1329,7 @@ def flush_episode(episode_id: str, *, delete_observations: bool = False) -> dict
             raise ValueError(f"Episode '{episode_id}' not found.")
         rel_ids = list(ep.get("related_observations") or [])
         delete_episode(episode_id)
+        cleanup_episode_references(episode_id)
 
         if delete_observations:
             still_used: set[str] = set()
