@@ -291,11 +291,83 @@ def run_user_model_tests() -> None:
 
         from core.processor import _PURE_WH_QUESTION_RE
         assert _PURE_WH_QUESTION_RE.search("whoa re my teamates now"), "Typo WH question must be recognized as read-only inquiry"
+        assert _PURE_WH_QUESTION_RE.search("Is Reihan still on my team?"), "Aux yes/no question must be recognized"
+        assert _PURE_WH_QUESTION_RE.search("Tell me the camera deadline"), "Imperative query must be recognized"
 
-        # Forget removes cleanly from both facts and user_model
-        reihan_fact = next(f for f in list_stable_memory() if "reihan" in f["text"].lower())
-        assert forget_stable_memory(reihan_fact["id"])
+        # 10. Regression coverage for logic-audit fixes:
+        # (a) Mixed identity + project turn is NOT dropped from Candidate/Episode pipeline
+        res_mixed = process_input(
+            "Hi, I live in Bangalore and me and Priya started building a drone",
+            pre_extracted={
+                "topics": ["drones", "robotics"],
+                "entities": ["Priya", "drone"],
+                "intent": "building",
+                "user_signals": [
+                    {"dimension": "identity", "action": "update", "target": "location", "value": "Bangalore", "explicit": True}
+                ],
+                "summary": "User lives in Bangalore and builds a drone with Priya.",
+                "response": "Cool!",
+            },
+        )
+        assert res_mixed["status"] != "user_model_updated" and res_mixed["observation"] is not None
+        assert get_user_model()["identity"]["location"] == "Bangalore"
+
+        # (b) Technical nouns/acronyms ("working with Python, React, AMR") must NOT register as human collaborators
+        tech_obs = create_observation(
+            "I am working with Python and React and AMR right now",
+            {"topics": ["python", "react", "amr"], "entities": ["Python", "React", "AMR"], "intent": "building"},
+        )
+        derive_stable_memory_from_observation(tech_obs, routing_status="candidate")
+        hyp_vals = {h["value"].lower() for h in get_user_model()["implicit_hypotheses"] if h["dimension"] == "relationship"}
+        assert not (hyp_vals & {"python", "react", "amr"}), f"Non-person tech nouns leaked into collaborators: {hyp_vals}"
+
+        # (c) Goals with bare counts ("launch 2 startups") must NOT be rejected as project hardware specs
+        process_input(
+            "My long-term goal is to launch 2 robotics startups",
+            pre_extracted={
+                "topics": ["startups"],
+                "entities": [],
+                "intent": "goal",
+                "user_signals": [
+                    {"dimension": "goal", "action": "add", "target": "", "value": "Launch 2 robotics startups", "explicit": True}
+                ],
+                "summary": "Goal to launch 2 robotics startups.",
+                "response": "Ambitious!",
+            },
+        )
+        assert any("2 robotics startups" in g["text"].lower() for g in get_user_model()["long_term_goals"])
+
+        # (d) Contradictory user_signals rule supersedes old rule cleanly in BOTH user_model and facts[]
+        process_input(
+            "Switched globally from concise code-first to always give detailed deep explanations across all projects",
+            pre_extracted={
+                "topics": ["communication"],
+                "entities": [],
+                "intent": "update",
+                "user_signals": [
+                    {
+                        "dimension": "global_rule",
+                        "action": "update",
+                        "target": "",
+                        "value": "Switched from concise code-first to detailed deep explanations",
+                        "explicit": True,
+                    }
+                ],
+                "summary": "Updated style preference to detailed deep explanations.",
+                "response": "Updated!",
+            },
+        )
+        active_rules = [r["text"].lower() for r in get_user_model()["global_rules"] if r.get("status", "active") == "active"]
+        assert any("detailed deep explanations" in t for t in active_rules) and not any(t == "always keep explanations concise and code-first" for t in active_rules), active_rules
+
+        # (e) patch_user_model(delete_ids) on User Model ID removes mirrored facts[] card cleanly too
+        reihan_rel = next(r for r in get_user_model()["relationships"] if r["person"] == "Reihan" and r["status"] == "active")
+        patch_user_model({"delete_ids": [reihan_rel["id"]]})
         assert not any(r["person"] == "Reihan" and r["status"] == "active" for r in get_user_model()["relationships"])
+        assert not any("reihan" in f["text"].lower() for f in list_stable_memory(include_inactive=False))
+
+        # (f) Alias merge in consolidator also supersedes old alias mirror card in facts[]
+        assert not any(f.get("entities") == ["Sid"] and f.get("status") == "active" for f in list_stable_memory(include_inactive=False))
 
         print("ALL_USER_MODEL_TESTS_PASSED")
     finally:

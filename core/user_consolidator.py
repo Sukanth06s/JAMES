@@ -107,6 +107,23 @@ def _merge_relationship_aliases(profile: dict, aliases: dict[str, str], now: str
 
     if merged_count:
         um["relationships"] = list(by_canon.values()) + kept_inactive
+        merged_aliases_lower = {
+            str(a).strip().lower()
+            for rel_entry in by_canon.values()
+            for a in (rel_entry.get("aliases") or [])
+            if str(a).strip()
+        }
+        canon_names_lower = {str(rel_entry.get("person") or "").strip().lower() for rel_entry in by_canon.values()}
+        for f in (profile.get("facts") or []):
+            if not isinstance(f, dict) or f.get("status", "active") != "active" or f.get("category") != "person":
+                continue
+            fents = {str(e).strip().lower() for e in (f.get("entities") or [])}
+            if fents & merged_aliases_lower and not (fents & canon_names_lower):
+                f["status"] = "superseded"
+                f["invalid_at"] = now
+                f["updated_at"] = now
+                f["last_audn_action"] = "SUPERSEDE"
+                f["last_audn_reason"] = "Merged alias person record into canonical profile entry."
         # Re-sync active mirror person cards cleanly
         for rel_entry in by_canon.values():
             _apply_relationship_signal(

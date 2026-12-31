@@ -126,6 +126,17 @@ _SPEC_VALUE_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Project hardware/budget/telemetry units (excludes bare life-goal numbers like "2 startups" or "20 papers")
+_PROJECT_SPEC_UNIT_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:k|p|hz|khz|mhz|ghz|fps|ms|sec|min|hr|hrs|kb|mb|gb|tb|usd|eur|inr|rs|mah|mm|cm|km|v|w|%)\b",
+    re.IGNORECASE,
+)
+
+_MIXED_PROJECT_CLAUSE_RE = re.compile(
+    r"\b(?:working|building|started|wiring|soldering|debugging|project|team|teammate|friend|goal|prefer|deadline)\b",
+    re.IGNORECASE,
+)
+
 _MOMENTARY_OR_TASK_RE = re.compile(
     r"\b("
     r"right now|at the moment|going to start|just started|currently\s+\w+ing|"
@@ -167,8 +178,13 @@ _GENERIC_STOP_TOPICS = {
 
 _GENERIC_NON_PERSON_NAMES = {
     "me", "you", "user", "assistant", "james", "it", "this", "that", "them", "they",
-    "we", "he", "she", "friend", "teammate", "colleague", "mentor", "team", "robot",
+    "we", "he", "she", "the", "a", "an", "my", "our", "your", "their", "some",
+    "friend", "teammate", "teammates", "colleague", "mentor", "team", "robot", "robots",
     "camera", "cameras", "system", "project", "something", "someone",
+    "python", "react", "fastapi", "opencv", "arduino", "lidar", "ros", "ros2", "docker",
+    "postgres", "postgresql", "sqlite", "mysql", "sql", "gemini", "groq", "ollama",
+    "claude", "chatgpt", "linux", "windows", "motor", "motors", "sensor", "sensors",
+    "board", "code", "hardware", "software", "backend", "frontend", "ai", "ml",
 }
 
 _ROLE_STOP_PHRASES = {"a test", "an example", "working", "building", "debugging", "going", "planning", "back"}
@@ -286,15 +302,17 @@ def _score_neighbors(query_vec, items: list[dict]) -> dict[str, float]:
 # ── Scope & Gate Classifiers ─────────────────────────────────────────────────
 
 def is_pure_user_model_statement(text: str, user_signals: list[dict] | None = None) -> bool:
-    """Return True when a turn only updates user identity/global persona without project payload."""
+    """Return True only when a turn is strictly a personal identity intro without mixed project clauses."""
     clean = (text or "").strip()
     if not clean:
         return False
-    if _PURE_IDENTITY_RE.match(clean) and not _MOMENTARY_OR_TASK_RE.search(clean) and len(clean.split()) <= 14:
+    if _MIXED_PROJECT_CLAUSE_RE.search(clean) or _MOMENTARY_OR_TASK_RE.search(clean) or _PROJECT_SPEC_UNIT_RE.search(clean):
+        return False
+    if _PURE_IDENTITY_RE.match(clean) and len(clean.split()) <= 12:
         return True
-    if user_signals and all(str(s.get("dimension") or "") in {"identity", "global_rule"} for s in user_signals):
-        if len(clean.split()) <= 14 and not _SPEC_VALUE_TOKEN_RE.search(clean) and not _MOMENTARY_OR_TASK_RE.search(clean):
-            return bool(_PURE_IDENTITY_RE.search(clean))
+    if user_signals and all(str(s.get("dimension") or "") == "identity" for s in user_signals):
+        if len(clean.split()) <= 12 and bool(_PURE_IDENTITY_RE.search(clean)):
+            return True
     return False
 
 
@@ -316,8 +334,8 @@ def _is_project_scoped_statement(
     if attr_low in _PROJECT_ONLY_ATTRIBUTES and not has_global_cue:
         return True
 
-    # Project numeric specs (1080p, 4k, 30fps, 60fps, 50000 USD) stay inside Episodes
-    if _SPEC_VALUE_TOKEN_RE.search(combined) and not has_global_cue:
+    # Project hardware/budget specs (1080p, 4k, 30fps, 60fps, 50000 USD) stay inside Episodes
+    if _PROJECT_SPEC_UNIT_RE.search(combined) and not has_global_cue:
         return True
 
     # If user explicitly supplied durable cross-project user_signals and passed above guards, allow it
@@ -984,9 +1002,51 @@ def _apply_goal_or_rule_signal(
         (e for e in slot if isinstance(e, dict) and e.get("status", "active") == "active" and str(e.get("text") or "").strip().lower() == low),
         None,
     )
+
+    # Detect semantic/transition/value contradictions against active goals/rules so updates supersede cleanly
+    cat = category_override or ("goal" if dim == "goal" else "preference")
+    superseded_ids: list[str] = []
     if existing is None:
+        old_term = _extract_transition_old_term(clean)
+        active_slots = [e for e in slot if isinstance(e, dict) and e.get("status", "active") == "active"]
+        if active_slots:
+            aliases = get_active_aliases()
+            cand_vec = embed_text(clean)
+            sim_map = _score_neighbors(cand_vec, active_slots)
+            old_tokens = tokenize(old_term, aliases=aliases) if old_term else set()
+            for entry in active_slots:
+                etxt = str(entry.get("text") or "")
+                esim = sim_map.get(str(entry.get("id") or ""), 0.0)
+                term_hit = bool(old_term and (old_term in etxt.lower() or (old_tokens and (old_tokens & tokenize(etxt, aliases=aliases)))))
+                val_conflict = esim >= _UPDATE_SIM_THRESHOLD and _has_value_or_state_contradiction(
+                    new_text=clean, raw_text=clean, old_text=etxt,
+                    obs_intent="update" if action == "update" else "",
+                    hint_action=action, old_term=old_term,
+                )
+                direct_rev = action == "update" and esim >= 0.45
+                if term_hit or val_conflict or direct_rev:
+                    if entry.get("pinned") and not explicit:
+                        continue
+                    entry["status"] = "superseded"
+                    entry["invalid_at"] = now
+                    entry["updated_at"] = now
+                    superseded_ids.append(str(entry.get("id") or ""))
+                    # Mirror supersession onto facts[] immediately
+                    for f in (profile.get("facts") or []):
+                        if isinstance(f, dict) and f.get("status", "active") == "active":
+                            if str(f.get("text") or "").strip().lower() == etxt.strip().lower():
+                                f["status"] = "superseded"
+                                f["invalid_at"] = now
+                                f["updated_at"] = now
+                                f["last_audn_action"] = "SUPERSEDE"
+                                f["last_audn_reason"] = f"Superseded by updated {dim}."
+
+    if existing is None:
+        entry_id = _make_model_entry_id("goal" if dim == "goal" else "rule", low)
+        if any(isinstance(e, dict) and e.get("id") == entry_id for e in slot):
+            entry_id = f"{entry_id}_{len(slot)}"
         entry = {
-            "id": _make_model_entry_id("goal" if dim == "goal" else "rule", low),
+            "id": entry_id,
             "text": clean,
             "horizon": "long_term" if dim == "goal" else "global",
             "evidence_episodes": [episode_id] if episode_id else [],
@@ -996,6 +1056,7 @@ def _apply_goal_or_rule_signal(
             "pinned": bool(pinned),
             "valid_from": now,
             "invalid_at": None,
+            "supersedes": superseded_ids,
             "updated_at": now,
         }
         slot.append(entry)
@@ -1012,8 +1073,7 @@ def _apply_goal_or_rule_signal(
         entry["pinned"] = bool(entry.get("pinned") or pinned)
         entry["updated_at"] = now
 
-    cat = category_override or ("goal" if dim == "goal" else "preference")
-    return _upsert_fact_mirror(
+    fact_out = _upsert_fact_mirror(
         profile,
         category=cat,
         text=clean,
@@ -1026,9 +1086,14 @@ def _apply_goal_or_rule_signal(
         now=now,
         pinned=pinned,
         confidence=float(entry["confidence"]),
-        action_label="ADD" if existing is None else "UPDATE",
+        action_label="SUPERSEDE" if superseded_ids else ("ADD" if existing is None else "UPDATE"),
         reason_label=f"Tracked in User Model ({slot_key}).",
     )
+    if superseded_ids:
+        for f in (profile.get("facts") or []):
+            if isinstance(f, dict) and f.get("status") == "superseded" and f.get("invalid_at") == now and not f.get("superseded_by"):
+                f["superseded_by"] = fact_out["id"]
+    return fact_out
 
 
 def _record_implicit_cues(
@@ -1052,9 +1117,20 @@ def _record_implicit_cues(
 
     # 1. Collaborator cues ("me and Reihan", entity_types={"Reihan": "person"})
     entity_types = (obs.get("metadata") or {}).get("entity_types") or {}
+    topic_tokens = {str(t or "").strip().lower() for t in (obs.get("topics") or []) if str(t or "").strip()}
     person_candidates: set[str] = set()
     for m in _WITH_COLLAB_RE.finditer(raw_text):
-        person_candidates.add(m.group(1).strip(" .,!?"))
+        cand_name = m.group(1).strip(" .,!?")
+        if not cand_name:
+            continue
+        # Guard against "working with Python/AMR/sensors" matching tools or acronyms as people
+        if cand_name.isupper() and len(cand_name) >= 2:
+            continue
+        if cand_name.lower() in topic_tokens:
+            continue
+        if m.group(0).lower().startswith("working with ") and not cand_name[0].isupper():
+            continue
+        person_candidates.add(cand_name)
     for ent in (obs.get("entities") or []):
         clean_e = str(ent or "").strip()
         if not clean_e:
@@ -1106,15 +1182,23 @@ def _record_implicit_cues(
             hyps.append(hyp)
         else:
             srcs = list(hyp.get("source_obs_ids") or [])
+            eps = list(hyp.get("source_episodes") or [])
+            if ep_id and ep_id not in eps:
+                eps.append(ep_id)
+                hyp["source_episodes"] = eps[-20:]
             if obs_id and obs_id in srcs:
+                # Even if obs_id was staged while ambiguous, sync shared_episodes onto promoted relationship
+                if ep_id and dim == "relationship" and hyp.get("status") == "promoted":
+                    for r in (um.get("relationships") or []):
+                        if isinstance(r, dict) and str(r.get("person") or "").strip().lower() == str(hyp.get("value") or "").strip().lower():
+                            seps = list(r.get("shared_episodes") or [])
+                            if ep_id not in seps:
+                                seps.append(ep_id)
+                                r["shared_episodes"] = seps
                 continue
             if obs_id:
                 srcs.append(obs_id)
             hyp["source_obs_ids"] = srcs[-20:]
-            eps = list(hyp.get("source_episodes") or [])
-            if ep_id and ep_id not in eps:
-                eps.append(ep_id)
-            hyp["source_episodes"] = eps[-20:]
             hyp["signal_count"] = max(int(hyp.get("signal_count") or 1) + 1, len(hyp["source_obs_ids"]))
             hyp["last_seen_at"] = now
 
@@ -1185,20 +1269,6 @@ def derive_stable_memory_from_observation(
     intent = str(obs.get("intent") or "").strip().lower()
     if is_inquiry_intent(intent) and not meta.get("contains_new_fact"):
         return None
-
-    # Even while episode routing is pending/ambiguous, capture implicit collaborator/topic cues
-    # so people mentioned ("me and Arun") register in Emerging Patterns right away.
-    if routing_status == "ambiguous":
-        now_amb = get_current_time()
-        with tenant_lock():
-            profile = load_user_profile()
-            aliases = get_active_aliases()
-            promoted_amb = _record_implicit_cues(profile, obs, None, now_amb, aliases)
-            _rebuild_summary_lists(profile)
-            save_user_profile(profile)
-            if promoted_amb:
-                _invalidate_stable_vector_cache()
-        return promoted_amb[0] if promoted_amb else None
     if (
         _CONVERSATIONAL_CLARIFICATION_RE.match(raw_text)
         and len(raw_text.split()) <= 10
@@ -1231,7 +1301,8 @@ def derive_stable_memory_from_observation(
 
     now = get_current_time()
     obs_id = str(obs.get("id") or "")
-    ep_id = (episode or {}).get("episode_id")
+    eff_episode = None if routing_status == "ambiguous" else episode
+    ep_id = (eff_episode or {}).get("episode_id")
 
     with tenant_lock():
         profile = load_user_profile()
@@ -1239,7 +1310,7 @@ def derive_stable_memory_from_observation(
         aliases = get_active_aliases()
 
         # Always stage implicit collaborator / domain clues cleanly in LoGo buffer (zero project bloat)
-        promoted_implicit = _record_implicit_cues(profile, obs, episode, now, aliases)
+        promoted_implicit = _record_implicit_cues(profile, obs, eff_episode, now, aliases)
 
         # Apply explicit structured User Model cues (identity, explicit relationships, long-term goals, interests)
         structured_results: list[dict] = []
@@ -1743,19 +1814,8 @@ def patch_user_model(updates: dict) -> dict[str, Any]:
 
         for del_id in (updates.get("delete_ids") or []):
             clean_del = str(del_id or "").strip()
-            if not clean_del:
-                continue
-            for slot_key in ("long_term_goals", "interests", "relationships", "global_rules"):
-                for entry in um.get(slot_key) or []:
-                    if isinstance(entry, dict) and entry.get("id") == clean_del:
-                        entry["status"] = "deleted"
-                        entry["pinned"] = False
-                        entry["invalid_at"] = now
-            for f in profile.get("facts") or []:
-                if isinstance(f, dict) and f.get("id") == clean_del:
-                    f["status"] = "deleted"
-                    f["pinned"] = False
-                    f["invalid_at"] = now
+            if clean_del:
+                _soft_delete_entry_everywhere(profile, clean_del, now, hard_delete=False)
 
         for hyp_id in (updates.get("dismiss_hypothesis_ids") or []):
             for h in um.get("implicit_hypotheses") or []:
@@ -1847,6 +1907,71 @@ def pin_stable_memory(
         return out
 
 
+def _soft_delete_entry_everywhere(profile: dict, clean_id: str, now: str, hard_delete: bool = False) -> bool:
+    """Deactivate a User Model slot OR facts[] record cleanly across both synced stores."""
+    um = profile["user_model"]
+    facts = profile.get("facts") or []
+    removed_terms: set[str] = set()
+    found = False
+
+    if hard_delete:
+        new_facts = []
+        for f in facts:
+            if isinstance(f, dict) and f.get("id") == clean_id:
+                if f.get("text"):
+                    removed_terms.add(str(f["text"]).strip().lower())
+                found = True
+            else:
+                new_facts.append(f)
+        profile["facts"] = new_facts
+    else:
+        for f in facts:
+            if isinstance(f, dict) and f.get("id") == clean_id and f.get("status") != "deleted":
+                if f.get("text"):
+                    removed_terms.add(str(f["text"]).strip().lower())
+                f["status"] = "deleted"
+                f["pinned"] = False
+                f["invalid_at"] = now
+                f["updated_at"] = now
+                f["last_audn_action"] = "DELETE"
+                f["last_audn_reason"] = "Explicitly deleted by user."
+                found = True
+
+    for slot_key in ("long_term_goals", "interests", "relationships", "global_rules"):
+        for entry in um.get(slot_key) or []:
+            if not isinstance(entry, dict):
+                continue
+            e_id = str(entry.get("id") or "")
+            e_txt = str(entry.get("text") or entry.get("topic") or entry.get("person") or "").strip().lower()
+            id_match = e_id == clean_id
+            txt_match = bool(e_txt and any(e_txt in rt for rt in removed_terms))
+            if (id_match or txt_match) and entry.get("status", "active") != "deleted":
+                if e_txt:
+                    removed_terms.add(e_txt)
+                entry["status"] = "deleted"
+                entry["pinned"] = False
+                entry["invalid_at"] = now
+                entry["updated_at"] = now
+                found = True
+
+    # Mirror removal from structured User Model slot -> facts[] card
+    if removed_terms:
+        for f in facts:
+            if not isinstance(f, dict) or f.get("status", "active") != "active":
+                continue
+            ftxt = str(f.get("text") or "").strip().lower()
+            fents = {str(e).strip().lower() for e in (f.get("entities") or [])}
+            if any(rt == ftxt or (f.get("category") in {"person", "interest"} and (rt in fents or rt in ftxt)) for rt in removed_terms):
+                f["status"] = "deleted"
+                f["pinned"] = False
+                f["invalid_at"] = now
+                f["updated_at"] = now
+                f["last_audn_action"] = "DELETE"
+                f["last_audn_reason"] = "Explicitly removed from User Model."
+                found = True
+    return found
+
+
 def forget_stable_memory(item_id: str, hard_delete: bool = False) -> bool:
     clean_id = (item_id or "").strip()
     if not clean_id:
@@ -1854,51 +1979,8 @@ def forget_stable_memory(item_id: str, hard_delete: bool = False) -> bool:
     now = get_current_time()
     with tenant_lock():
         profile = load_user_profile()
-        um = profile["user_model"]
-        facts = profile.get("facts") or []
-        removed_text = ""
-
-        if hard_delete:
-            new_facts = []
-            for f in facts:
-                if isinstance(f, dict) and f.get("id") == clean_id:
-                    removed_text = str(f.get("text") or "")
-                else:
-                    new_facts.append(f)
-            found = len(new_facts) != len(facts)
-            profile["facts"] = new_facts
-        else:
-            target = next((f for f in facts if isinstance(f, dict) and f.get("id") == clean_id), None)
-            if target is not None and target.get("status") != "deleted":
-                removed_text = str(target.get("text") or "")
-                target["status"] = "deleted"
-                target["pinned"] = False
-                target["invalid_at"] = now
-                target["updated_at"] = now
-                target["last_audn_action"] = "DELETE"
-                target["last_audn_reason"] = "Explicitly deleted by user."
-                found = True
-            else:
-                found = False
-
-        # Also deactivate any structured slot entry matching id or text
-        for slot_key in ("long_term_goals", "interests", "relationships", "global_rules"):
-            for entry in um.get(slot_key) or []:
-                if not isinstance(entry, dict):
-                    continue
-                e_id = str(entry.get("id") or "")
-                e_txt = str(entry.get("text") or entry.get("topic") or entry.get("person") or "").strip().lower()
-                if e_id == clean_id or (removed_text and e_txt and e_txt in removed_text.lower()):
-                    if entry.get("status", "active") != "deleted":
-                        entry["status"] = "deleted"
-                        entry["pinned"] = False
-                        entry["invalid_at"] = now
-                        entry["updated_at"] = now
-                        found = True
-
-        if not found:
+        if not _soft_delete_entry_everywhere(profile, clean_id, now, hard_delete=hard_delete):
             return False
-
         _rebuild_summary_lists(profile)
         save_user_profile(profile)
         _invalidate_stable_vector_cache()

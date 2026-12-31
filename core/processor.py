@@ -157,7 +157,8 @@ _SPEC_DIFF_RE = re.compile(
 _PURE_WH_QUESTION_RE = re.compile(
     r"^\s*(?:(?:hey|so|also|btw|quick\s+question),?\s+)?(?:"
     r"(?:what|which|who|whom|whose|when|where|why|how)(?:'s|'re|\s+(?:is|are|was|were|did|does|do|has|have|had|can|could|should|would|will|r)\b)"
-    r"|(?:whoa\s+re|whata\s+re|whos|wat\s+is|wht\s+is|tell\s+me\s+(?:who|what|which|when|where|why|how)|list\s+(?:my|our|all))\b"
+    r"|(?:whoa\s+re|whata\s+re|whos|wat\s+is|wht\s+is|tell\s+me\s+(?:the|all|about|who|what|which|when|where|why|how)|list\s+(?:my|our|all))\b"
+    r"|(?:is|are|was|were|do|does|did|have|has|can|could|would|should|will|remind\s+me)\b.*\?$"
     r")",
     re.IGNORECASE,
 )
@@ -650,14 +651,19 @@ def process_input(
 
     is_inquiry = is_inquiry_intent(intent_norm)
     avail_state_change = has_availability_state_change(user_message)
+    looks_like_question = bool(
+        _PURE_WH_QUESTION_RE.search(user_message or "")
+        or str(user_message or "").strip().endswith("?")
+    )
     if (
         pre_extracted is None
         and not is_inquiry
-        and _PURE_WH_QUESTION_RE.search(user_message or "")
+        and looks_like_question
         and not extracted.get("contains_new_fact")
         and not avail_state_change
         and not extracted.get("remove_entities")
         and not extracted.get("valid_until")
+        and not extracted.get("user_signals")
         and not _STATE_CHANGE_CUE_IN_TEXT_RE.search(user_message or "")
         and intent_norm in {"", "none", "fact", "statement"}
     ):
@@ -832,7 +838,8 @@ def process_input(
         print(f"[processor] Saved dense vector for {observation['id']} to vectors.npz")
 
         # Pure User-Model identity statements update user_profile directly without creating a stray Waiting Group
-        if is_pure_user_model_statement(user_message, extracted.get("user_signals")):
+        extra_topics = {t.lower() for t in (observation.get("topics") or []) if t.lower() not in {"identity", "personal", "profile"}}
+        if is_pure_user_model_statement(user_message, extracted.get("user_signals")) and not extra_topics and len(observation.get("entities") or []) <= 1:
             observation["metadata"]["user_model_only"] = True
             update_observation(observation)
             stable_item = derive_stable_memory_from_observation(
