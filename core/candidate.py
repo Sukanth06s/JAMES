@@ -39,7 +39,7 @@ MIN_PROMOTION_HYBRID_SIM = 0.26
 # Keep 1-obs fast promotion DISABLED (shadow telemetry only)
 ENABLE_FAST_EPISODE_PROMOTION = False
 
-_EXPLICIT_REMEMBER_RE = re.compile(r"\b(remember that|always remember|note that|don't forget)\b", re.IGNORECASE)
+_EXPLICIT_REMEMBER_PHRASES = ("remember that", "always remember", "note that", "don't forget", "dont forget")
 
 
 def evaluate_fast_promotion_shadow(observation: dict) -> dict:
@@ -47,9 +47,10 @@ def evaluate_fast_promotion_shadow(observation: dict) -> dict:
     without skipping the Candidate layer into an Episode.
     """
     text = str(observation.get("text") or "")
+    low = text.lower()
     intent = str(observation.get("intent") or "").strip().lower()
     eligible = is_observation_eligible(observation)
-    explicit = bool(_EXPLICIT_REMEMBER_RE.search(text))
+    explicit = any(p in low for p in _EXPLICIT_REMEMBER_PHRASES)
     durable_intent = intent in {"decision", "preference", "goal"}
     would_qualify = bool(eligible and (explicit or durable_intent) and (observation.get("entities") or observation.get("topics")))
     return {

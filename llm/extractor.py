@@ -4,6 +4,7 @@ import re
 import threading
 import time
 import httpx
+from pydantic import BaseModel, Field, ValidationError
 from .client import get_groq_client
 from .prompts import build_prompt
 from groq import RateLimitError
@@ -297,6 +298,96 @@ def _parse_json_object(raw_content: str) -> dict:
 
 
 _VALID_SIGNAL_DIMENSIONS = {"identity", "goal", "interest", "relationship", "global_rule"}
+_VALID_ENTITY_EVENTS = {"none", "permanent_remove", "temporary_away", "returned"}
+_VALID_ATTRIBUTE_KEYS = {
+    "", "resolution", "fps", "framerate", "camera", "transfer", "sensor",
+    "deadline", "budget", "team", "availability", "stack", "role", "location",
+    "status", "schedule", "preference", "goal", "decision", "hardware",
+    "architecture", "tasks",
+}
+
+
+class UserSignalPayload(BaseModel):
+    dimension: str
+    action: str = "add"
+    scope: str = "global"
+    target: str = ""
+    relation_type: str = ""
+    value: str = ""
+    replaces: str = ""
+    explicit: bool = True
+
+
+class ExtractionPayload(BaseModel):
+    topics: list[str] = Field(default_factory=list)
+    entities: list[str] = Field(default_factory=list)
+    remove_entities: list[str] = Field(default_factory=list)
+    entity_event: str = "none"
+    intent: str = ""
+    attribute: str = ""
+    valid_until: str | None = None
+    eligible: bool | None = True
+    contains_new_fact: bool = False
+    is_clarification: bool = False
+    stable_fact: str = ""
+    stable_action: str = "none"
+    user_signals: list[dict] = Field(default_factory=list)
+    summary: str = ""
+    takeaway: str = ""
+    response: str = ""
+    confidence: float | None = None
+
+
+def _build_extraction_json_schema(include_response: bool = True) -> dict:
+    """Flat, $ref-free JSON schema accepted by Gemini responseJsonSchema and Ollama format."""
+    props: dict = {
+        "topics": {"type": "array", "items": {"type": "string"}},
+        "entities": {"type": "array", "items": {"type": "string"}},
+        "remove_entities": {"type": "array", "items": {"type": "string"}},
+        "entity_event": {
+            "type": "string",
+            "enum": ["none", "permanent_remove", "temporary_away", "returned"],
+        },
+        "intent": {"type": "string"},
+        "attribute": {"type": "string"},
+        "valid_until": {"type": "string", "nullable": True},
+        "eligible": {"type": "boolean"},
+        "contains_new_fact": {"type": "boolean"},
+        "is_clarification": {"type": "boolean"},
+        "stable_fact": {"type": "string"},
+        "stable_action": {"type": "string", "enum": ["add", "update", "delete", "none"]},
+        "user_signals": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "dimension": {
+                        "type": "string",
+                        "enum": ["identity", "goal", "interest", "relationship", "global_rule"],
+                    },
+                    "action": {"type": "string", "enum": ["add", "update", "delete"]},
+                    "scope": {"type": "string", "enum": ["global", "project"]},
+                    "target": {"type": "string"},
+                    "relation_type": {"type": "string"},
+                    "value": {"type": "string"},
+                    "replaces": {"type": "string"},
+                    "explicit": {"type": "boolean"},
+                },
+                "required": ["dimension", "action", "value"],
+            },
+        },
+        "summary": {"type": "string"},
+        "takeaway": {"type": "string"},
+    }
+    req = [
+        "topics", "entities", "remove_entities", "entity_event", "intent",
+        "attribute", "eligible", "contains_new_fact", "is_clarification",
+        "stable_fact", "stable_action", "user_signals", "summary", "takeaway",
+    ]
+    if include_response:
+        props["response"] = {"type": "string"}
+        req.append("response")
+    return {"type": "object", "properties": props, "required": req}
 
 
 def _clean_user_signals(raw_signals) -> list[dict]:
@@ -312,6 +403,9 @@ def _clean_user_signals(raw_signals) -> list[dict]:
         act = str(item.get("action") or "add").strip().lower()
         if act not in {"add", "update", "delete"}:
             act = "add"
+        scope = str(item.get("scope") or "global").strip().lower()
+        if scope not in {"global", "project"}:
+            scope = "global"
         val = str(item.get("value") or "").strip()
         target = str(item.get("target") or "").strip()
         if not val and not target:
@@ -319,16 +413,27 @@ def _clean_user_signals(raw_signals) -> list[dict]:
         out.append({
             "dimension": dim,
             "action": act,
+            "scope": scope,
             "target": target,
             "relation_type": str(item.get("relation_type") or "").strip().lower(),
             "value": val or target,
+            "replaces": str(item.get("replaces") or "").strip(),
             "explicit": bool(item.get("explicit", True)),
         })
     return out
 
 
 def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
-    """Normalize LLM extraction fields to match core/processor.py contracts."""
+    """Validate and normalize LLM extraction fields to match core/processor.py contracts."""
+    try:
+        model_obj = ExtractionPayload.model_validate({
+            k: v for k, v in (parsed or {}).items()
+            if v is not None or k in {"valid_until", "eligible", "confidence"}
+        })
+        parsed_dict = model_obj.model_dump()
+    except ValidationError:
+        parsed_dict = dict(parsed or {})
+
     def _clean_list(val, lowercase: bool = False, limit: int | None = None) -> list[str]:
         if not isinstance(val, list):
             return []
@@ -346,39 +451,61 @@ def _normalize_extracted(parsed: dict, include_response: bool = True) -> dict:
                     break
         return out
 
-    intent_raw = str(parsed.get("intent") or "").strip().lower()
+    intent_raw = str(parsed_dict.get("intent") or "").strip().lower()
     if "/" in intent_raw:
         intent_raw = intent_raw.split("/", 1)[0].strip()
 
-    eligible_raw = parsed.get("eligible")
+    eligible_raw = parsed_dict.get("eligible")
     eligible = eligible_raw if isinstance(eligible_raw, bool) else None
 
-    valid_until_raw = parsed.get("valid_until")
+    valid_until_raw = parsed_dict.get("valid_until")
     valid_until = str(valid_until_raw).strip() if valid_until_raw else None
 
-    stable_action_raw = str(parsed.get("stable_action") or "none").strip().lower()
+    entity_event_raw = str(parsed_dict.get("entity_event") or "none").strip().lower()
+    entity_event = entity_event_raw if entity_event_raw in _VALID_ENTITY_EVENTS else "none"
+
+    attr_raw = str(parsed_dict.get("attribute") or "").strip().lower()
+    if attr_raw == "framerate":
+        attr_raw = "fps"
+    is_clarif = bool(parsed_dict.get("is_clarification", False))
+
+    stable_action_raw = str(parsed_dict.get("stable_action") or "none").strip().lower()
     if stable_action_raw not in {"add", "update", "delete", "none", "noop"}:
         stable_action_raw = "none"
+    if is_clarif:
+        stable_action_raw = "none"
+
+    cleaned_signals = [] if is_clarif else _clean_user_signals(parsed_dict.get("user_signals"))
+    rem_ents = _clean_list(parsed_dict.get("remove_entities"), lowercase=False)
+    if entity_event == "temporary_away":
+        rem_ents = []
+        if attr_raw in {"", "team"}:
+            attr_raw = "availability"
+    elif entity_event == "returned" and attr_raw in {"", "team", "tasks"}:
+        attr_raw = "availability"
 
     normalized = {
-        "topics": _clean_list(parsed.get("topics"), lowercase=True, limit=5),
-        "entities": _clean_list(parsed.get("entities"), lowercase=False),
-        "remove_entities": _clean_list(parsed.get("remove_entities"), lowercase=False),
+        "topics": _clean_list(parsed_dict.get("topics"), lowercase=True, limit=5),
+        "entities": _clean_list(parsed_dict.get("entities"), lowercase=False),
+        "remove_entities": rem_ents,
+        "entity_event": entity_event,
         "intent": intent_raw,
-        "attribute": str(parsed.get("attribute") or "").strip().lower(),
+        "attribute": attr_raw,
         "valid_until": valid_until,
         "eligible": eligible,
-        "contains_new_fact": bool(parsed.get("contains_new_fact", False)),
-        "stable_fact": str(parsed.get("stable_fact") or "").strip(),
+        "contains_new_fact": bool(parsed_dict.get("contains_new_fact", False)) or (entity_event in {"temporary_away", "returned"}),
+        "is_clarification": is_clarif,
+        "stable_fact": "" if is_clarif else str(parsed_dict.get("stable_fact") or "").strip(),
         "stable_action": "none" if stable_action_raw == "noop" else stable_action_raw,
-        "user_signals": _clean_user_signals(parsed.get("user_signals")),
-        "summary": str(parsed.get("summary") or "").strip(),
-        "takeaway": str(parsed.get("takeaway") or "").strip(),
-        "response": str(parsed.get("response") or "").strip() if include_response else "",
+        "user_signals": cleaned_signals,
+        "summary": str(parsed_dict.get("summary") or "").strip(),
+        "takeaway": str(parsed_dict.get("takeaway") or "").strip(),
+        "response": str(parsed_dict.get("response") or "").strip() if include_response else "",
+        "extraction_source": "llm",
     }
-    if "confidence" in parsed:
+    if parsed_dict.get("confidence") is not None:
         try:
-            normalized["confidence"] = max(0.0, min(1.0, float(parsed["confidence"])))
+            normalized["confidence"] = max(0.0, min(1.0, float(parsed_dict["confidence"])))
         except (TypeError, ValueError):
             pass
     return normalized
@@ -449,12 +576,19 @@ class Extractor:
         }
         return response.choices[0].message.content, receipt
 
-    def _call_ollama(self, prompt: str, model_name: str, skip_gpu_check: bool = False) -> tuple[str, dict]:
+    def _call_ollama(
+        self,
+        prompt: str,
+        model_name: str,
+        skip_gpu_check: bool = False,
+        include_response: bool = True,
+    ) -> tuple[str, dict]:
         if not skip_gpu_check:
             gpu_ok, info = is_ollama_model_loaded_in_gpu(model_name)
             if not gpu_ok:
                 raise RuntimeError(info.get("error") or f"Ollama model '{model_name}' is not loaded in GPU.")
 
+        schema_fmt = _build_extraction_json_schema(include_response=include_response)
         with httpx.Client(timeout=120.0) as client:
             res = client.post(
                 f"{OLLAMA_HOST}/api/chat",
@@ -462,11 +596,23 @@ class Extractor:
                     "model": model_name,
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
-                    "format": "json",
+                    "format": schema_fmt,
                     "keep_alive": "15m",
                     "options": {"temperature": 0},
                 },
             )
+            if res.status_code == 400:
+                res = client.post(
+                    f"{OLLAMA_HOST}/api/chat",
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": False,
+                        "format": "json",
+                        "keep_alive": "15m",
+                        "options": {"temperature": 0},
+                    },
+                )
             res.raise_for_status()
             data = res.json()
 
@@ -499,6 +645,7 @@ class Extractor:
         prompt: str,
         model_name: str,
         max_tokens: int = 1024,
+        include_response: bool = True,
     ) -> tuple[str, dict]:
         api_key = get_gemini_api_key()
         if not api_key:
@@ -513,6 +660,7 @@ class Extractor:
                 "temperature": 0,
                 "maxOutputTokens": max_tokens,
                 "responseMimeType": "application/json",
+                "responseJsonSchema": _build_extraction_json_schema(include_response=include_response),
             },
         }
         fallback_used = False
@@ -520,8 +668,19 @@ class Extractor:
             with httpx.Client(timeout=45.0) as client:
                 res = client.post(url, headers=headers, json=body)
                 if res.status_code == 400:
-                    # Retry once without responseMimeType for models rejecting strict JSON mode
+                    # Fallback 1: plain JSON mime type without schema
                     fallback_used = True
+                    body_json = {
+                        "contents": body["contents"],
+                        "generationConfig": {
+                            "temperature": 0,
+                            "maxOutputTokens": max_tokens,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    res = client.post(url, headers=headers, json=body_json)
+                if res.status_code == 400:
+                    # Fallback 2: plain text output for models rejecting JSON mime type
                     body_fb = {
                         "contents": body["contents"],
                         "generationConfig": {
@@ -612,12 +771,13 @@ class Extractor:
 
         def _invoke(p: str) -> tuple[str, dict]:
             if provider == "ollama":
-                return self._call_ollama(p, selected_model, skip_gpu_check=skip_gpu_check)
+                return self._call_ollama(p, selected_model, skip_gpu_check=skip_gpu_check, include_response=include_response)
             if provider == "gemini":
                 return self._call_gemini(
                     p,
                     selected_model,
                     max_tokens=1024 if include_response else 512,
+                    include_response=include_response,
                 )
             if USE_GROQ == 1:
                 return self._call_groq(
@@ -634,11 +794,13 @@ class Extractor:
                 "topics": [],
                 "entities": [],
                 "remove_entities": [],
+                "entity_event": "none",
                 "intent": "",
                 "attribute": "",
                 "valid_until": None,
                 "eligible": None,
                 "contains_new_fact": False,
+                "is_clarification": False,
                 "stable_fact": "",
                 "stable_action": "none",
                 "user_signals": [],
@@ -650,6 +812,7 @@ class Extractor:
                     else (f"Sorry, JAMES hit an LLM error: {err_msg}" if include_response else "")
                 ),
                 "extraction_failed": True,
+                "extraction_source": "llm",
                 "model_receipt": receipt,
             }
 

@@ -171,6 +171,9 @@ def validate_episode(episode):
 
 # Links a new observation to an existing episode, evolves its title and rolling summary,
 # handles non-destructive entity removals, and refreshes the last_updated timestamp.
+_MAX_CORE_EPISODE_TOPICS = 12
+
+
 def update_episode_with_observation(
     episode: dict,
     observation: dict,
@@ -181,7 +184,14 @@ def update_episode_with_observation(
     if not validate_observation(observation):
         raise ValueError("Invalid observation")
 
-    append_unique_ci(episode["topics"], observation.get("topics"))
+    # Keep episode core defining topics bounded so unrelated themes cannot snowball into 1 mega-episode
+    existing_topics_lower = {str(t).strip().lower() for t in episode["topics"] if str(t).strip()}
+    for topic in clean_str_list(observation.get("topics")):
+        if topic.lower() in existing_topics_lower or len(episode["topics"]) >= _MAX_CORE_EPISODE_TOPICS:
+            continue
+        episode["topics"].append(topic)
+        existing_topics_lower.add(topic.lower())
+
     append_unique_ci(episode["participants"], observation.get("entities"))
 
     if observation["id"] not in episode["related_observations"]:
@@ -277,10 +287,16 @@ def evaluate_episode_match(
             if sum_vec is not None:
                 summary_dense_sim = dense_vector_similarity(obs_vec, sum_vec)
 
-        # Compare against the episode's recent member vectors (last 5) + founding obs (index 0)
+        # Separate founding similarity from trailing member similarity so conversational
+        # segues across recent turns cannot bridge two unrelated themes into one mega-episode.
+        rel_obs = episode.get("related_observations", []) or []
+        founding_dense_sim = 0.0
         member_sims = []
         if obs_vec is not None:
-            rel_obs = episode.get("related_observations", []) or []
+            if rel_obs:
+                f_vec = get_observation_vector(rel_obs[0])
+                if f_vec is not None:
+                    founding_dense_sim = dense_vector_similarity(obs_vec, f_vec)
             check_ids = list(rel_obs[-5:])
             if rel_obs and rel_obs[0] not in check_ids:
                 check_ids.insert(0, rel_obs[0])
@@ -301,6 +317,7 @@ def evaluate_episode_match(
         )
 
         dense_sim = max(meta_dense_sim, summary_dense_sim, member_dense_sim)
+        core_theme_sim = max(meta_dense_sim, summary_dense_sim, founding_dense_sim)
         entity_jaccard = token_jaccard_similarity(
             obs_entities, ep_participants, ignore_generic_entities=True, aliases=aliases
         )
@@ -365,9 +382,24 @@ def evaluate_episode_match(
             else:
                 score = min(score, disjoint_cap)
 
-        # Never auto-match across unrelated domains solely because a person/entity overlaps
-        if obs_topics and ep_topics and topic_jaccard == 0.0 and dense_sim < 0.55:
-            score = min(score, 0.44)
+        # Never auto-match across unrelated domains solely because a recurring speaker/entity overlaps.
+        # Compare against core_theme_sim rather than trailing turn-chaining when topic overlap is zero.
+        if obs_topics and ep_topics and topic_jaccard == 0.0 and not cross_anchors and not obs_remove_entities:
+            if core_theme_sim < 0.45 and len(rel_obs) >= 4:
+                score = min(score, 0.34)
+            elif core_theme_sim < 0.58:
+                score = min(score, 0.44)
+
+        # Prevent topic-less conversational streams with recurring speaker names from collapsing
+        # unrelated themes into one mature episode via trailing turn-by-turn similarity.
+        if (
+            not obs_topics
+            and not obs_remove_entities
+            and not cross_anchors
+            and len(rel_obs) >= 6
+            and core_theme_sim < 0.58
+        ):
+            score = min(score, 0.34 if core_theme_sim < 0.48 else 0.44)
 
         # Require at least one shared entity or shared topic before auto-matching
         # (prevents boilerplate prefix similarity from merging unrelated projects)

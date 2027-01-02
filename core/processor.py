@@ -87,16 +87,21 @@ from llm.extractor import Extractor
 # Created once so we don't reload the model on every message.
 _extractor = Extractor()
 
-_GREETING_ONLY_RE = re.compile(
-    r"^(hey|hi|hello|yo|hiya|good morning|good afternoon|good evening|hey there|hi there)"
-    r"([\s,]+james)?[\s!.,?]*$",
-    re.IGNORECASE,
-)
-_ACK_ONLY_RE = re.compile(
-    r"^(thanks|thank you|thx|ok|okay|cool|got it|sounds good|great|nice|bye|goodbye)"
-    r"([\s,]+james)?[\s!.,?]*$",
-    re.IGNORECASE,
-)
+_GREETING_PHRASES = {
+    "hey", "hi", "hello", "yo", "hiya", "good morning",
+    "good afternoon", "good evening", "hey there", "hi there",
+}
+_ACK_PHRASES = {
+    "thanks", "thank you", "thx", "ok", "okay", "cool",
+    "got it", "sounds good", "great", "nice", "bye", "goodbye",
+}
+
+
+def _strip_smalltalk_phrase(text: str) -> str:
+    words = re.findall(r"[a-z]+", (text or "").lower())
+    if words and words[-1] == "james":
+        words = words[:-1]
+    return " ".join(words)
 
 
 def _quick_smalltalk_reply(user_message: str, has_conversation: bool = False) -> str | None:
@@ -104,12 +109,13 @@ def _quick_smalltalk_reply(user_message: str, has_conversation: bool = False) ->
     text = (user_message or "").strip()
     if not text or len(text) > 40:
         return None
-    if _GREETING_ONLY_RE.match(text):
+    phrase = _strip_smalltalk_phrase(text)
+    if phrase in _GREETING_PHRASES:
         return "Hey! What are we working on?"
-    if not has_conversation and _ACK_ONLY_RE.match(text):
-        if text.lower().startswith(("thanks", "thank", "thx")):
+    if not has_conversation and phrase in _ACK_PHRASES:
+        if phrase in {"thanks", "thank you", "thx"}:
             return "Anytime! Let me know if you need anything else."
-        if text.lower().startswith(("bye", "goodbye")):
+        if phrase in {"bye", "goodbye"}:
             return "Catch you later!"
         return "Got it."
     return None
@@ -142,66 +148,113 @@ def _find_idempotent_match(
     return None
 
 
-_CLARIFICATION_PREFIX_RE = re.compile(
-    r"^\s*(?:i\s+meant|i\s+mean|sorry,?\s*i\s+meant|no,?\s*i\s+meant|yes,?\s*(?:for|the)|for\s+my)\b",
-    re.IGNORECASE,
-)
-_EXPLICIT_NEG_REPLACE_RE = re.compile(
-    r"\b(?:not|instead\s+of|rather\s+than)\s+([a-z0-9_-]{2,24})\b|\bfrom\s+([a-z0-9_-]{2,24})\s+to\s+([a-z0-9_-]{2,24})\b",
-    re.IGNORECASE,
-)
 _SPEC_DIFF_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*(k|p|hz|khz|mhz|ghz|fps|ms|s|sec|min|hr|hrs|h|m|cm|mm|km|kb|mb|gb|tb|usd|eur|inr|rs|v|a|w|mah|%|x)?\b",
     re.IGNORECASE,
 )
-_PURE_WH_QUESTION_RE = re.compile(
-    r"^\s*(?:(?:hey|so|also|btw|quick\s+question),?\s+)?(?:"
-    r"(?:what|which|who|whom|whose|when|where|why|how)(?:'s|'re|\s+(?:is|are|was|were|did|does|do|has|have|had|can|could|should|would|will|r)\b)"
-    r"|(?:whoa\s+re|whata\s+re|whos|wat\s+is|wht\s+is|tell\s+me\s+(?:the|all|about|who|what|which|when|where|why|how)|list\s+(?:my|our|all))\b"
-    r"|(?:is|are|was|were|do|does|did|have|has|can|could|would|should|will|remind\s+me)\b.*\?$"
-    r")",
-    re.IGNORECASE,
-)
-_STATE_CHANGE_CUE_IN_TEXT_RE = re.compile(
-    r"\b(?:changed|moved|switched|updated|replaced|set\s+to|make\s+it|remove|removed|actually|let'?s\s+(?:go|use|set|change|make|switch))\b",
-    re.IGNORECASE,
-)
+_CLARIFICATION_PREFIXES = ("i meant", "i mean", "sorry i meant", "no i meant", "yes for", "for my")
+_WH_QUESTION_STARTERS = {"what", "which", "who", "whom", "whose", "when", "where", "why", "how"}
+_AUX_QUESTION_STARTERS = {"is", "are", "was", "were", "do", "does", "did", "can", "could", "would", "will", "should", "have", "has"}
+_META_REQUEST_STARTERS = ("please ", "tell me ", "check ", "list ", "remind ", "let me know", "help me ", "i forgot", "dont remember", "don't remember")
+_STATE_CHANGE_WORDS = {"changed", "moved", "switched", "updated", "replaced", "remove", "removed", "actually"}
 _GENERIC_SUP_ATTRS = {"", "preference", "goal", "decision", "fact", "statement"}
 
 
+def _has_declarative_clause(text: str) -> bool:
+    """True when mixed text contains a substantive declarative sentence alongside a trailing question."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    segments = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    for seg in segments:
+        if seg.endswith("?"):
+            continue
+        low = seg.lower()
+        words = re.findall(r"[a-z0-9']+", low)
+        if len(words) < 4:
+            continue
+        if words[0] in (_WH_QUESTION_STARTERS | _AUX_QUESTION_STARTERS):
+            continue
+        if any(low.startswith(p) for p in _META_REQUEST_STARTERS):
+            continue
+        return True
+    return False
+
+
+def _looks_like_question(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if _has_declarative_clause(clean):
+        return False
+    if clean.endswith("?"):
+        return True
+    words = re.findall(r"[a-z]+", clean.lower())
+    if not words:
+        return False
+    first = words[1] if (words[0] in {"hey", "so", "also", "btw"} and len(words) > 1) else words[0]
+    if first in _WH_QUESTION_STARTERS:
+        return True
+    joined = " ".join(words[:3])
+    return joined.startswith(("tell me ", "list my ", "list our ", "list all "))
+
+
+def _has_state_change_cue(text: str) -> bool:
+    low = (text or "").strip().lower()
+    return ("set to" in low or "make it" in low) or bool(set(re.findall(r"[a-z]+", low)) & _STATE_CHANGE_WORDS)
+
+
 def _is_conversational_clarification(user_message: str, extracted: dict) -> bool:
-    """Detect short thread-routing clarifications ('I meant for my shop-lifting system')
-    that resolve active episode context without stating durable specs or user facts."""
-    clean = (user_message or "").strip()
-    if not clean or len(clean.split()) > 12:
-        return False
-    if not _CLARIFICATION_PREFIX_RE.match(clean):
-        return False
-    if _SPEC_DIFF_RE.search(clean):
+    """Detect short thread-routing clarifications via schema flag or lightweight prefix fallback."""
+    if _SPEC_DIFF_RE.search(user_message or ""):
         return False
     if extracted.get("remove_entities") or extracted.get("valid_until"):
         return False
     attr = (extracted.get("attribute") or "").strip().lower()
     if attr in {"deadline", "budget", "availability", "team", "stack", "role", "location", "status", "preference", "goal", "decision"}:
         return False
+    if extracted.get("is_clarification"):
+        return True
+    clean = (user_message or "").strip()
+    if not clean or len(clean.split()) > 12:
+        return False
     intent = (extracted.get("intent") or "").strip().lower()
     if intent in {"preference", "goal", "decision", "update"}:
         return False
-    return True
+    phrase = " ".join(re.findall(r"[a-z]+", clean.lower()))
+    return any(phrase == p or phrase.startswith(p + " ") for p in _CLARIFICATION_PREFIXES)
+
+
+_MEASURED_SPEC_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(k|p|hz|khz|mhz|ghz|fps|ms|s|sec|min|hr|hrs|h|m|cm|mm|km|kb|mb|gb|tb|usd|eur|inr|rs|v|a|w|mah|%|x)\b",
+    re.IGNORECASE,
+)
 
 
 def _spec_tokens(text: str) -> set[str]:
-    return {f"{n}{(u or '').lower()}" for n, u in _SPEC_DIFF_RE.findall(text or "")}
+    clean = re.sub(r"^\[[^\]]+\]\s*", "", text or "").strip()
+    return {f"{n}{u.lower()}" for n, u in _MEASURED_SPEC_RE.findall(clean) if u}
+
+
+def _extract_negated_terms(text: str) -> list[str]:
+    words = re.findall(r"[a-z0-9_-]+", (text or "").lower())
+    terms: list[str] = []
+    for idx, w in enumerate(words):
+        if w == "not" and idx + 1 < len(words) and len(words[idx + 1]) >= 2:
+            terms.append(words[idx + 1])
+        elif w in {"instead", "rather"} and idx + 2 < len(words) and words[idx + 1] == "of" and len(words[idx + 2]) >= 2:
+            terms.append(words[idx + 2])
+        elif w == "from" and idx + 3 < len(words) and words[idx + 2] == "to" and len(words[idx + 1]) >= 2:
+            terms.append(words[idx + 1])
+    return terms
 
 
 def _has_spec_replacement(obs_text: str, new_text: str) -> bool:
     """True when an update explicitly negates/replaces a spec value or token from obs_text."""
-    obs_low = (obs_text or "").lower()
-    for grp in _EXPLICIT_NEG_REPLACE_RE.findall(new_text or ""):
-        for term in grp[:2]:
-            t = term.strip().lower()
-            if t and re.search(rf"\b{re.escape(t)}\b", obs_low):
-                return True
+    obs_words = set(re.findall(r"[a-z0-9_-]+", (obs_text or "").lower()))
+    for term in _extract_negated_terms(new_text):
+        if term in obs_words:
+            return True
     old_specs = _spec_tokens(obs_text)
     new_specs = _spec_tokens(new_text)
     if old_specs and new_specs and old_specs != new_specs:
@@ -243,7 +296,8 @@ def _supersede_conflicting_observations(
         return []
 
     new_text = new_obs.get("text") or ""
-    if is_temporary_absence(new_text):
+    new_ev = str((new_obs.get("metadata") or {}).get("entity_event") or "")
+    if is_temporary_absence(new_text, entity_event=new_ev):
         remove_entities = []
 
     remove_lower = {
@@ -252,10 +306,10 @@ def _supersede_conflicting_observations(
         if r is not None and str(r).strip()
     }
     intent_norm = (intent or new_obs.get("intent") or "").strip().lower()
-    is_avail_return = is_availability_return(new_text)
+    is_avail_return = is_availability_return(new_text, entity_event=new_ev)
     if is_inquiry_intent(intent_norm) and not is_avail_return:
         return []
-    is_update = intent_norm == "update"
+    is_update = intent_norm in {"update", "updating", "correction", "reversal"}
     new_attr = infer_observation_attribute(
         text=new_text,
         topics=new_obs.get("topics"),
@@ -263,8 +317,12 @@ def _supersede_conflicting_observations(
         explicit_attribute=attribute or (new_obs.get("metadata") or {}).get("attribute"),
         intent=intent_norm,
         remove_entities=remove_entities,
+        entity_event=new_ev,
     )
-    if not remove_lower and not new_attr and not is_update and not is_avail_return:
+    has_avail_task_reversal = (new_attr in {"availability", "tasks"} or intent_norm in {"building", "planning", "update"})
+    if not remove_lower and not is_update and not is_avail_return and not has_avail_task_reversal:
+        return []
+    if not remove_lower and not is_update and not is_avail_return and not new_attr:
         return []
 
     new_topics = {str(t).strip().lower() for t in (new_obs.get("topics") or []) if str(t).strip()}
@@ -291,6 +349,7 @@ def _supersede_conflicting_observations(
             explicit_attribute=meta.get("attribute"),
             intent=obs.get("intent"),
             remove_entities=meta.get("remove_entities"),
+            entity_event=str(meta.get("entity_event") or ""),
         )
 
         should_supersede = False
@@ -303,7 +362,7 @@ def _supersede_conflicting_observations(
             and obs_attr not in _GENERIC_SUP_ATTRS
         )
         # Reversing a temporary unavailability when the teammate returns OR gets assigned active tasks
-        if obs_attr == "availability" and is_temporary_absence(obs_text) and _same_person_overlap(obs_ents, new_ents):
+        if obs_attr == "availability" and is_temporary_absence(obs_text, entity_event=str(meta.get("entity_event") or "")) and _same_person_overlap(obs_ents, new_ents):
             if is_avail_return or new_attr in {"availability", "tasks"} or intent_norm in {"building", "planning", "update"}:
                 should_supersede = True
         # remove_entities must ONLY supersede team-membership observations (never unrelated
@@ -312,11 +371,11 @@ def _supersede_conflicting_observations(
             obs_intent_norm = (obs.get("intent") or "").strip().lower()
             if obs_attr == "team" or (not obs_attr and obs_intent_norm in {"update", "statement", "updating"}):
                 should_supersede = True
-        elif new_attr and obs_attr and new_attr == obs_attr and has_topic_or_ent:
+        elif (is_update or remove_lower) and new_attr and obs_attr and new_attr == obs_attr and has_topic_or_ent:
             should_supersede = True
         elif is_update and not attrs_conflict_distinct and has_topic_or_ent and _has_spec_replacement(obs_text, new_text):
             should_supersede = True
-        elif is_update and not new_attr and not obs_attr and (obs_ents & new_ents):
+        elif intent_norm in {"update", "updating"} and not new_attr and not obs_attr and (obs_ents & new_ents):
             should_supersede = True
 
         if should_supersede:
@@ -527,6 +586,7 @@ def process_input(
             "topics": list(pre_extracted.get("topics") or []),
             "entities": list(pre_extracted.get("entities") or []),
             "remove_entities": list(pre_extracted.get("remove_entities") or []),
+            "entity_event": str(pre_extracted.get("entity_event") or "none").strip().lower(),
             "intent": str(pre_extracted.get("intent") or "statement"),
             "summary": str(pre_extracted.get("summary") or ""),
             "response": str(pre_extracted.get("response") or ""),
@@ -537,10 +597,12 @@ def process_input(
             "eligible": pre_extracted.get("eligible"),
             "valid_until": pre_extracted.get("valid_until"),
             "contains_new_fact": bool(pre_extracted.get("contains_new_fact", False)),
+            "is_clarification": bool(pre_extracted.get("is_clarification", False)),
             "stable_fact": str(pre_extracted.get("stable_fact") or ""),
             "stable_action": str(pre_extracted.get("stable_action") or "none"),
             "user_signals": list(pre_extracted.get("user_signals") or []),
             "extraction_failed": bool(pre_extracted.get("extraction_failed", False)),
+            "extraction_source": "host_llm",
             "client": str(pre_extracted.get("client") or pre_extracted.get("source_model") or ""),
             "surface": str(pre_extracted.get("surface") or ""),
             "idempotency_key": str(pre_extracted.get("idempotency_key") or ""),
@@ -639,8 +701,9 @@ def process_input(
         }
 
     intent_norm = (extracted.get("intent") or "").strip().lower()
+    entity_event = (extracted.get("entity_event") or "none").strip().lower()
     # Guard temporary absence from falsely triggering permanent team removal (e.g. "out of station")
-    if is_temporary_absence(user_message):
+    if is_temporary_absence(user_message, entity_event=entity_event):
         if extracted.get("remove_entities"):
             extracted["remove_entities"] = []
         if (extracted.get("attribute") or "").strip().lower() in {"", "team"}:
@@ -650,27 +713,34 @@ def process_input(
             extracted["intent"] = "update"
 
     is_inquiry = is_inquiry_intent(intent_norm)
-    avail_state_change = has_availability_state_change(user_message)
-    looks_like_question = bool(
-        _PURE_WH_QUESTION_RE.search(user_message or "")
-        or str(user_message or "").strip().endswith("?")
-    )
+    has_decl = _has_declarative_clause(user_message)
+    if (
+        is_inquiry
+        and has_decl
+        and not _is_conversational_clarification(user_message, extracted)
+    ):
+        # Preserve mixed declarative + question turns (e.g. stating a plan, then asking a follow-up)
+        is_inquiry = False
+        intent_norm = "statement"
+        extracted["intent"] = "statement"
+        extracted["contains_new_fact"] = True
+    avail_state_change = has_availability_state_change(user_message, entity_event=entity_event)
     if (
         pre_extracted is None
         and not is_inquiry
-        and looks_like_question
+        and _looks_like_question(user_message)
         and not extracted.get("contains_new_fact")
         and not avail_state_change
         and not extracted.get("remove_entities")
         and not extracted.get("valid_until")
         and not extracted.get("user_signals")
-        and not _STATE_CHANGE_CUE_IN_TEXT_RE.search(user_message or "")
+        and not _has_state_change_cue(user_message)
         and intent_norm in {"", "none", "fact", "statement"}
     ):
         is_inquiry = True
         intent_norm = "inquiring"
         extracted["intent"] = "inquiring"
-    if is_availability_return(user_message) and (extracted.get("attribute") or "").strip().lower() in {"", "team", "tasks"}:
+    if is_availability_return(user_message, entity_event=entity_event) and (extracted.get("attribute") or "").strip().lower() in {"", "team", "tasks"}:
         extracted["attribute"] = "availability"
     # Never let read-only questions trigger supersession or bypass skipping just because
     # an attribute keyword (e.g. "team", "deadline") appeared in the question.
@@ -779,6 +849,12 @@ def process_input(
             observation["metadata"]["stable_fact"] = extracted["stable_fact"]
         if extracted.get("stable_action") and extracted.get("stable_action") != "none":
             observation["metadata"]["stable_action"] = extracted["stable_action"]
+        if extracted.get("entity_event") and extracted.get("entity_event") != "none":
+            observation["metadata"]["entity_event"] = extracted["entity_event"]
+        if extracted.get("extraction_source"):
+            observation["metadata"]["extraction_source"] = extracted["extraction_source"]
+        if extracted.get("is_clarification"):
+            observation["metadata"]["is_clarification"] = True
         if extracted.get("user_signals"):
             observation["metadata"]["user_signals"] = extracted["user_signals"]
         if (

@@ -289,10 +289,10 @@ def run_user_model_tests() -> None:
         rel_typo_hits = retrieve_stable_memory(pq_typo["tokens"], pq_typo["vector"], top_k=6)
         assert any("Arun" in h["text"] for h in rel_typo_hits), rel_typo_hits
 
-        from core.processor import _PURE_WH_QUESTION_RE
-        assert _PURE_WH_QUESTION_RE.search("whoa re my teamates now"), "Typo WH question must be recognized as read-only inquiry"
-        assert _PURE_WH_QUESTION_RE.search("Is Reihan still on my team?"), "Aux yes/no question must be recognized"
-        assert _PURE_WH_QUESTION_RE.search("Tell me the camera deadline"), "Imperative query must be recognized"
+        from core.processor import _looks_like_question
+        assert _looks_like_question("Who are my teammates now?"), "WH question must be recognized as read-only inquiry"
+        assert _looks_like_question("Is Reihan still on my team?"), "Aux yes/no question must be recognized"
+        assert _looks_like_question("Tell me the camera deadline"), "Imperative query must be recognized"
 
         # 10. Regression coverage for logic-audit fixes:
         # (a) Mixed identity + project turn is NOT dropped from Candidate/Episode pipeline

@@ -1,128 +1,109 @@
 """
 core/attributes.py
 ------------------
-Deterministic attribute inference and epistemic/uncertainty detection for Wave 1:
-1. Prevents narrowing supersession from flooding false disputes by inferring
-   which attribute an observation is about (e.g. deadline, budget, team, stack).
-2. Supports Reviewer A's hybrid skipped-message rule: pure filler is dropped,
-   while hedged/uncertain statements are captured with eligible=False.
+Structured attribute resolution + BAAI/bge-small semantic prototype fallback.
 """
 
 import re
 from typing import Iterable
+import numpy as np
+from core.embeddings import dense_vector_similarity, embed_text, embed_texts_batch
 
-_TEMPORARY_ABSENCE_RE = re.compile(
-    r"\b(out of station|out of town|not in town|away for|on leave|on vacation|traveling|travelling|temporarily|for a while|for now|as of now|unavailable|won'?t be available|can'?t (really )?help.*(as of now|for now|right now|this week|for a while))\b",
-    re.IGNORECASE,
+_ABSENCE_CUES = (
+    "out of station", "out of town", "not in town", "away for", "on leave",
+    "on vacation", "traveling", "travelling", "temporarily", "unavailable",
+    "won't be available",
+)
+_PERMANENT_REMOVAL_WORDS = {"remove", "removed", "kicked", "dropped", "quit", "resigned", "replaced"}
+_RETURN_CUES = (
+    "is back", "are back", "was back", "came back", "got back",
+    "back in town", "back from", "has returned", "available again",
+    "free again", "rejoined", "ready to help",
+)
+_AVAIL_QUERY_TERMS = ("back", "returned", "out of station", "out of town", "available")
+_QUESTION_STARTERS = {"is", "are", "was", "has", "have", "did", "when", "where", "why", "how"}
+_MONTH_CUES = (
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    "next week", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday",
+)
+_UNCERTAIN_CUES = (
+    "maybe", "might", "possibly", "not sure", "unsure", "i guess",
+    "probably", "tentatively", "idk", "wonder if",
 )
 
-_PERMANENT_REMOVAL_RE = re.compile(
-    r"\b(removed?|kick(?:ed)? out|dropped?|quit|resigned|left the team|no longer (?:on|part of) the team|replaced)\b",
-    re.IGNORECASE,
-)
-
-_AVAILABILITY_RETURN_RE = re.compile(
-    r"\b(?:is|are|was|came|got)\s+back\b|\bback in town\b|\bback from\b|\bhas returned\b|\bavailable again\b|\bfree again\b|\brejoined\b|\bready to help\b",
-    re.IGNORECASE,
-)
-
-# Short-question guard so "is sid back?" doesn't get misclassified as declarative return
-_QUESTION_AVAIL_RE = re.compile(
-    r"^\s*(?:is|are|was|has|have|did|when|where|why|how)\b.*\b(?:back|returned|out of station|out of town|available)\b",
-    re.IGNORECASE,
-)
-
-_ATTRIBUTE_PATTERNS: list[tuple[str, re.Pattern]] = [
-    (
-        "deadline",
-        re.compile(
-            r"\b(deadline|due date|due by|eta|launch date|delivery date|milestone date|by (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|next week|tomorrow|monday|tuesday|wednesday|thursday|friday))\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "budget",
-        re.compile(
-            r"\b(budget|cost|price|pricing|spend|funding|salary|compensation|fee|hourly rate|day rate|billing rate|pay rate)\b|[$€₹£]\s?\d+",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "availability",
-        re.compile(
-            r"\b(out of station|out of town|not in town|on leave|on vacation|unavailable|available again|back in town|came back|is back|has returned|rejoined)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "team",
-        re.compile(
-            r"\b(team|teammate|teammates|member|members|participant|participants|removed|joined|left|replaced|team lead|tech lead|project lead|owner|manager|assignee|partner)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "stack",
-        re.compile(
-            r"\b(stack|framework|database|backend|frontend|hosted|hosting|deploy|deployment|library|postgres|supabase|sqlite|react|fastapi|caddy|docker)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "role",
-        re.compile(
-            r"\b(role|job title|job position|my position|their position|responsibilities|works as|working as|job)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "location",
-        re.compile(
-            r"\b(location|based in|lives in|living in|city|office|timezone|relocated|relocating)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "status",
-        re.compile(
-            r"\b(status|paused|cancelled|canceled|completed|finished|shipped|launched|abandoned|archived|blocked|in progress)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "schedule",
-        re.compile(
-            r"\b(schedule|meeting|standup|cadence|weekly|daily|monthly|time window|maintenance window)\b",
-            re.IGNORECASE,
-        ),
-    ),
+_ATTR_KEYWORDS: list[tuple[str, set[str], tuple[str, ...]]] = [
+    ("deadline", {"deadline", "eta"}, ("due date", "due by", "launch date", "delivery date", "milestone date")),
+    ("budget", {"budget", "cost", "price", "pricing", "spend", "funding", "salary", "compensation", "fee"}, ("hourly rate", "day rate")),
+    ("availability", {"unavailable", "rejoined"}, _ABSENCE_CUES + _RETURN_CUES),
+    ("team", {"team", "teammate", "teammates", "member", "members", "participant", "participants", "removed", "joined", "left", "replaced", "owner", "manager", "assignee", "partner"}, ("team lead", "tech lead", "project lead")),
+    ("stack", {"stack", "framework", "database", "backend", "frontend", "hosted", "hosting", "deploy", "deployment", "library", "postgres", "supabase", "sqlite", "react", "fastapi", "caddy", "docker"}, ()),
+    ("role", {"role", "responsibilities", "job"}, ("job title", "job position", "my position", "works as", "working as")),
+    ("location", {"location", "city", "office", "timezone", "relocated", "relocating"}, ("based in", "lives in", "living in")),
+    ("status", {"status", "paused", "cancelled", "canceled", "completed", "finished", "shipped", "launched", "abandoned", "archived", "blocked"}, ("in progress",)),
+    ("schedule", {"schedule", "meeting", "standup", "cadence", "weekly", "daily", "monthly"}, ("time window", "maintenance window")),
 ]
 
-_UNCERTAIN_CUE_RE = re.compile(
-    r"\b(maybe|might|possibly|not sure|unsure|i guess|thinking about|considering|probably|tentatively|idk|no idea|wonder if)\b",
-    re.IGNORECASE,
-)
+_ATTR_PROTOTYPES = {
+    "deadline": "project deadline due date milestone timeline schedule extension",
+    "budget": "project budget cost price funding currency spend limit",
+    "availability": "person away out of station on leave unavailable or returned back available",
+    "team": "team members collaborators teammates joined or removed from project",
+    "stack": "software framework database backend frontend hosting tech stack",
+    "role": "job title occupation role position responsibilities",
+    "location": "city country office location timezone living based in",
+    "status": "project status completed paused cancelled blocked launched",
+    "schedule": "recurring meeting standup cadence maintenance window schedule",
+}
+_ATTR_PROTO_VECS: dict[str, np.ndarray] | None = None
 
 
-def is_temporary_absence(text: str | None) -> bool:
-    """Return True when text describes temporary unavailability rather than permanent removal."""
-    clean = (text or "").strip()
-    if not clean:
+def _has_cue(low: str, words: set[str], exact_words: set[str], phrases: tuple[str, ...]) -> bool:
+    return bool(words & exact_words) or any(p in low for p in phrases)
+
+
+def _get_attr_proto_vecs() -> dict[str, np.ndarray]:
+    global _ATTR_PROTO_VECS
+    if _ATTR_PROTO_VECS is None:
+        keys = list(_ATTR_PROTOTYPES)
+        vecs = embed_texts_batch([_ATTR_PROTOTYPES[k] for k in keys])
+        _ATTR_PROTO_VECS = {k: v for k, v in zip(keys, vecs) if v is not None}
+    return _ATTR_PROTO_VECS
+
+
+def is_temporary_absence(text: str | None, entity_event: str = "") -> bool:
+    ev = (entity_event or "").strip().lower()
+    if ev == "temporary_away":
+        return True
+    if ev in {"permanent_remove", "returned"}:
         return False
-    return bool(_TEMPORARY_ABSENCE_RE.search(clean) and not _PERMANENT_REMOVAL_RE.search(clean))
-
-
-def is_availability_return(text: str | None) -> bool:
-    """Return True when text declaratively states someone is back / available again."""
-    clean = (text or "").strip()
-    if not clean or _QUESTION_AVAIL_RE.search(clean):
+    low = (text or "").strip().lower()
+    if not low:
         return False
-    return bool(_AVAILABILITY_RETURN_RE.search(clean))
+    words = set(re.findall(r"[a-z0-9']+", low))
+    if (words & _PERMANENT_REMOVAL_WORDS) or "left the team" in low or "no longer on the team" in low:
+        return False
+    return any(p in low for p in _ABSENCE_CUES)
 
 
-def has_availability_state_change(text: str | None) -> bool:
-    """Return True for declarative absence or return updates embedded in mixed messages."""
-    return is_temporary_absence(text) or is_availability_return(text)
+def is_availability_return(text: str | None, entity_event: str = "") -> bool:
+    ev = (entity_event or "").strip().lower()
+    if ev == "returned":
+        return True
+    if ev in {"temporary_away", "permanent_remove"}:
+        return False
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    words = re.findall(r"[a-z0-9']+", low)
+    if words and words[0] in _QUESTION_STARTERS and any(t in low for t in _AVAIL_QUERY_TERMS):
+        return False
+    return any(p in low for p in _RETURN_CUES)
+
+
+def has_availability_state_change(text: str | None, entity_event: str = "") -> bool:
+    return is_temporary_absence(text, entity_event=entity_event) or is_availability_return(
+        text, entity_event=entity_event
+    )
 
 
 def infer_observation_attribute(
@@ -132,36 +113,45 @@ def infer_observation_attribute(
     explicit_attribute: str | None = "",
     intent: str | None = "",
     remove_entities: Iterable[str] | None = None,
+    entity_event: str = "",
 ) -> str:
-    """Return explicit attribute if set, otherwise infer a normalized attribute key."""
+    """Return explicit attribute if set, otherwise classify via concise cues + bge-small prototypes."""
     explicit = (explicit_attribute or "").strip().lower()
-    if is_temporary_absence(text) and explicit in {"", "team"}:
+    if is_temporary_absence(text, entity_event=entity_event) and explicit in {"", "team"}:
         return "availability"
-    if is_availability_return(text) and explicit in {"", "team", "tasks"}:
+    if is_availability_return(text, entity_event=entity_event) and explicit in {"", "team", "tasks"}:
         return "availability"
     if explicit:
         return explicit
-
     if remove_entities and any(str(r).strip() for r in remove_entities):
         return "team"
 
-    joined = " ".join(
-        [
-            str(text or ""),
-            " ".join(str(t) for t in (topics or [])),
-        ]
-    ).strip()
+    joined = " ".join([str(text or ""), " ".join(str(t) for t in (topics or []))]).strip()
     if not joined:
         return ""
+    low = joined.lower()
+    words = set(re.findall(r"[a-z0-9']+", low))
 
-    for attr_name, pattern in _ATTRIBUTE_PATTERNS:
-        if pattern.search(joined):
+    if "by" in words and any(m in low for m in _MONTH_CUES):
+        return "deadline"
+    if any(ch in joined for ch in ("$", "€", "₹", "£")) and any(c.isdigit() for c in joined):
+        return "budget"
+    for attr_name, wset, phrases in _ATTR_KEYWORDS:
+        if _has_cue(low, words, wset, phrases):
             return attr_name
 
+    q_vec = embed_text(joined)
+    if q_vec is not None:
+        best_attr, best_sim = "", 0.0
+        for attr_name, p_vec in _get_attr_proto_vecs().items():
+            sim = dense_vector_similarity(q_vec, p_vec)
+            if sim > best_sim:
+                best_attr, best_sim = attr_name, sim
+        if best_sim >= 0.56:
+            return best_attr
+
     norm_intent = (intent or "").strip().lower()
-    if norm_intent in {"preference", "goal", "decision"}:
-        return norm_intent
-    return ""
+    return norm_intent if norm_intent in {"preference", "goal", "decision"} else ""
 
 
 def is_uncertain_borderline_statement(
@@ -169,7 +159,6 @@ def is_uncertain_borderline_statement(
     intent: str | None = "",
     confidence: float = 1.0,
 ) -> bool:
-    """Return True when a statement is hedged/low-confidence and should be stored with eligible=False."""
     clean = (text or "").strip()
     if not clean:
         return False
@@ -178,7 +167,5 @@ def is_uncertain_borderline_statement(
     norm_intent = (intent or "").strip().lower()
     if norm_intent in {"uncertain", "tentative", "speculation"}:
         return True
-    # Only mark hedged non-decisions/non-facts if an explicit uncertainty phrase appears
-    if norm_intent not in {"decision", "update"} and _UNCERTAIN_CUE_RE.search(clean):
-        return True
-    return False
+    low = clean.lower()
+    return norm_intent not in {"decision", "update"} and any(c in low for c in _UNCERTAIN_CUES)

@@ -45,132 +45,49 @@ from storage.db import (
 )
 from storage.schema import normalize_user_model
 
-# ── Regexes for explicit cues, negation, transitions, and project-scope filtering ──
-
-_EXPLICIT_REMEMBER_RE = re.compile(
-    r"\b("
-    r"remember that|always remember|always use|prefer|preference|my goal is|"
-    r"my long[- ]term goal|don't forget|i always|i never|call me|my name is|"
-    r"i am based in|i live in|i work as|my timezone is"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_PURE_IDENTITY_RE = re.compile(
-    r"^\s*(?:hi[,!\s]*|hello[,!\s]*|hey[,!\s]*)?"
-    r"(?:my name is|call me|i am based in|i live in|i work as)\b",
-    re.IGNORECASE,
-)
-
-_NAME_CUE_RE = re.compile(
-    r"\b(?:my name is)\s+([A-Za-z][A-Za-z' -]{1,35}?)(?=[.,;!?\n]|$|\s+(?:and|from|in)\b)"
-    r"|(?:call me)\s+([A-Z][A-Za-z'-]{1,25})(?=[.,;!?\n]|$)",
-)
-
-_LOCATION_CUE_RE = re.compile(
-    r"\b(?:i live in|i am based in|i'm based in)\s+([A-Za-z0-9 ,'-]{2,45}?)(?=[.,;!?\n]|$|\s+(?:and|but|so|because|while|with|where)\b)",
-    re.IGNORECASE,
-)
-
-_ROLE_CUE_RE = re.compile(
-    r"\b(?:i work as|i am an?|i'm an?)\s+([A-Za-z0-9 ,/'&-]{3,55}?)(?=[.,;!?\n]|$|\s+(?:and|but|so|because|while|who|that)\b)",
-    re.IGNORECASE,
-)
-
-_NON_ROLE_PREFIX_RE = re.compile(
-    r"^(?:little|bit|very|so|really|trying|going|fan|kind|sort|lot|confused|tired|busy|stuck|lost|sure|unsure|worried|happy|glad|sorry|big|huge)\b",
-    re.IGNORECASE,
-)
-
-_CLAUSE_INTEREST_START_RE = re.compile(
-    r"^(?:how|that|what|when|where|why|this|those|these|it|you|getting|having|being)\b",
-    re.IGNORECASE,
-)
-
-_REL_IS_MY_RE = re.compile(
-    r"\b([A-Z][A-Za-z'-]{1,28})\s+is\s+(?:my|a|an)\s+"
-    r"(best friend|close friend|friend|teammate|team mate|mentor|advisor|brother|sister|"
-    r"cousin|manager|boss|partner|colleague|coworker|classmate|roommate|lab partner)\b",
-)
-
-_MY_REL_NAME_RE = re.compile(
-    r"\bmy\s+(best friend|close friend|friend|teammate|mentor|advisor|brother|sister|"
-    r"manager|partner|colleague|coworker|classmate|roommate)\s+([A-Z][A-Za-z'-]{1,28})\b",
-)
-
-_WITH_COLLAB_RE = re.compile(
-    r"\b(?:me and|together with|along with|paired with|working with|helping)\s+"
-    r"([A-Za-z][A-Za-z'-]{1,28})\b",
-    re.IGNORECASE,
-)
-
-_INTEREST_CUE_RE = re.compile(
-    r"\b(?:i really enjoy|i love|i am interested in|i'm interested in|"
-    r"i'm passionate about|i am passionate about|my hobby is|my interests include)\s+"
-    r"([^.,;!?\n]{3,65})",
-    re.IGNORECASE,
-)
-
-_LONG_TERM_GOAL_RE = re.compile(
-    r"\b(?:my (?:long[- ]term |main |life |career )?goal is(?:\s+to)?|i want to become|in the long run i want to)\s+"
-    r"([^.,;!?\n]{4,110})",
-    re.IGNORECASE,
-)
-
-_NEGATION_DELETE_RE = re.compile(
-    r"\b("
-    r"no longer|stopped using|don't use|do not use|dont use|dropped|quit using|"
-    r"removed from|switched off|never use|don't prefer|do not prefer|stop using|"
-    r"not using .* anymore|no more"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_TRANSITION_RE = re.compile(
-    r"\b(?:switched|migrated|moved|changed|replaced|upgraded)\s+from\s+(.{2,40}?)\s+(?:to|with)\s+(.{2,40})",
-    re.IGNORECASE,
-)
+# ── Numeric spec unit parser & compact scope helpers ──
 
 _SPEC_VALUE_TOKEN_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*(k|p|hz|khz|mhz|ghz|fps|ms|s|sec|min|hr|hrs|h|m|cm|mm|km|kb|mb|gb|tb|usd|eur|inr|rs|v|a|w|mah|%|x)?\b",
     re.IGNORECASE,
 )
 
-# Project hardware/budget/telemetry units (excludes bare life-goal numbers like "2 startups" or "20 papers")
-_PROJECT_SPEC_UNIT_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:k|p|hz|khz|mhz|ghz|fps|ms|sec|min|hr|hrs|kb|mb|gb|tb|usd|eur|inr|rs|mah|mm|cm|km|v|w|%)\b",
-    re.IGNORECASE,
-)
+_PROJECT_SPEC_UNITS = {
+    "k", "p", "hz", "khz", "mhz", "ghz", "fps", "ms", "sec", "min", "hr",
+    "hrs", "kb", "mb", "gb", "tb", "usd", "eur", "inr", "rs", "mah",
+    "mm", "cm", "km", "v", "w", "%",
+}
 
-_MIXED_PROJECT_CLAUSE_RE = re.compile(
-    r"\b(?:working|building|started|wiring|soldering|debugging|project|team|teammate|friend|goal|prefer|deadline)\b",
-    re.IGNORECASE,
+_EXPLICIT_REMEMBER_PHRASES = (
+    "remember that", "always remember", "always use", "prefer", "preference",
+    "my goal is", "my long term goal", "my long-term goal", "don't forget",
+    "dont forget", "i always", "i never", "call me", "my name is",
+    "i am based in", "i live in", "i work as", "my timezone is",
 )
+_PURE_IDENTITY_PREFIXES = ("my name is ", "call me ", "i am based in ", "i live in ", "i work as ")
 
-_MOMENTARY_OR_TASK_RE = re.compile(
-    r"\b("
-    r"right now|at the moment|going to start|just started|currently\s+\w+ing|"
-    r"today we|this week we|for now|for a while|out of station|on leave|back in town|"
-    r"task\s*\d+|assigns?\s+\w+\s+to|deadline|extended|soldering|soldeing|perfboard|"
-    r"budget|approved at|kickoff|set to\b|changed the\b"
-    r")\b",
-    re.IGNORECASE,
+_NEGATION_DELETE_PHRASES = (
+    "no longer", "stopped using", "stop using", "don't use", "do not use",
+    "dont use", "quit using", "removed from", "switched off", "never use",
+    "don't prefer", "do not prefer", "no more", "not using",
 )
+_NEGATION_DELETE_WORDS = {"dropped"}
 
-_GLOBAL_SCOPE_RE = re.compile(
-    r"\b(always|globally|in general|across all|all my projects|every project|as a rule|concise|brief|direct)\b",
-    re.IGNORECASE,
+_MIXED_PROJECT_WORDS = {
+    "working", "building", "started", "wiring", "soldering", "debugging",
+    "project", "team", "teammate", "friend", "goal", "prefer", "deadline",
+}
+_MOMENTARY_PHRASES = (
+    "right now", "at the moment", "going to start", "just started",
+    "today we", "this week we", "for now", "for a while", "out of station",
+    "on leave", "back in town", "approved at", "set to", "changed the",
 )
-
-_EXPLICIT_REPLACE_CUE_RE = re.compile(
-    r"\b(?:not\s+[a-z0-9_-]{2,20}|instead\s+of|rather\s+than|switched|changed|replaced|migrated|updated)\b",
-    re.IGNORECASE,
-)
-
-_CONVERSATIONAL_CLARIFICATION_RE = re.compile(
-    r"^\s*(?:i\s+meant\b|i\s+mean\b|sorry,?\s*i\s+meant\b|no,?\s*i\s+meant\b|yes,?\s*(?:for|the)\b|for\s+my\s+[\w\s-]{2,35}$)",
-    re.IGNORECASE,
-)
+_MOMENTARY_WORDS = {"deadline", "extended", "soldering", "perfboard", "budget", "kickoff", "assign", "assigns"}
+_GLOBAL_SCOPE_PHRASES = ("always", "globally", "in general", "across all", "all my projects", "every project", "as a rule", "concise", "brief", "direct")
+_EXPLICIT_REPLACE_PHRASES = ("instead of", "rather than")
+_EXPLICIT_REPLACE_WORDS = {"switched", "changed", "replaced", "migrated", "updated", "not"}
+_CLARIFICATION_PREFIXES = ("i meant", "i mean", "sorry i meant", "no i meant", "yes for", "for my")
+_WITH_COLLAB_MARKERS = ("me and ", "together with ", "along with ", "paired with ", "working with ", "helping ")
 
 _VALID_CATEGORIES = {"preference", "goal", "fact", "person", "interest", "decision"}
 _DURABLE_GLOBAL_INTENTS = {"preference", "goal", "decision", "interest"}
@@ -184,7 +101,34 @@ _GENERIC_STOP_TOPICS = {
     "general", "chat", "query", "question", "help", "task", "update", "status",
     "fact", "statement", "clarification", "memory", "conversation", "misc", "promo",
     "identity", "personal", "profile", "communication", "style", "user model", "user",
+    "love", "hope", "kindness", "happiness", "fun", "time", "memories", "event", "events",
+    "support", "encouragement", "motivation", "gratitude", "challenges", "friends", "family",
+    "roots", "sentiment", "congratulations", "relaxation", "research", "career",
 }
+
+_THIRD_PARTY_SPEAKER_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?([A-Z][a-zA-Z'-]{1,20}(?:\s+[A-Z0-9][a-zA-Z0-9'-]{0,15})?):\s+\S"
+)
+_SELF_OR_LABEL_PREFIXES = {
+    "user", "me", "i", "you", "james", "assistant", "system",
+    "note", "notes", "status", "budget", "deadline", "update", "updated",
+    "changed", "fixed", "always", "never", "remember", "important", "warning",
+    "error", "step", "tip", "fyi", "btw", "ps", "question", "answer",
+    "project", "rule", "preference", "goal", "fact", "summary",
+    "reminder", "task", "todo", "context",
+}
+
+
+def _is_third_party_dialogue_turn(text: str) -> bool:
+    """True when text is formatted as another speaker's transcript line (e.g. 'Caroline: ...')."""
+    m = _THIRD_PARTY_SPEAKER_RE.match((text or "").strip())
+    if not m:
+        return False
+    speaker = m.group(1).strip().lower()
+    words = speaker.split()
+    if speaker in _SELF_OR_LABEL_PREFIXES or (words and words[0] in _SELF_OR_LABEL_PREFIXES):
+        return False
+    return True
 
 _GENERIC_NON_PERSON_NAMES = {
     "me", "you", "user", "assistant", "james", "it", "this", "that", "them", "they",
@@ -196,8 +140,6 @@ _GENERIC_NON_PERSON_NAMES = {
     "claude", "chatgpt", "linux", "windows", "motor", "motors", "sensor", "sensors",
     "board", "code", "hardware", "software", "backend", "frontend", "ai", "ml",
 }
-
-_ROLE_STOP_PHRASES = {"a test", "an example", "working", "building", "debugging", "going", "planning", "back"}
 
 _RELATION_RANK = {
     "family": 5, "brother": 5, "sister": 5, "partner": 5,
@@ -311,17 +253,77 @@ def _score_neighbors(query_vec, items: list[dict]) -> dict[str, float]:
 
 # ── Scope & Gate Classifiers ─────────────────────────────────────────────────
 
+# ── Scope & Gate Classifiers ─────────────────────────────────────────────────
+
+def _word_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+def _has_phrase_or_word(text: str, phrases: tuple[str, ...], words: set[str] | None = None) -> bool:
+    low = (text or "").lower()
+    if any(p in low for p in phrases):
+        return True
+    if words:
+        wset = set(_word_tokens(low))
+        if wset & words:
+            return True
+    return False
+
+
+def _has_explicit_remember(text: str) -> bool:
+    return _has_phrase_or_word(text, _EXPLICIT_REMEMBER_PHRASES)
+
+
+def _has_global_scope_cue(text: str) -> bool:
+    return _has_phrase_or_word(text, _GLOBAL_SCOPE_PHRASES)
+
+
+def _has_project_spec_unit(text: str) -> bool:
+    return any((unit or "").lower() in _PROJECT_SPEC_UNITS for _, unit in _SPEC_VALUE_TOKEN_RE.findall(text or ""))
+
+
+def _is_momentary_or_task(text: str) -> bool:
+    low = (text or "").lower()
+    words = _word_tokens(low)
+    wset = set(words)
+    if _has_phrase_or_word(low, _MOMENTARY_PHRASES, _MOMENTARY_WORDS):
+        return True
+    if "currently" in words:
+        idx = words.index("currently")
+        if idx + 1 < len(words) and words[idx + 1].endswith("ing"):
+            return True
+    for idx, w in enumerate(words):
+        if w == "task" and idx + 1 < len(words) and words[idx + 1].isdigit():
+            return True
+        if w.startswith("task") and w[4:].isdigit():
+            return True
+    return False
+
+
+def _strip_intro_salutation(text: str) -> str:
+    s = (text or "").strip()
+    low = s.lower()
+    for p in ("hi ", "hi,", "hello ", "hello,", "hey ", "hey,"):
+        if low.startswith(p):
+            s = s[len(p):].lstrip(" ,!")
+            break
+    return s
+
+
 def is_pure_user_model_statement(text: str, user_signals: list[dict] | None = None) -> bool:
     """Return True only when a turn is strictly a personal identity intro without mixed project clauses."""
     clean = (text or "").strip()
     if not clean:
         return False
-    if _MIXED_PROJECT_CLAUSE_RE.search(clean) or _MOMENTARY_OR_TASK_RE.search(clean) or _PROJECT_SPEC_UNIT_RE.search(clean):
+    if (set(_word_tokens(clean)) & _MIXED_PROJECT_WORDS) or _is_momentary_or_task(clean) or _has_project_spec_unit(clean):
         return False
-    if _PURE_IDENTITY_RE.match(clean) and len(clean.split()) <= 12:
+    stripped_low = _strip_intro_salutation(clean).lower()
+    starts_identity = any(stripped_low.startswith(p) for p in _PURE_IDENTITY_PREFIXES)
+    has_identity_phrase = any(p.strip() in stripped_low for p in _PURE_IDENTITY_PREFIXES)
+    if starts_identity and len(clean.split()) <= 12:
         return True
     if user_signals and all(str(s.get("dimension") or "") == "identity" for s in user_signals):
-        if len(clean.split()) <= 12 and bool(_PURE_IDENTITY_RE.search(clean)):
+        if len(clean.split()) <= 12 and has_identity_phrase:
             return True
     return False
 
@@ -334,26 +336,28 @@ def _is_project_scoped_statement(
     user_signals: list[dict] | None = None,
 ) -> bool:
     """Reject project specs, deadlines, budgets, availability, and momentary tasks from User Model."""
+    if user_signals and all(str(s.get("scope") or "global").strip().lower() == "project" for s in user_signals):
+        return True
     combined = f"{raw_text or ''} {text or ''}".strip()
     attr_low = (attr or "").strip().lower()
-    has_global_cue = bool(_GLOBAL_SCOPE_RE.search(combined))
+    has_global_cue = _has_global_scope_cue(combined)
 
     # Momentary tasks / team assignments / deadlines / temporary availability always belong to Episodes
-    if _MOMENTARY_OR_TASK_RE.search(combined) and not has_global_cue:
+    if _is_momentary_or_task(combined) and not has_global_cue:
         return True
     if attr_low in _PROJECT_ONLY_ATTRIBUTES and not has_global_cue:
         return True
 
     # Project hardware/budget specs (1080p, 4k, 30fps, 60fps, 50000 USD) stay inside Episodes
-    if _PROJECT_SPEC_UNIT_RE.search(combined) and not has_global_cue:
+    if _has_project_spec_unit(combined) and not has_global_cue:
         return True
 
-    # If user explicitly supplied durable cross-project user_signals and passed above guards, allow it
+    # If caller/LLM explicitly supplied global cross-project user_signals and passed above guards, allow it
     if user_signals:
         return False
 
     # Unscoped statement / building / update / debugging should NOT dump straight into User Model
-    if (intent or "").lower() not in _DURABLE_GLOBAL_INTENTS and not _EXPLICIT_REMEMBER_RE.search(raw_text or ""):
+    if (intent or "").lower() not in _DURABLE_GLOBAL_INTENTS and not _has_explicit_remember(raw_text or ""):
         return True
     return False
 
@@ -375,34 +379,30 @@ def _classify_category(obs: dict, explicit_category: str = "", user_signals: lis
     intent = str(obs.get("intent") or "").strip().lower()
     if intent in {"preference", "goal", "decision", "interest"}:
         return intent
-    text = str(obs.get("text") or "")
-    if _REL_IS_MY_RE.search(text) or _MY_REL_NAME_RE.search(text):
-        return "person"
-    if _INTEREST_CUE_RE.search(text):
-        return "interest"
-    if _LONG_TERM_GOAL_RE.search(text):
-        return "goal"
     return "fact"
 
 
 def _is_negation_or_delete(text: str, explicit_action: str = "") -> bool:
     if (explicit_action or "").strip().lower() == "delete":
         return True
-    return bool(_NEGATION_DELETE_RE.search(text or ""))
+    return _has_phrase_or_word(text, _NEGATION_DELETE_PHRASES, _NEGATION_DELETE_WORDS)
 
 
 def _extract_transition_old_term(text: str) -> str:
-    m = _TRANSITION_RE.search(text or "")
-    if not m:
-        return ""
-    return m.group(1).strip(" .,;:").lower()
+    low_l = (text or "").strip().lower()
+    for verb in ("switched from ", "migrated from ", "moved from ", "changed from ", "replaced from ", "upgraded from "):
+        pos = low_l.find(verb)
+        if pos == -1:
+            continue
+        after = (text or "").strip()[pos + len(verb) :]
+        end = min((i for i in (after.lower().find(" to "), after.lower().find(" with ")) if i != -1), default=-1)
+        if end > 1:
+            return after[:end].strip(" .,;:").lower()[:40]
+    return ""
 
 
 def _extract_value_tokens(text: str) -> set[str]:
-    vals: set[str] = set()
-    for num, unit in _SPEC_VALUE_TOKEN_RE.findall(text or ""):
-        vals.add(f"{num}{(unit or '').lower()}")
-    return vals
+    return {f"{num}{(unit or '').lower()}" for num, unit in _SPEC_VALUE_TOKEN_RE.findall(text or "")}
 
 
 def _has_value_or_state_contradiction(
@@ -415,87 +415,16 @@ def _has_value_or_state_contradiction(
 ) -> bool:
     if old_term or obs_intent == "update" or hint_action == "update":
         return True
-    if _EXPLICIT_REPLACE_CUE_RE.search(raw_text or ""):
+    if _has_phrase_or_word(raw_text, _EXPLICIT_REPLACE_PHRASES, _EXPLICIT_REPLACE_WORDS):
         return True
     new_vals = _extract_value_tokens(f"{raw_text} {new_text}")
     old_vals = _extract_value_tokens(old_text)
-    if new_vals != old_vals and (new_vals or old_vals):
-        return True
-    return False
+    return bool(new_vals != old_vals and (new_vals or old_vals))
 
 
 def _is_expired_item(item: dict) -> bool:
     vu = item.get("valid_until")
-    if not vu:
-        return False
-    return is_observation_expired({"metadata": {"valid_until": vu}})
-
-
-# ── Regex Cue Extraction (Zero-LLM fallback when host/preset omits user_signals) ──
-
-def _extract_explicit_cues_from_text(raw_text: str, intent: str, attr: str) -> list[dict]:
-    """Deterministically detect obvious identity, relationship, interest, and goal declarations."""
-    cues: list[dict] = []
-    txt = (raw_text or "").strip()
-    if not txt or has_sensitive_data(txt):
-        return cues
-
-    name_m = _NAME_CUE_RE.search(txt)
-    if name_m:
-        nm = (name_m.group(1) or name_m.group(2) or "").strip(" .,!?")
-        if nm and nm.lower() not in _GENERIC_NON_PERSON_NAMES and len(nm) >= 2:
-            cues.append({"dimension": "identity", "action": "update", "target": "name", "relation_type": "", "value": nm, "explicit": True})
-
-    loc_m = _LOCATION_CUE_RE.search(txt)
-    if loc_m:
-        loc = loc_m.group(1).strip(" .,!?")
-        if loc and len(loc) >= 2:
-            cues.append({"dimension": "identity", "action": "update", "target": "location", "relation_type": "", "value": loc, "explicit": True})
-
-    role_m = _ROLE_CUE_RE.search(txt)
-    if role_m:
-        rl = role_m.group(1).strip(" .,!?")
-        if (
-            rl
-            and rl.lower() not in _ROLE_STOP_PHRASES
-            and not _NON_ROLE_PREFIX_RE.search(rl)
-            and not _MOMENTARY_OR_TASK_RE.search(rl)
-        ):
-            cues.append({"dimension": "identity", "action": "update", "target": "role", "relation_type": "", "value": rl, "explicit": True})
-
-    for m in _REL_IS_MY_RE.finditer(txt):
-        person, rel = m.group(1).strip(), m.group(2).strip().lower()
-        if person.lower() not in _GENERIC_NON_PERSON_NAMES:
-            cues.append({
-                "dimension": "relationship", "action": "add", "target": person,
-                "relation_type": rel, "value": f"{person} ({rel})", "explicit": True,
-            })
-
-    for m in _MY_REL_NAME_RE.finditer(txt):
-        rel, person = m.group(1).strip().lower(), m.group(2).strip()
-        if person.lower() not in _GENERIC_NON_PERSON_NAMES:
-            cues.append({
-                "dimension": "relationship", "action": "add", "target": person,
-                "relation_type": rel, "value": f"{person} ({rel})", "explicit": True,
-            })
-
-    int_m = _INTEREST_CUE_RE.search(txt)
-    if int_m:
-        topic_str = int_m.group(1).strip(" .,!?")
-        is_love_clause = (
-            int_m.group(0).lower().startswith(("i love", "i really enjoy"))
-            and (_CLAUSE_INTEREST_START_RE.search(topic_str) or len(topic_str.split()) > 5)
-        )
-        if topic_str and not is_love_clause and not _MOMENTARY_OR_TASK_RE.search(topic_str):
-            cues.append({"dimension": "interest", "action": "add", "target": topic_str, "relation_type": "", "value": topic_str, "explicit": True})
-
-    goal_m = _LONG_TERM_GOAL_RE.search(txt)
-    if goal_m:
-        g = goal_m.group(1).strip(" .,!?")
-        if g and not _MOMENTARY_OR_TASK_RE.search(g):
-            cues.append({"dimension": "goal", "action": "add", "target": "", "relation_type": "", "value": g, "explicit": True})
-
-    return cues
+    return is_observation_expired({"metadata": {"valid_until": vu}}) if vu else False
 
 
 # ── Core Dossier & Profile Summary Sync ──────────────────────────────────────
@@ -983,6 +912,7 @@ def _apply_goal_or_rule_signal(
     obs_id: str = "",
     now: str = "",
     action: str = "add",
+    replaces: str = "",
     explicit: bool = True,
     pinned: bool = False,
     category_override: str = "",
@@ -994,6 +924,9 @@ def _apply_goal_or_rule_signal(
     slot_key = "long_term_goals" if dim == "goal" else "global_rules"
     slot = um.setdefault(slot_key, [])
     low = clean.lower()
+    repl_clean = (replaces or "").strip()
+    aliases = get_active_aliases()
+    repl_tokens = tokenize(repl_clean, aliases=aliases) if repl_clean else set()
 
     if action == "delete":
         active_slots = [e for e in slot if isinstance(e, dict) and e.get("status", "active") == "active"]
@@ -1001,12 +934,28 @@ def _apply_goal_or_rule_signal(
             return None
         cand_vec = embed_text(clean)
         sim_map = _score_neighbors(cand_vec, active_slots)
+        repl_sim_map = _score_neighbors(embed_text(repl_clean), active_slots) if repl_clean else {}
+        cand_tokens = tokenize(clean, aliases=aliases)
         for entry in active_slots:
-            etxt = str(entry.get("text") or "").lower()
+            etxt = str(entry.get("text") or "")
+            elow = etxt.lower()
+            eid = str(entry.get("id") or "")
+            etoks = tokenize(etxt, aliases=aliases)
+            repl_hit = bool(
+                repl_clean
+                and (
+                    repl_clean.lower() in elow
+                    or elow in repl_clean.lower()
+                    or repl_sim_map.get(eid, 0.0) >= 0.42
+                    or len(repl_tokens & etoks) >= 2
+                )
+            )
             if (
-                low in etxt
-                or etxt in low
-                or sim_map.get(str(entry.get("id") or ""), 0.0) >= 0.55
+                low in elow
+                or elow in low
+                or repl_hit
+                or sim_map.get(eid, 0.0) >= 0.55
+                or (sim_map.get(eid, 0.0) >= 0.35 and len(cand_tokens & etoks) >= 1)
             ):
                 _soft_delete_entry_everywhere(profile, entry["id"], now)
                 return entry
@@ -1017,34 +966,47 @@ def _apply_goal_or_rule_signal(
         None,
     )
 
-    # Detect semantic/transition/value contradictions against active goals/rules so updates supersede cleanly
+    # Detect semantic/transition/value/replaces contradictions against active goals/rules so updates supersede cleanly
     cat = category_override or ("goal" if dim == "goal" else "preference")
     superseded_ids: list[str] = []
     if existing is None:
         old_term = _extract_transition_old_term(clean)
         active_slots = [e for e in slot if isinstance(e, dict) and e.get("status", "active") == "active"]
         if active_slots:
-            aliases = get_active_aliases()
             cand_vec = embed_text(clean)
             sim_map = _score_neighbors(cand_vec, active_slots)
+            repl_sim_map = _score_neighbors(embed_text(repl_clean), active_slots) if repl_clean else {}
             old_tokens = tokenize(old_term, aliases=aliases) if old_term else set()
             for entry in active_slots:
                 etxt = str(entry.get("text") or "")
-                esim = sim_map.get(str(entry.get("id") or ""), 0.0)
-                term_hit = bool(old_term and (old_term in etxt.lower() or (old_tokens and (old_tokens & tokenize(etxt, aliases=aliases)))))
+                eid = str(entry.get("id") or "")
+                etoks = tokenize(etxt, aliases=aliases)
+                esim = sim_map.get(eid, 0.0)
+                repl_sim = repl_sim_map.get(eid, 0.0)
+                repl_hit = bool(
+                    repl_clean
+                    and (
+                        repl_clean.lower() in etxt.lower()
+                        or etxt.lower() in repl_clean.lower()
+                        or repl_sim >= 0.42
+                        or len(repl_tokens & etoks) >= 2
+                        or (repl_sim >= 0.30 and len(repl_tokens & etoks) >= 1)
+                    )
+                )
+                term_hit = bool(old_term and (old_term in etxt.lower() or (old_tokens and (old_tokens & etoks))))
                 val_conflict = esim >= _UPDATE_SIM_THRESHOLD and _has_value_or_state_contradiction(
                     new_text=clean, raw_text=clean, old_text=etxt,
                     obs_intent="update" if action == "update" else "",
                     hint_action=action, old_term=old_term,
                 )
-                direct_rev = action == "update" and esim >= 0.45
-                if term_hit or val_conflict or direct_rev:
-                    if entry.get("pinned") and not explicit:
+                direct_rev = action == "update" and esim >= 0.38
+                if repl_hit or term_hit or val_conflict or direct_rev:
+                    if entry.get("pinned") and not explicit and not repl_hit:
                         continue
                     entry["status"] = "superseded"
                     entry["invalid_at"] = now
                     entry["updated_at"] = now
-                    superseded_ids.append(str(entry.get("id") or ""))
+                    superseded_ids.append(eid)
                     # Mirror supersession onto facts[] immediately
                     for f in (profile.get("facts") or []):
                         if isinstance(f, dict) and f.get("status", "active") == "active":
@@ -1133,18 +1095,29 @@ def _record_implicit_cues(
     entity_types = (obs.get("metadata") or {}).get("entity_types") or {}
     topic_tokens = {str(t or "").strip().lower() for t in (obs.get("topics") or []) if str(t or "").strip()}
     person_candidates: set[str] = set()
-    for m in _WITH_COLLAB_RE.finditer(raw_text):
-        cand_name = m.group(1).strip(" .,!?")
-        if not cand_name:
-            continue
-        # Guard against "working with Python/AMR/sensors" matching tools or acronyms as people
-        if cand_name.isupper() and len(cand_name) >= 2:
-            continue
-        if cand_name.lower() in topic_tokens:
-            continue
-        if m.group(0).lower().startswith("working with ") and not cand_name[0].isupper():
-            continue
-        person_candidates.add(cand_name)
+    low_text = raw_text.lower()
+    for mk in _WITH_COLLAB_MARKERS:
+        start = 0
+        while True:
+            pos = low_text.find(mk, start)
+            if pos == -1:
+                break
+            start = pos + len(mk)
+            if pos > 0 and low_text[pos - 1].isalnum():
+                continue
+            tail = raw_text[start:].lstrip()
+            first = tail.split(None, 1)[0].strip(" .,!?;:\"'") if tail else ""
+            cand_name = first
+            if not cand_name or not all(ch.isalpha() or ch in "-'" for ch in cand_name) or len(cand_name) < 2:
+                continue
+            # Guard against "working with Python/AMR/sensors" matching tools or acronyms as people
+            if cand_name.isupper() and len(cand_name) >= 2:
+                continue
+            if cand_name.lower() in topic_tokens:
+                continue
+            if mk.startswith("working with ") and not cand_name[0].isupper():
+                continue
+            person_candidates.add(cand_name)
     for ent in (obs.get("entities") or []):
         clean_e = str(ent or "").strip()
         if not clean_e:
@@ -1287,8 +1260,16 @@ def derive_stable_memory_from_observation(
     intent = str(obs.get("intent") or "").strip().lower()
     if is_inquiry_intent(intent) and not meta.get("contains_new_fact"):
         return None
-    if (
-        _CONVERSATIONAL_CLARIFICATION_RE.match(raw_text)
+    if _is_third_party_dialogue_turn(raw_text) and not any(
+        isinstance(s, dict) and str(s.get("scope") or "").strip().lower() == "user"
+        for s in (meta.get("user_signals") or [])
+    ):
+        # Never attribute another named speaker's transcript turns to the primary User Model
+        return None
+    norm_clarif = " ".join(re.findall(r"[a-z]+", raw_text.lower()))
+    is_clarif_phrase = any(norm_clarif == p or norm_clarif.startswith(p + " ") for p in _CLARIFICATION_PREFIXES)
+    if meta.get("is_clarification") or (
+        is_clarif_phrase
         and len(raw_text.split()) <= 10
         and not _SPEC_VALUE_TOKEN_RE.search(raw_text)
         and not meta.get("user_signals")
@@ -1311,11 +1292,12 @@ def derive_stable_memory_from_observation(
         explicit_attribute=meta.get("attribute"),
         intent=intent,
         remove_entities=meta.get("remove_entities"),
+        entity_event=str(meta.get("entity_event") or ""),
     )
 
-    user_signals = [s for s in (meta.get("user_signals") or []) if isinstance(s, dict)]
-    regex_cues = _extract_explicit_cues_from_text(raw_text, intent, attr)
-    all_structured_cues = user_signals or regex_cues
+    raw_signals = [s for s in (meta.get("user_signals") or []) if isinstance(s, dict)]
+    user_signals = [s for s in raw_signals if str(s.get("scope") or "global").strip().lower() != "project"]
+    all_structured_cues = user_signals
 
     now = get_current_time()
     obs_id = str(obs.get("id") or "")
@@ -1360,7 +1342,7 @@ def derive_stable_memory_from_observation(
                     )
                     structured_results.append(res_id)
             elif dim == "relationship":
-                if _MOMENTARY_OR_TASK_RE.search(val) and not rel_t:
+                if _is_momentary_or_task(val) and not rel_t:
                     continue
                 res_rel = _apply_relationship_signal(
                     profile,
@@ -1377,7 +1359,7 @@ def derive_stable_memory_from_observation(
                 if res_rel:
                     structured_results.append(res_rel)
             elif dim == "interest":
-                if _MOMENTARY_OR_TASK_RE.search(val):
+                if _is_momentary_or_task(val):
                     continue
                 res_int = _apply_interest_signal(
                     profile,
@@ -1395,8 +1377,9 @@ def derive_stable_memory_from_observation(
                     continue
                 res_g = _apply_goal_or_rule_signal(
                     profile, dim="goal", text=val, episode_id=ep_id, obs_id=obs_id, now=now,
-                    action=s_act, explicit=bool(sig.get("explicit", True)),
-                    pinned=bool(_EXPLICIT_REMEMBER_RE.search(raw_text)),
+                    action=s_act, replaces=str(sig.get("replaces") or ""),
+                    explicit=bool(sig.get("explicit", True)),
+                    pinned=bool(_has_explicit_remember(raw_text)),
                 )
                 if res_g:
                     structured_results.append(res_g)
@@ -1406,8 +1389,9 @@ def derive_stable_memory_from_observation(
                 handled_global_rule_via_signals = True
                 res_r = _apply_goal_or_rule_signal(
                     profile, dim="global_rule", text=val, episode_id=None, obs_id=obs_id, now=now,
-                    action=s_act, explicit=bool(sig.get("explicit", True)),
-                    pinned=bool(_EXPLICIT_REMEMBER_RE.search(raw_text)),
+                    action=s_act, replaces=str(sig.get("replaces") or ""),
+                    explicit=bool(sig.get("explicit", True)),
+                    pinned=bool(_has_explicit_remember(raw_text)),
                 )
                 if res_r:
                     structured_results.append(res_r)
@@ -1427,7 +1411,7 @@ def derive_stable_memory_from_observation(
         # Must pass cross-project explicit/corroborated durable gate
         confirmations = int(meta.get("confirmations") or 1)
         evidence_tier: str | None = None
-        if _EXPLICIT_REMEMBER_RE.search(raw_text):
+        if _has_explicit_remember(raw_text):
             evidence_tier = "explicit_stated"
         elif intent in _DURABLE_GLOBAL_INTENTS:
             evidence_tier = "durable_intent"
@@ -1455,17 +1439,20 @@ def derive_stable_memory_from_observation(
         # ── D: DELETE ────────────────────────────────────────────────────────
         is_delete_stmt = _is_negation_or_delete(raw_text, explicit_action=hint_action)
         old_term = _extract_transition_old_term(raw_text)
-        if is_delete_stmt and not old_term:
+        raw_tokens = tokenize(raw_text, aliases=aliases)
+        if is_delete_stmt and not old_term and hint_action != "update":
             deleted_any = []
             for sim, item in top_neighbors:
                 if item.get("evidence_tier") == "explicit_pin" and hint_action != "delete":
                     continue
                 item_ent_canon = canonicalize_tokens(item.get("entities"), aliases=aliases)
                 shared_ent = bool(obs_ent_canon and (obs_ent_canon & item_ent_canon))
+                item_toks = tokenize(str(item.get("text") or ""), aliases=aliases)
+                shared_lex = bool(raw_tokens & item_toks)
                 if obs_ent_canon:
                     should_delete = shared_ent and (sim >= 0.25 or (attr and item.get("attribute") == attr)) or sim >= _UPDATE_SIM_THRESHOLD
                 else:
-                    should_delete = sim >= _UPDATE_SIM_THRESHOLD
+                    should_delete = sim >= 0.55 or (shared_lex and sim >= 0.35)
                 if should_delete:
                     item["status"] = "deleted"
                     item["pinned"] = False
@@ -1527,14 +1514,34 @@ def derive_stable_memory_from_observation(
                 item_ent = canonicalize_tokens(item.get("entities"), aliases=aliases)
                 same_attr_ent = bool(
                     attr and item_attr == attr
-                    and ((obs_ent_canon and (obs_ent_canon & item_ent)) or (not obs_ent_canon and not item_ent and item.get("category") == cat))
+                    and (
+                        (obs_ent_canon and (obs_ent_canon & item_ent))
+                        or (
+                            not obs_ent_canon
+                            and not item_ent
+                            and (item.get("category") == cat or (attr == "preference" and item.get("category") in {"fact", "preference", "decision"}))
+                        )
+                    )
+                )
+                single_slot_attr = item_attr in {"location", "role", "budget", "deadline", "availability"}
+                item_toks = tokenize(str(item.get("text") or ""), aliases=aliases)
+                shared_domain = bool((tokenize(raw_text, aliases=aliases) | tokenize(text, aliases=aliases)) & item_toks)
+                same_attr_conflict = bool(
+                    same_attr_ent
+                    and (
+                        single_slot_attr
+                        or (
+                            (intent == "update" or hint_action == "update" or _is_negation_or_delete(raw_text))
+                            and (sim >= 0.35 or (shared_domain and sim >= 0.20))
+                        )
+                    )
                 )
                 val_conflict = sim >= _UPDATE_SIM_THRESHOLD and _has_value_or_state_contradiction(
                     new_text=text, raw_text=raw_text, old_text=str(item.get("text") or ""),
                     obs_intent=intent, hint_action=hint_action, old_term=old_term,
                 )
-                if same_id or val_conflict or (same_attr_ent and (intent == "update" or hint_action == "update" or sim < _UPDATE_SIM_THRESHOLD)):
-                    if item.get("pinned") and evidence_tier != "explicit_stated" and intent != "update":
+                if same_id or val_conflict or same_attr_conflict:
+                    if item.get("pinned") and evidence_tier != "explicit_stated" and intent != "update" and hint_action != "update":
                         continue
                     tag = "same_id_conflict" if same_id else ("value_spec_update" if val_conflict else f"attribute_conflict({attr})")
                     conflict_targets.append((item, tag))
@@ -1561,7 +1568,7 @@ def derive_stable_memory_from_observation(
                 "entities": entities, "topics": topics, "source_obs_ids": [obs_id] if obs_id else [],
                 "episode_id": ep_id, "confirmations": obs_confs, "confidence": round(min(1.0, obs_conf), 3),
                 "evidence_tier": evidence_tier, "status": "active",
-                "pinned": bool(evidence_tier == "explicit_stated" and _EXPLICIT_REMEMBER_RE.search(raw_text)),
+                "pinned": bool(evidence_tier == "explicit_stated" and _has_explicit_remember(raw_text)),
                 "valid_from": now, "valid_until": valid_until, "invalid_at": None, "superseded_by": None,
                 "supersedes": sup_ids, "version": old_version + 1, "history": [],
                 "created_at": now, "updated_at": now, "last_accessed_at": None, "access_count": 0,
@@ -1571,6 +1578,7 @@ def derive_stable_memory_from_observation(
         else:
             # Map durable preference/goal/decision straight into User Model slot too
             dim = "goal" if cat == "goal" else "global_rule"
+            eff_act = hint_action if hint_action in {"add", "update", "delete"} else ("update" if intent == "update" else "add")
             new_item = _apply_goal_or_rule_signal(
                 profile,
                 dim=dim,
@@ -1578,8 +1586,9 @@ def derive_stable_memory_from_observation(
                 episode_id=ep_id,
                 obs_id=obs_id,
                 now=now,
+                action=eff_act,
                 explicit=(evidence_tier in {"explicit_stated", "durable_intent"}),
-                pinned=bool(evidence_tier == "explicit_stated" and _EXPLICIT_REMEMBER_RE.search(raw_text)),
+                pinned=bool(evidence_tier == "explicit_stated" and _has_explicit_remember(raw_text)),
                 category_override=cat,
             )
 

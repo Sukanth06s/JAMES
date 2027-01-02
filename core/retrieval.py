@@ -17,6 +17,7 @@ Design principles:
 
 import re
 from typing import List, Dict, Any, Optional, Set, Iterable
+import numpy as np
 from storage.db import load_all_episodes, load_all_observations
 from core.embeddings import embed_text, get_observation_vector, dense_vector_similarity
 from core.registry import canonicalize_term, get_active_aliases
@@ -32,90 +33,141 @@ _STOP_WORDS = {
     "we", "our", "you", "your", "it", "its", "this", "that", "these", "those",
 }
 
-_AMBIGUOUS_REFS = {"it", "that", "this", "they", "them", "those", "continue"}
-_PURE_PRONOUNS = {"it", "they", "them", "those", "continue"}
+_SMALLTALK_PHRASES = {
+    "hey", "hi", "hello", "yo", "ok", "okay", "thanks", "thank you", "thx",
+    "cool", "got it", "yes", "no", "yep", "nope", "sure", "bye", "goodbye",
+}
 
-_META_RECALL_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:check|search|look|read|scan|verify)\s+(?:the\s+)?(?:memory|notes|history|context)(?:\s+again)?"
-    r"|try\s+again|check\s+again|tell\s+me\s+again|what\s+else|anything\s+else"
-    r"|what\s+did\s+(?:i|we)\s+(?:say|discuss|decide|change)"
-    r"|i\s+meant\b.*|no,?\s*i\s+meant\b.*"
-    r")[\s?!.]*$",
-    re.IGNORECASE,
-)
+_HISTORY_TOKENS = {
+    "earlier", "previous", "previously", "former", "formerly", "original",
+    "originally", "before", "old", "older", "prior", "replaced", "replacement",
+    "switched", "changed", "history", "timeline", "superseded", "outdated",
+}
+_HISTORY_PHRASES = ("used to", "before that", "what was")
 
-_FOLLOWUP_CUE_RE = re.compile(
-    r"\b("
-    r"it|its|they|them|their|theirs|"
-    r"(?:this|that|these|those)\s+(?:one|ones|guy|guys|person|people|system|systems|project|projects|setup|setups|episode|episodes|issue|issues|task|tasks|bug|bugs|feature|features|camera|cameras|option|options|value|values|spec|specs|setting|settings|part|parts|thing|things|stuff|detail|details|change|changes|update|updates|method|methods|approach|problem|error|way|two|three|both)|"
-    r"(?:this|that|these|those)(?=\s*(?:[?!.,;:]|$|(?:is|was|were|are|be|been|being|has|had|have|can|could|will|would|should|might|may|do|did|does|works|helps|affects|means|runs|fails|needs|uses|makes|seems|looks|into|onto|over|under|to|for|with|from|on|in|at|of|by|or|and|then|before|after|during|when|while|if|so|but|because|now|too|instead|please|again)\b))|"
-    r"he|him|his|she|her|hers|such|same|both|"
-    r"we|our|us|ours|did\s+i|didn'?t\s+(?:i|u|you|we)|"
-    r"earlier|previous|previously|former|original|originally|before|"
-    r"old|older|prior|another|other|replacement|replaced|changed|"
-    r"switched|updated|again|reason|why|"
-    r"the\s+(?:data|system|camera|project|res|resolution|fps|framerate|feature|features|req|requirement|requirements|reason|method|transfer|stream|streaming|sensor|sensors|deadline|budget|team)"
-    r")\b",
-    re.IGNORECASE,
-)
+_ANAPHORIC_TOKENS = _HISTORY_TOKENS | {
+    "it", "its", "they", "them", "their", "theirs", "he", "him", "his",
+    "she", "her", "hers", "such", "same", "both", "we", "our", "us", "ours",
+    "another", "other", "updated", "again", "reason", "why",
+}
+_GENERIC_REF_NOUNS = {
+    "one", "ones", "system", "project", "setup", "camera", "issue",
+    "data", "resolution", "fps", "team", "deadline", "budget",
+}
+_DEICTIC_WORDS = {"this", "that", "these", "those"}
+_STANDALONE_DEICTIC_FOLLOWERS = {
+    "is", "was", "were", "are", "has", "had", "have", "can", "could",
+    "will", "would", "should", "do", "did", "does", "works", "means",
+    "to", "for", "with", "from", "on", "in", "of", "or", "and", "instead",
+}
 
-_HISTORY_INTENT_RE = re.compile(
-    r"\b("
-    r"earlier|eariler|previous|previously|former|formerly|original|originally|"
-    r"before|used\s+to|old|older|prior|replaced|replacement|switched|changed|"
-    r"history|timeline|superseded|outdated|before\s+that|what\s+was"
-    r")\b",
-    re.IGNORECASE,
+_HISTORY_PROTOTYPES = (
+    "what was the previous or original value before it changed",
+    "explain the history and earlier replaced version",
 )
+_META_PROTOTYPES = (
+    "check memory notes or search context again",
+    "what else did we discuss or decide earlier",
+    "sorry I meant my other project instead",
+)
+_PROTO_CACHE: dict[str, list[np.ndarray]] = {}
 
-_SMALLTALK_NOISE_RE = re.compile(
-    r"^(hey|hi|hello|yo|ok|okay|thanks|thank you|thx|cool|got it|yes|no|yep|nope|sure|bye)[\s!.,?]*$",
-    re.IGNORECASE,
-)
+
+def _max_prototype_sim(query_vec: Optional[np.ndarray], proto_key: str, texts: tuple[str, ...]) -> float:
+    if query_vec is None:
+        return 0.0
+    vecs = _PROTO_CACHE.get(proto_key)
+    if vecs is None:
+        vecs = [v for v in (embed_text(t) for t in texts) if v is not None]
+        _PROTO_CACHE[proto_key] = vecs
+    return max((dense_vector_similarity(query_vec, v) for v in vecs), default=0.0)
+
+
+def _is_smalltalk_text(text: str) -> bool:
+    words = re.findall(r"[a-z]+", (text or "").lower())
+    return bool(words) and len(words) <= 3 and (" ".join(words) in _SMALLTALK_PHRASES)
+
+
+def _is_meta_recall(text: str, query_vec: Optional[np.ndarray] = None) -> bool:
+    clean = (text or "").strip().lower()
+    if not clean:
+        return False
+    words = re.findall(r"[a-z0-9]+", clean)
+    if len(words) <= 10:
+        joined = " ".join(words)
+        if joined.startswith(("i meant", "no i meant", "sorry i meant", "try again", "check again", "tell me again")):
+            return True
+        if joined in {"what else", "anything else"}:
+            return True
+        if "again" in words and bool(set(words) & {"check", "search", "look", "read", "scan", "verify", "memory", "notes", "history"}):
+            return True
+        qv = query_vec if query_vec is not None else embed_text(clean)
+        if _max_prototype_sim(qv, "meta", _META_PROTOTYPES) >= 0.62:
+            return True
+    return False
 
 
 def wants_history_context(
     query_or_message: str,
     conversation: Optional[List[Dict[str, str]]] = None,
+    query_vec: Optional[np.ndarray] = None,
 ) -> bool:
-    """Return True when the user asks about earlier, replaced, or historical states.
-
-    Also inspects the last two user turns if the current turn is a brief meta retry
-    (e.g. 'check the memory again') right after a historical question.
-    """
+    """Return True when querying earlier, replaced, or historical states via cues + prototype similarity."""
     text = (query_or_message or "").strip()
     if not text:
         return False
-    if _HISTORY_INTENT_RE.search(text):
+    low = text.lower()
+    words = re.findall(r"[a-z0-9]+", low)
+    if (set(words) & _HISTORY_TOKENS) or any(p in low for p in _HISTORY_PHRASES):
         return True
-    words = re.findall(r"[a-zA-Z0-9]+", text.lower())
-    is_meta_followup = bool(_META_RECALL_RE.search(text) or len(words) <= 5)
-    if conversation and is_meta_followup:
+    qv = query_vec if query_vec is not None else embed_text(text)
+    if _max_prototype_sim(qv, "history", _HISTORY_PROTOTYPES) >= 0.56:
+        return True
+
+    if conversation and (len(words) <= 5 or _is_meta_recall(text, query_vec=qv)):
         user_turns = [
             str(t.get("content") or "").strip()
             for t in conversation[-6:]
             if isinstance(t, dict) and t.get("role") == "user" and str(t.get("content") or "").strip()
         ]
         for prev in user_turns[-2:]:
-            if _HISTORY_INTENT_RE.search(prev):
+            prev_low = prev.lower()
+            if (set(re.findall(r"[a-z0-9]+", prev_low)) & _HISTORY_TOKENS) or any(p in prev_low for p in _HISTORY_PHRASES):
+                return True
+            if _max_prototype_sim(embed_text(prev), "history", _HISTORY_PROTOTYPES) >= 0.56:
                 return True
     return False
 
 
-def _needs_thread_context(query: str) -> bool:
+def _needs_thread_context(
+    query: str,
+    query_vec: Optional[np.ndarray] = None,
+    prev_anchor_vec: Optional[np.ndarray] = None,
+) -> bool:
     """Return True when query relies on surrounding conversation to identify its subject."""
     clean = (query or "").strip()
     if not clean:
         return False
-    raw_words = re.findall(r"[a-zA-Z0-9]+", clean.lower())
-    if len(raw_words) <= 5:
+    low = clean.lower()
+    raw_words = re.findall(r"[a-zA-Z0-9]+", low)
+    word_set = set(raw_words)
+    if len(raw_words) <= 5 or (len(raw_words) <= 7 and (word_set & _DEICTIC_WORDS)):
         return True
-    if len(raw_words) <= 7 and (set(raw_words) & {"this", "that", "these", "those"}):
+    if _is_meta_recall(clean, query_vec=query_vec) or (word_set & _ANAPHORIC_TOKENS):
         return True
-    if _META_RECALL_RE.search(clean):
+    if any(p in low for p in ("did i", "didn't i", "didnt i", "didnt u", "didn't u", "did u")):
         return True
-    return bool(_FOLLOWUP_CUE_RE.search(clean))
+    for idx, w in enumerate(raw_words):
+        nxt = raw_words[idx + 1] if idx + 1 < len(raw_words) else ""
+        if w == "the" and nxt in _GENERIC_REF_NOUNS:
+            return True
+        if w in _DEICTIC_WORDS:
+            if not nxt or nxt in _GENERIC_REF_NOUNS or nxt in _STANDALONE_DEICTIC_FOLLOWERS:
+                return True
+            if query_vec is not None and prev_anchor_vec is not None:
+                if dense_vector_similarity(query_vec, prev_anchor_vec) >= 0.25:
+                    return True
+    return False
 
 
 def _extract_thread_anchors(
@@ -141,7 +193,7 @@ def _extract_thread_anchors(
         txt = str(turn.get("content") or "").strip()
         if not txt or txt.lower() == curr_norm:
             continue
-        if _SMALLTALK_NOISE_RE.match(txt) or _META_RECALL_RE.match(txt):
+        if _is_smalltalk_text(txt) or _is_meta_recall(txt):
             continue
         toks = extract_query_content_tokens(txt, aliases=aliases)
         if len(toks) < 2:
@@ -158,7 +210,7 @@ def _extract_thread_anchors(
     # (one without unresolved followup cues) in this window so multi-turn follow-ups retain their anchor.
     recent_slice = candidates[: max_anchors - 1]
     older_anchor = next(
-        (c for c in candidates[max_anchors - 1 :] if not _FOLLOWUP_CUE_RE.search(c)),
+        (c for c in candidates[max_anchors - 1 :] if not _needs_thread_context(c)),
         candidates[max_anchors - 1],
     )
     selected = list(recent_slice) + [older_anchor]
@@ -502,15 +554,18 @@ def prepare_query(
     used_thread = False
     anchors: List[str] = []
 
-    if conversation and _needs_thread_context(direct_text):
+    if conversation:
         anchors = _extract_thread_anchors(
             conversation,
             current_query=direct_text,
             aliases=table,
         )
-        if anchors:
+        prev_vec = embed_text(anchors[-1]) if anchors else None
+        if anchors and _needs_thread_context(direct_text, query_vec=direct_vector, prev_anchor_vec=prev_vec):
             resolved_text = f"{' '.join(anchors)} {direct_text}".strip()
             used_thread = True
+        else:
+            anchors = []
 
     if used_thread:
         resolved_vector = embed_text(resolved_text)
@@ -779,7 +834,7 @@ def _select_active_query_view(
         return pq
     direct_toks = pq.get("direct_tokens") or set()
     direct_vec = pq.get("direct_vector")
-    if len(direct_toks) < 2 or direct_vec is None or _META_RECALL_RE.search(pq.get("direct_text") or ""):
+    if len(direct_toks) < 2 or direct_vec is None or _is_meta_recall(pq.get("direct_text") or "", query_vec=direct_vec):
         return pq
 
     pq_direct = {
@@ -950,10 +1005,22 @@ def retrieve_context(
                 is_partial = _has_unreplaced_clauses(member, obs_by_id, aliases=pq.get("aliases"))
                 ep_obs_list.append(_obs_to_ctx_item(member, m_score, partial_superseded=is_partial))
             if len(ep_obs_list) > max_expanded_members:
-                # Preserve founding obs + highest-scoring remaining observations
+                # Prioritize partially superseded siblings and highest-relevance members (no blind index-0 chatter)
                 first = ep_obs_list[0]
-                rest = sorted(ep_obs_list[1:], key=lambda o: o["score"], reverse=True)[: max_expanded_members - 1]
-                ep_obs_list = [first] + rest
+                ranked_rest = sorted(
+                    ep_obs_list[1:],
+                    key=lambda o: (1 if o.get("partial_superseded") else 0, o["score"]),
+                    reverse=True,
+                )
+                if first.get("score", 0.0) >= 0.12 or first.get("partial_superseded") or include_history:
+                    chosen = [first] + ranked_rest[: max_expanded_members - 1]
+                else:
+                    chosen = sorted(
+                        ep_obs_list,
+                        key=lambda o: (1 if o.get("partial_superseded") else 0, o["score"]),
+                        reverse=True,
+                    )[:max_expanded_members]
+                ep_obs_list = chosen
             ep_meta = ep.get("metadata") or {}
             grouped[ep_id] = {
                 "episode_id": ep_id,
@@ -982,8 +1049,9 @@ def retrieve_context(
             orig = obs_by_id.get(item.get("id"))
             if orig and _has_unreplaced_clauses(orig, obs_by_id, aliases=pq.get("aliases")):
                 item["partial_superseded"] = True
+        expansion_candidates: list[tuple[int, float, str, dict]] = []
         for oid in rel_ids:
-            if oid in seen_ids or len(entry["observations"]) >= max_expanded_members:
+            if oid in seen_ids:
                 continue
             member = obs_by_id.get(oid)
             if not member:
@@ -999,7 +1067,18 @@ def retrieve_context(
             if m_score is None:
                 m_score = score_observation(active_pq, member, superseded_penalty=sup_penalty)
                 obs_score_map[oid] = m_score
-            entry["observations"].append(_obs_to_ctx_item(member, m_score, partial_superseded=is_partial))
+            # Skip low-relevance chatter during expansion unless partial-superseded, history-requested, or episode lacks hits
+            if not (m_score >= 0.12 or is_partial or include_history or (oid == rel_ids[0] and len(rel_ids) <= max_expanded_members)):
+                continue
+            expansion_candidates.append(
+                (1 if is_partial else 0, m_score, oid, _obs_to_ctx_item(member, m_score, partial_superseded=is_partial))
+            )
+
+        expansion_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, oid, ctx_item in expansion_candidates:
+            if len(entry["observations"]) >= max_expanded_members:
+                break
+            entry["observations"].append(ctx_item)
             seen_ids.add(oid)
 
     results = list(grouped.values())
